@@ -168,8 +168,10 @@ it needs goes in `abhoth-data/secrets/strata-api-key`.
 
 - **Networking:** on Linux the compose file uses host networking (the router's ports and the
   model servers on your LAN work without a port list). On Docker Desktop, remove
-  `network_mode: host` and publish the ports instead (`8093`, and the router's `8010`, `8092`,
-  `8098`, `8099` if you use it).
+  `network_mode: host` and publish `8093`. That is enough to use the router's admin pages,
+  ComfyUI and Nodens from the web UI (see "Running in Docker: one port is enough" below).
+  Publish the router's `8010`, `8092`, `8098` and `8099` only for clients that call the router
+  directly (the OpenAI-compatible gateway, the dash, other machines' bridges).
 - **Volumes:** `/data/web` (accounts, sessions, Claude/Codex logins), `/data/router`,
   `/data/supervisor`, `/data/projects` (or one volume at `/data`) and read-only `/run/secrets`. Everything runs as uid 568 on a
   read-only root filesystem.
@@ -194,6 +196,30 @@ it needs goes in `abhoth-data/secrets/strata-api-key`.
   reach it.
 - **Build options:** `--build-arg FEATURES=claude-engine` adds the router's Claude engine
   ([`ROUTER.md`](ROUTER.md) 12); `CLAUDE_CODE_VERSION` and `CODEX_VERSION` pin the CLIs.
+
+### Running in Docker: one port is enough
+
+In the single container, the web UI is the front door to the other parts: only the web port
+(`8093`) needs publishing. Admins open everything from the **Parts** menu in the header, which
+lists each part that is here with a status dot:
+
+| Part | Through the web UI | Its own port (still works) |
+|---|---|---|
+| Sothoth Router admin (and its Engine store tab) | `/sothoth/admin/` (`#store`) | `:8010/admin/` |
+| ComfyUI (through Sothoth) | `/comfyui/` | `:8010/comfyui/` |
+| Nodens Supervisor (status and live feed) | `/nodens/` | `127.0.0.1:9890` (inside the container) |
+| Glance | `/?glance=1#glance` | |
+
+- **One sign-in:** the paths need a web UI admin. Sothoth is signed in as that admin over the
+  router link, so there is no second sign-in. In the single container the link is set up from
+  `SOTHOTH_ARGS` and `sothoth.toml`'s `access.accounts_token`, or from `ABHOTH_SOTHOTH_URL` and
+  `ABHOTH_SOTHOTH_TOKEN_FILE`. The same link shows the Sothoth Router tabs in Settings. Without a
+  link, `/sothoth/admin/` shows the router's own sign-in (an admin key).
+- **What reaches a part:** never the web UI's cookie or CSRF token. Sothoth gets its own session
+  cookie only when there is no link. WebSockets (ComfyUI's `/ws`) are relayed. A state change
+  needs this site's `Origin`. The pages may be framed by this origin only.
+- `GET /api/parts/launcher` (admins) is the menu's list. `GET /api/parts` is the in-process
+  parts' restart status, as before.
 
 ### The separate images (advanced)
 

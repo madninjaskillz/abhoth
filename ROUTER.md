@@ -969,6 +969,9 @@ Design: [`docs/design/ROUTER-ADMIN.md`](docs/design/ROUTER-ADMIN.md).
   is never treated as a loopback admin.
 - **From the Abhoth app:** in router mode with an admin key, Settings → Models → Connection →
   Sothoth admin.
+- **Through the web UI (single container):** `http://<web>:8093/sothoth/admin/` and
+  `/comfyui/`, for web UI admins, signed in over the link (no admin key), from the header's Parts
+  menu. Only the web port needs publishing (README, "Running in Docker: one port is enough").
 
 ### Sign in with Abhoth (D154)
 

@@ -21,7 +21,9 @@ services:
     # Linux: host networking (the router's ports and the model servers on the LAN, no port
     # list to keep in step). Elsewhere (Docker Desktop), delete this line and use `ports:`.
     network_mode: host
-    # ports: ["8093:8093", "8010:8010", "8092:8092", "8098:8098", "8099:8099"]
+    # ports: ["8093:8093"]           # enough: Sothoth admin, ComfyUI and Nodens open from the web UI
+    #                                 # (/sothoth/admin/, /comfyui/, /nodens/; README "Running in Docker")
+    # ports: ["8093:8093", "8010:8010", "8092:8092", "8098:8098", "8099:8099"]   # + direct router clients
     user: "568:568"
     read_only: true
     tmpfs:
