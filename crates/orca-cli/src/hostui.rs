@@ -392,13 +392,18 @@ pub async fn run_with(
         orca_core::profiles::resolve_server_url(&config)
     };
     // The router's control plane (ROUTER-CONFIG.md 11): ABHOTH_ROUTER_URL + ABHOTH_ROUTER_TOKEN_FILE.
+    // Without them, a Sothoth started in this process (--with-sothoth) is linked from its own
+    // flags and access.accounts_token, so its admin tabs show in the settings.
     options.router = match orca_webui::router_admin::RouterLink::from_env() {
-        Ok(link) => link,
+        Ok(Some(link)) => Some(link),
+        Ok(None) => crate::together::local_router_link(),
         Err(e) => {
             tracing::warn!("router link off: {e}");
             None
         }
     };
+    // Where the parts started here are: /sothoth/, /comfyui/, /nodens/ and the Parts menu.
+    options.parts = crate::together::local_urls();
     options.profiles_cache_file =
         Some(orca_core::config::default_config_dir().join("profiles-cache.json"));
     options.config_home = Some(orca_core::config::default_config_dir());

@@ -26,6 +26,7 @@ pub mod server;
 pub mod settings;
 pub mod sso;
 pub mod util;
+pub mod webparts;
 
 pub use live::{AgentHost, LiveSession, SessionFactory};
 pub use server::{WebUiOptions, WebUiServer};

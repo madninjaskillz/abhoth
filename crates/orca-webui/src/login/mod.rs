@@ -729,6 +729,9 @@ pub fn admin_only(path: &str, method: &Method) -> bool {
         || seg(path, "/api/bench")
         || seg(path, "/api/github/app")
         || seg(path, "/api/desktop")
+        // The other parts through this server (Sothoth, ComfyUI, Nodens; webparts.rs).
+        || crate::webparts::is_part_path(path)
+        || seg(path, "/api/parts")
         // Glance: reading is for everyone signed in; card online/offline is for admins.
         || (method != Method::GET && seg(path, "/api/glance"))
         // A project's settings are saved to the shared config.json.
@@ -977,7 +980,12 @@ pub async fn login_auth(
         if (unsafe_method || websocket) && !origin_matches(&headers, &seen) {
             return harden(error(StatusCode::FORBIDDEN, "Cross-site request refused."));
         }
-        if unsafe_method && !csrf_ok(&headers, session.as_ref().map(|(s, _)| s)) {
+        // The parts' own pages (webparts.rs) cannot send this app's CSRF header: for them the
+        // matching Origin just checked is the CSRF check (the cookie is SameSite=Lax too).
+        if unsafe_method
+            && !crate::webparts::is_part_path(&path)
+            && !csrf_ok(&headers, session.as_ref().map(|(s, _)| s))
+        {
             state.audit.write(
                 Some(&principal.caller(ip.clone())),
                 "csrf.rejected",

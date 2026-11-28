@@ -152,8 +152,71 @@ impl Default for Backoff {
     }
 }
 
+/// The parts asked for on this process's command line (set by [`start`]): the web UI reads
+/// where they are from it ([`local_urls`], [`local_router_link`]).
+static STARTED: std::sync::OnceLock<Parts> = std::sync::OnceLock::new();
+
+/// Where the parts started here are, for the web UI's same-origin paths and Parts menu
+/// (`orca_webui::webparts`): Sothoth from its flags, Nodens from its config's `listen`.
+pub fn local_urls() -> orca_webui::webparts::PartUrls {
+    let Some(p) = STARTED.get() else {
+        return Default::default();
+    };
+    orca_webui::webparts::PartUrls {
+        sothoth: router_url(p),
+        nodens: p.supervisor.as_deref().and_then(nodens_url),
+    }
+}
+
+#[cfg(feature = "router")]
+fn router_url(p: &Parts) -> Option<String> {
+    p.router.as_deref().map(orca_router::cli::local_url)
+}
+#[cfg(not(feature = "router"))]
+fn router_url(_: &Parts) -> Option<String> {
+    None
+}
+
+/// The router link for a Sothoth started here (no `ABHOTH_SOTHOTH_URL` needed): its local URL
+/// and its `access.accounts_token`. `None` without one of them.
+#[cfg(feature = "router")]
+pub fn local_router_link() -> Option<orca_webui::router_admin::RouterLink> {
+    let args = STARTED.get()?.router.as_deref()?;
+    let token = orca_router::cli::local_link_token(args)?;
+    Some(orca_webui::router_admin::RouterLink {
+        url: orca_router::cli::local_url(args),
+        token,
+    })
+}
+#[cfg(not(feature = "router"))]
+pub fn local_router_link() -> Option<orca_webui::router_admin::RouterLink> {
+    None
+}
+
+/// Nodens' feed from its config's `[supervisor] listen` (an unspecified host is loopback).
+#[cfg(feature = "supervisor")]
+fn nodens_url(config: &str) -> Option<String> {
+    let path = orca_supervisor::run::config_path(config);
+    let text = std::fs::read_to_string(path).ok()?;
+    let c = orca_supervisor::config::Config::parse(&text).ok()?;
+    let listen = c.supervisor.listen?;
+    let (h, port) = listen.rsplit_once(':')?;
+    let h = match h.trim_start_matches('[').trim_end_matches(']') {
+        "" | "0.0.0.0" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        h if h.contains(':') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    Some(format!("http://{h}:{port}"))
+}
+#[cfg(not(feature = "supervisor"))]
+fn nodens_url(_: &str) -> Option<String> {
+    None
+}
+
 /// Starts the parts (each on its own thread and runtime). Call from the web UI's runtime.
 pub fn start(parts: &Parts) -> Running {
+    let _ = STARTED.set(parts.clone());
     let stopping = Arc::new(AtomicBool::new(false));
     #[allow(unused_mut)]
     let mut threads = Vec::new();

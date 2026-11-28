@@ -53,6 +53,9 @@ pub struct WebUiOptions {
     /// `abhoth router`'s control plane: key introspection and the admin pages' proxy
     /// (ROUTER-CONFIG.md 11.1-11.2); `None` = not linked.
     pub router: Option<crate::router_admin::RouterLink>,
+    /// Where Sothoth and Nodens are (the single container): the same-origin `/sothoth/`,
+    /// `/comfyui/` and `/nodens/` paths and the Parts menu (`crate::webparts`).
+    pub parts: crate::webparts::PartUrls,
     pub profiles_cache_file: Option<PathBuf>,
     pub image_directory: Option<ImageDirFn>,
     /// `ConfigSchema` for the settings page (`None`: the page reports it unavailable).
@@ -134,6 +137,7 @@ impl WebUiOptions {
             login: crate::login::LoginOptions::default(),
             profiles_url: None,
             router: None,
+            parts: Default::default(),
             profiles_cache_file: None,
             image_directory: None,
             settings: None,
@@ -556,6 +560,7 @@ fn router(state: Arc<AppState>) -> Router {
     api.merge(crate::login::routes())
         .merge(crate::router_admin::routes())
         .merge(crate::sso::routes())
+        .merge(crate::webparts::routes())
         .fallback(static_or_index)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

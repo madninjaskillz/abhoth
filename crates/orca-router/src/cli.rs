@@ -468,6 +468,55 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+/// The single container (D148): where a web UI in the same process reaches this router, from
+/// the router's own flags (`--listen`, or `--host` and `--port`; an unspecified host is
+/// loopback), as `http://host:port`.
+pub fn local_url(args: &[String]) -> String {
+    let (listen, host, port, _) = local_flags(args);
+    let addr = listen.unwrap_or_else(|| format!("{host}:{}", port.unwrap_or(8010)));
+    let (h, p) = split_host_port(&addr);
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    let h = match h {
+        "" | "0.0.0.0" | "*" => "127.0.0.1".to_string(),
+        "::" => "[::1]".to_string(),
+        h if h.contains(':') => format!("[{h}]"),
+        h => h.to_string(),
+    };
+    format!("http://{h}:{p}")
+}
+
+/// The link token a web UI in the same process signs acting users with: `--control`'s
+/// `access.accounts_token`, resolved as the router resolves it (raw bytes). `None` without a
+/// control file, that setting or a readable secret.
+pub fn local_link_token(args: &[String]) -> Option<Vec<u8>> {
+    let (_, _, _, control) = local_flags(args);
+    let control = orca_core::names::config_path(std::path::Path::new(&control?));
+    let c = crate::control::load::load(&control).ok()?.config;
+    let r = c.access.accounts_token.as_deref()?;
+    crate::control_api::resolve_secret(&c, r).filter(|t| t.len() >= 32)
+}
+
+/// (`--listen`, `--host`, `--port`, `--control`) from the gateway's flags.
+fn local_flags(args: &[String]) -> (Option<String>, String, Option<u16>, Option<String>) {
+    let (mut listen, mut host, mut port, mut control) = (None, "0.0.0.0".to_string(), None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned();
+        match args[i].as_str() {
+            "--listen" => listen = v,
+            "--host" => host = v.unwrap_or(host),
+            "--port" => port = v.and_then(|p| p.parse().ok()),
+            "--control" => control = v,
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        i += 2;
+    }
+    (listen, host, port, control)
+}
+
 /// `host:port` (or `[v6]:port`) -> (host, port); no port = 8010.
 fn split_host_port(addr: &str) -> (String, u16) {
     match addr.rsplit_once(':') {
@@ -1066,5 +1115,34 @@ async fn hostctl_cmd(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         other => bail!("hostctl {other}: serve, exec-root or export"),
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+
+    fn v(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn local_url_from_the_flags() {
+        assert_eq!(local_url(&v("--config r.json")), "http://127.0.0.1:8010");
+        assert_eq!(
+            local_url(&v("--config r.json --port 18010 --control r.toml")),
+            "http://127.0.0.1:18010"
+        );
+        assert_eq!(
+            local_url(&v("--listen 10.0.0.5:9000")),
+            "http://10.0.0.5:9000"
+        );
+        assert_eq!(local_url(&v("--listen [::]:8010")), "http://[::1]:8010");
+        assert_eq!(
+            local_url(&v("--host 127.0.0.2 --port 1")),
+            "http://127.0.0.2:1"
+        );
+        assert!(local_link_token(&v("--config r.json")).is_none());
+        assert!(local_link_token(&v("--control /nonexistent/sothoth.toml")).is_none());
     }
 }
