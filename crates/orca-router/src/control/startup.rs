@@ -388,6 +388,11 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
         }
         up.online = run.ready.contains(card);
         up.catalog_model = Some(s.model.clone());
+        // the profile's lanes (6 under merged-tp-6lane, 4 under merged-x2), not the file's:
+        // the balancing weight and the admission limit
+        if s.lanes > 0 {
+            up.lanes = s.lanes;
+        }
         if let Ok(r) = super::resolve::resolve(c, card, &s.to_schema()) {
             if !up.served_id.is_empty() {
                 up.served_id = r.served_id.clone();
@@ -1586,12 +1591,21 @@ mod tests {
             "off, not held: A's instance does not span it"
         );
         // tensor-parallel: A's instance spans B, which is held (not down: on-demand may switch it)
+        assert_eq!(rc.upstreams["A"].lanes, 4);
         let mut tp = run.clone();
         tp.spec.get_mut("A").unwrap().devices = vec!["A".into(), "B".into()];
+        tp.spec.get_mut("A").unwrap().lanes = 6;
         let mut rc2 = rc.clone();
         overlay(&c, &server, &tp, &mut rc2);
         assert!(rc2.upstreams["B"].held && !rc2.upstreams["B"].online);
         assert!(!rc2.upstreams["A"].held);
+        assert_eq!(
+            rc2.upstreams["A"].lanes, 6,
+            "the running profile's lanes, not the file's"
+        );
+        // and back to a 4-lane layout: 4 again
+        overlay(&c, &server, &run, &mut rc2);
+        assert_eq!(rc2.upstreams["A"].lanes, 4);
         assert_eq!(rc.upstreams["A"].catalog_model.as_deref(), Some("dense"));
         assert_eq!(rc.deployments[0].cards, ["A"]);
         assert_eq!(
