@@ -34,7 +34,7 @@ export function PartsMenu({ narrow, menu, onGlance }: { narrow: boolean; menu?: 
   const rows = parts.map((p) => <PartRow key={p.id} part={p} onGlance={onGlance} onChosen={() => setOpen(false)} />);
   if (menu) {
     return (
-      <div className="mt-0.5 flex flex-col gap-0.5 border-t pt-1" data-testid="parts-menu">
+      <div className="my-0.5 flex flex-col gap-0.5 border-y py-1" data-testid="parts-menu">
         <div className="px-3 pt-1 text-[11px] uppercase tracking-wide text-muted-foreground">Parts</div>
         {rows}
       </div>

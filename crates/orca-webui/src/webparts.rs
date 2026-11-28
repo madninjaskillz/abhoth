@@ -820,7 +820,7 @@ async fn launcher(State(state): State<Arc<AppState>>, req: Request<Body>) -> Res
         parts.push(LauncherPart {
             id: "sothoth",
             name: "Sothoth Router admin",
-            description: "Servers, cards, engines, layouts, routes, jobs and the audit.",
+            description: "Cards, engines, layouts, routes, jobs.",
             url: "/sothoth/admin/".into(),
             status,
             detail: detail.clone(),
@@ -829,7 +829,7 @@ async fn launcher(State(state): State<Arc<AppState>>, req: Request<Body>) -> Res
             parts.push(LauncherPart {
                 id: "engine-store",
                 name: "Engine store",
-                description: "Install and update engines on the GPU servers.",
+                description: "Install and update engines.",
                 url: "/sothoth/admin/#store".into(),
                 status,
                 detail: String::new(),
@@ -852,7 +852,7 @@ async fn launcher(State(state): State<Arc<AppState>>, req: Request<Body>) -> Res
         parts.push(LauncherPart {
             id: "comfyui",
             name: "ComfyUI",
-            description: "Image workflows on the GPU servers, through Sothoth.",
+            description: "Image workflows, through Sothoth.",
             url: "/comfyui/".into(),
             status: cs,
             detail: cd,
@@ -866,7 +866,7 @@ async fn launcher(State(state): State<Arc<AppState>>, req: Request<Body>) -> Res
         parts.push(LauncherPart {
             id: "nodens",
             name: "Nodens Supervisor",
-            description: "Fans, thermals, clocks and GPU health: status and live feed.",
+            description: "Fans, thermals, clocks, GPU health.",
             url: "/nodens/".into(),
             status,
             detail,

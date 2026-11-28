@@ -159,6 +159,15 @@ function Shell({ s, onSignedOut }: { s: RouterSession; onSignedOut: () => void }
   useEffect(() => {
     history.replaceState(null, "", `#${tab}`);
   }, [tab]);
+  // A link to another tab of this page (the app's Parts menu: "#store") switches to it.
+  useEffect(() => {
+    const on = () => {
+      const h = location.hash.slice(1);
+      if (TABS.some((t) => t.id === h)) setTab(h as TabId);
+    };
+    window.addEventListener("hashchange", on);
+    return () => window.removeEventListener("hashchange", on);
+  }, []);
   const tabs = TABS.filter((t) => t.id !== "keys" || s.localKeys);
   const signOut = async () => {
     await fetch(pageUrl("logout"), { method: "POST", credentials: "same-origin" }).catch(() => {});
