@@ -8,6 +8,7 @@ import { setWindowTitle, useClaimTitleRow, useDesktopState } from "@/lib/desktop
 import { DRAG_MIN } from "@/lib/titleRow";
 import { ResizeStrip, WindowControls, onTitleRowPress } from "@/components/TitleBar";
 import { Mascot, MascotBadge } from "@/components/Mascot";
+import { PartsMenu } from "@/components/PartsMenu";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import { FlaskConical, FolderGit2, Gauge, FolderTree, MessagesSquare, Plus, SquareTerminal, X } from "lucide-react";
 import { BenchPage, BenchStatusPill, benchStatus } from "@/features/bench/BenchPage";
@@ -507,6 +508,7 @@ function Header({
               </button>
             </Tip>
           ))}
+        <PartsMenu narrow={narrow} menu={collapsed} onGlance={glance ? () => !glance.open && glance.toggle() : undefined} />
         <SettingsButton narrow={narrow} menu={collapsed} />
         <AccountMenu narrow={narrow} menu={collapsed} />
       </div>

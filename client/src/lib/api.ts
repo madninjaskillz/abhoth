@@ -2,6 +2,7 @@
 // state-changing requests.
 import { csrfHeaders, sessionEnded } from "@/lib/auth";
 import { connectionPath, type RouterAdminDoc } from "@/features/settings/connection";
+import type { LauncherDoc } from "./parts";
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) {
@@ -833,6 +834,8 @@ export interface GitHubRepoPage {
 
 export const api = {
   info: () => request<ServerInfo>("GET", "/api/info"),
+  /** The Parts menu (admins): the other parts on this origin (webparts.rs). */
+  partsLauncher: () => request<LauncherDoc>("GET", "/api/parts/launcher"),
   projects: () => request<ProjectList>("GET", "/api/projects"),
   addFolder: (path: string, name?: string) => request<Project>("POST", "/api/projects", { path, name }),
   removeProject: (id: string) => request<{ ok: boolean }>("DELETE", `/api/projects/${id}`),
