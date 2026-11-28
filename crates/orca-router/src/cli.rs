@@ -486,14 +486,17 @@ pub fn local_url(args: &[String]) -> String {
 }
 
 /// The link token a web UI in the same process signs acting users with: `--control`'s
-/// `access.accounts_token`, resolved as the router resolves it (raw bytes). `None` without a
-/// control file, that setting or a readable secret.
+/// `access.accounts_token`, resolved and trimmed as the router's access check keeps it
+/// (`Access::new`; secret files usually end in a newline). `None` without a control file, that
+/// setting or a readable secret.
 pub fn local_link_token(args: &[String]) -> Option<Vec<u8>> {
     let (_, _, _, control) = local_flags(args);
     let control = orca_core::names::config_path(std::path::Path::new(&control?));
     let c = crate::control::load::load(&control).ok()?.config;
     let r = c.access.accounts_token.as_deref()?;
-    crate::control_api::resolve_secret(&c, r).filter(|t| t.len() >= 32)
+    let raw = crate::control_api::resolve_secret(&c, r)?;
+    let token = String::from_utf8_lossy(&raw).trim().as_bytes().to_vec();
+    (token.len() >= 32).then_some(token)
 }
 
 /// (`--listen`, `--host`, `--port`, `--control`) from the gateway's flags.
@@ -1143,6 +1146,26 @@ mod local_tests {
             "http://127.0.0.2:1"
         );
         assert!(local_link_token(&v("--config r.json")).is_none());
+        // the token as the router keeps it: trimmed (the secret file ends in a newline)
+        let d = std::env::temp_dir().join(format!("sothoth-link-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let secret = d.join("accounts-token");
+        std::fs::write(&secret, format!("{}\n", "k".repeat(40))).unwrap();
+        let fwd = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
+        std::fs::write(
+            d.join("sothoth.toml"),
+            format!(
+                "version = 1\n[router]\nstate_dir = \"{}\"\n[control]\nenabled = false\n\
+                 [secrets.accounts_token]\nfile = \"{}\"\n[access]\n\
+                 accounts_url = \"http://127.0.0.1:8093\"\naccounts_token = \"secret:accounts_token\"\n",
+                fwd(&d.join("state")),
+                fwd(&secret)
+            ),
+        )
+        .unwrap();
+        let args = vec!["--control".to_string(), fwd(&d.join("sothoth.toml"))];
+        assert_eq!(local_link_token(&args), Some("k".repeat(40).into_bytes()));
+        let _ = std::fs::remove_dir_all(&d);
         assert!(local_link_token(&v("--control /nonexistent/sothoth.toml")).is_none());
     }
 }
