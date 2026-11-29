@@ -319,6 +319,12 @@ async fn require_keys_refuses_keyless_callers_off_this_machine_only() {
         who(&a, &with_key("abk_nope_nopenopenopenopenope"), "10.1.2.3").await,
         Err(AuthError::Unauthorized(_))
     ));
+    // ... and refused off this machine, but not from it (some clients always send a key)
+    assert!(a.bad_key_refused(Some(lan), &none));
+    assert!(!a.bad_key_refused(Some(lo), &none));
+    assert!(a.bad_key_refused(Some(lo), &fwd));
+    a.settings.require_keys = false;
+    assert!(!a.bad_key_refused(Some(lan), &none));
 }
 
 #[tokio::test]

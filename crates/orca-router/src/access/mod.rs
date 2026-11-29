@@ -600,7 +600,14 @@ impl Access {
     ) -> bool {
         self.settings.require_keys
             && matches!(p, Principal::Anonymous { .. })
-            && !(peer.is_some_and(|ip| ip.is_loopback()) && !forwarded(headers))
+            && !local_direct(peer, headers)
+    }
+
+    /// With `require_keys`, is a key that is not good (or cannot be checked) refused? Callers
+    /// on this machine keep working whatever they send (some clients always send a key, even
+    /// an empty or made-up one).
+    pub fn bad_key_refused(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
+        self.settings.require_keys && !local_direct(peer, headers)
     }
 }
 
@@ -640,6 +647,11 @@ impl SignInError {
 }
 
 /// Did a proxy pass this request on (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`)?
+/// A caller on this machine: loopback, and not passed on by a proxy.
+pub fn local_direct(peer: Option<IpAddr>, headers: &HeaderMap) -> bool {
+    peer.is_some_and(|ip| ip.is_loopback()) && !forwarded(headers)
+}
+
 pub fn forwarded(headers: &HeaderMap) -> bool {
     ["x-forwarded-for", "forwarded", "x-real-ip"]
         .iter()

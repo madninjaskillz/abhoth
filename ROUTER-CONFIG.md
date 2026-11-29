@@ -1609,8 +1609,8 @@ mapping is a clamp onto the target's list, so new engines only declare their lis
 - **`[access] require_keys = true`** ends that for the HTTP API: chat, `/v1/models`,
   `/v1/model/info`, `/v1/abhoth/engines`, the media routes and `/comfyui`, the card paths
   (`/a/...`, `/<engine>/...`) and the `:8092` pool answer 401 to a caller with no key or a bad
-  one. Callers on the router's own machine (loopback, not passed on by a proxy) and the web
-  UI's signed-in proxy keep working; health, status, metrics, discovery, key requests, the
+  one. Callers on the router's own machine (loopback, not passed on by a proxy, with no key
+  or any key) and the web UI's signed-in proxy keep working; health, status, metrics, discovery, key requests, the
   admin pages and the `:8098`/`:8099` listeners are unchanged; Wyoming (no keys in the
   protocol) stays limited to `anonymous_lan`. Every request's caller is in the request log
   (`"who": "service:jarvis-ha#4"`, never a key); refusals are logged and, once per caller and
