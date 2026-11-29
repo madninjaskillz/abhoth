@@ -282,6 +282,13 @@ pub fn models(snap: &Snapshot) -> Value {
         m.insert("owned_by".into(), json!("openai"));
         if let Some(n) = d.max_input_tokens() {
             m.insert("max_input_tokens".into(), json!(n));
+            // the same window as OpenRouter (`context_length`) and vLLM / ninfer
+            // (`max_model_len`, which OpenOrca's server identity reads) name it; only for names
+            // that serve now (a client takes the smallest listed)
+            if live(snap, d) {
+                m.insert("context_length".into(), json!(n));
+                m.insert("max_model_len".into(), json!(n));
+            }
         }
         if let Some(n) = max_output(d) {
             m.insert("max_output_tokens".into(), json!(n));
@@ -289,6 +296,15 @@ pub fn models(snap: &Snapshot) -> Value {
         data.push(Value::Object(m));
     }
     json!({"data": data, "object": "list"})
+}
+
+/// A deployment on cards that are all online (not the relay's names).
+fn live(snap: &Snapshot, d: &crate::config::Deployment) -> bool {
+    !d.relay
+        && !d.cards.is_empty()
+        && d.cards
+            .iter()
+            .all(|c| snap.config.upstreams.get(c).is_some_and(|u| u.online))
 }
 
 /// LiteLLM reports max_output_tokens = max_input_tokens for deployments on a card and none for
@@ -334,6 +350,10 @@ pub fn model_info(snap: &Snapshot) -> Value {
             "max_output_tokens".into(),
             max_output(d).map_or(Value::Null, |n| json!(n)),
         );
+        if let Some(n) = d.max_input_tokens().filter(|_| live(snap, d)) {
+            mi.insert("context_length".into(), json!(n));
+            mi.insert("max_model_len".into(), json!(n));
+        }
         mi.insert("gateway_rev".into(), json!(snap.config.rev));
         let mut lp = Map::new();
         lp.insert("model".into(), json!(format!("openai/{}", d.served_id)));
@@ -341,6 +361,11 @@ pub fn model_info(snap: &Snapshot) -> Value {
         // shown as LiteLLM shows it (the drop itself happens in rewrite)
         if !d.drop_params.is_empty() {
             lp.insert("additional_drop_params".into(), json!(d.drop_params));
+        }
+        // the defaults filled in when a request leaves them out (sampling included), as
+        // LiteLLM lists its litellm_params
+        for (k, v) in &d.params {
+            lp.entry(k.clone()).or_insert_with(|| v.clone());
         }
         data.push(json!({
             "model_name": d.name,

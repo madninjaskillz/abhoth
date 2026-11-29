@@ -377,6 +377,9 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
     for (card, up) in rc.upstreams.iter_mut() {
         up.held = held.contains(card);
     }
+    // What each running card's profile says: its context window and sampling defaults.
+    let mut limits: std::collections::HashMap<String, (Option<u64>, IndexMap<String, Value>)> =
+        std::collections::HashMap::new();
     for (card, s) in &run.spec {
         let Some(up) = rc.upstreams.get_mut(card) else {
             continue;
@@ -398,6 +401,13 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
                 up.served_id = r.served_id.clone();
             }
             up.url = with_port(&up.url, r.port);
+            let sampling = c
+                .engines
+                .get(&s.engine)
+                .and_then(|e| e.profiles.get(&s.profile))
+                .map(|p| p.sampling.clone())
+                .unwrap_or_default();
+            limits.insert(card.clone(), (r.ctx, sampling));
         }
     }
     // Card names follow LiteLLM's: every alias goes to the cards that serve now.
@@ -435,6 +445,35 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
             .collect();
         if follows && now.len() == 1 {
             d.served_id = now.iter().next().unwrap().to_string();
+        }
+        // The running profile's limits, not the file's (router.json says 65536 whatever runs):
+        // the smallest window of its serving cards, and the sampling defaults they agree on
+        // (the file's own params win; the client's win over both, in rewrite).
+        if !d.cards.iter().all(|c| serving.contains(c)) {
+            continue;
+        }
+        let on: Vec<&(Option<u64>, IndexMap<String, Value>)> =
+            d.cards.iter().filter_map(|c| limits.get(c)).collect();
+        if on.len() != d.cards.len() {
+            continue;
+        }
+        if let Some(ctx) = on
+            .iter()
+            .map(|l| l.0)
+            .collect::<Option<Vec<u64>>>()
+            .and_then(|v| v.into_iter().min())
+        {
+            d.model_info
+                .insert("max_input_tokens".into(), Value::from(ctx));
+            if d.model_info.contains_key("max_output_tokens") {
+                d.model_info
+                    .insert("max_output_tokens".into(), Value::from(ctx));
+            }
+        }
+        for (k, v) in &on[0].1 {
+            if !d.params.contains_key(k) && on.iter().all(|l| l.1.get(k) == Some(v)) {
+                d.params.insert(k.clone(), v.clone());
+            }
         }
     }
 }
@@ -1550,7 +1589,19 @@ mod tests {
 
     #[test]
     fn running_cards_drive_upstreams_and_aliases() {
-        let c = crate::control::validate::tests::sample();
+        let mut c = crate::control::validate::tests::sample();
+        // the running profile's window and sampling defaults (the file says 65536)
+        let prof = c
+            .engines
+            .get_mut("ninfer")
+            .unwrap()
+            .profiles
+            .get_mut("4lane")
+            .unwrap();
+        prof.ctx = Some(94208);
+        prof.sampling
+            .insert("temperature".into(), serde_json::json!(0.6));
+        prof.sampling.insert("top_k".into(), serde_json::json!(20));
         let server = c.servers.keys().next().unwrap().clone();
         let mut rc = RouterConfig::default();
         for (card, port) in [("A", 8094), ("B", 8096)] {
@@ -1563,12 +1614,19 @@ mod tests {
                 .unwrap(),
             );
         }
-        rc.deployments.push(Deployment {
+        let mut main = Deployment {
             name: "main".into(),
             served_id: "m".into(),
             cards: vec!["A".into(), "B".into()],
             ..Deployment::default()
-        });
+        };
+        main.model_info
+            .insert("max_input_tokens".into(), serde_json::json!(65536));
+        main.model_info
+            .insert("max_output_tokens".into(), serde_json::json!(65536));
+        // the file's own default wins over the profile's
+        main.params.insert("top_k".into(), serde_json::json!(40));
+        rc.deployments.push(main);
         rc.deployments.push(Deployment {
             name: "pinned".into(),
             served_id: "other".into(),
@@ -1592,6 +1650,37 @@ mod tests {
         );
         // tensor-parallel: A's instance spans B, which is held (not down: on-demand may switch it)
         assert_eq!(rc.upstreams["A"].lanes, 4);
+        // limits follow the running profile; sampling fills what the file leaves out
+        let main = &rc.deployments[0];
+        assert_eq!(main.max_input_tokens(), Some(94208));
+        assert_eq!(
+            main.model_info["max_output_tokens"],
+            serde_json::json!(94208)
+        );
+        assert_eq!(main.params["temperature"], serde_json::json!(0.6));
+        assert_eq!(main.params["top_k"], serde_json::json!(40));
+        // /v1/models names the window the way clients read it
+        let snap = crate::config::Snapshot::build(rc.clone(), None).unwrap();
+        let listed = crate::server::models(&snap);
+        let m = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(m["max_model_len"], serde_json::json!(94208));
+        assert_eq!(m["context_length"], serde_json::json!(94208));
+        let info = crate::server::model_info(&snap);
+        let mi = info["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model_name"] == "main")
+            .unwrap()
+            .clone();
+        assert_eq!(mi["model_info"]["max_model_len"], serde_json::json!(94208));
+        assert_eq!(mi["litellm_params"]["temperature"], serde_json::json!(0.6));
         let mut tp = run.clone();
         tp.spec.get_mut("A").unwrap().devices = vec!["A".into(), "B".into()];
         tp.spec.get_mut("A").unwrap().lanes = 6;

@@ -1077,6 +1077,11 @@ pub struct EngineProfile {
     pub unset: Vec<String>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub env: IndexMap<String, String>,
+    /// Sampling defaults for requests to this profile's model (`temperature`, `top_p`,
+    /// `top_k`, `min_p`, `presence_penalty`, ...): filled in only when a request leaves the key
+    /// out (never over the client's), and advertised in the model metadata.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub sampling: IndexMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
