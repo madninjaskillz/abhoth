@@ -27,8 +27,18 @@ async fn models_match_litellm_golden() {
     assert_eq!(got.status(), 200);
     let text = got.text().await.unwrap();
     let golden: Value = serde_json::from_str(include_str!("fixtures/litellm-models.json")).unwrap();
-    // byte-identical, key order included
-    assert_eq!(text, golden.to_string());
+    // LiteLLM's keys byte-identical, key order included; ours (the window as OpenRouter and
+    // vLLM name it, for the names that serve now) equal max_input_tokens
+    let mut ours: Value = serde_json::from_str(&text).unwrap();
+    for m in ours["data"].as_array_mut().unwrap() {
+        let m = m.as_object_mut().unwrap();
+        for k in ["context_length", "max_model_len"] {
+            if let Some(v) = m.remove(k) {
+                assert_eq!(Some(&v), m.get("max_input_tokens"), "{k}");
+            }
+        }
+    }
+    assert_eq!(ours.to_string(), golden.to_string());
     // OpenOrca's ServerIdentity sees a gateway
     assert!(orca_core::client::server_identity::is_gateway_list(&text));
 
@@ -60,7 +70,12 @@ async fn models_match_litellm_golden() {
             }
             assert_eq!(Some(v), mb.get(k), "{} model_info.{k}", a["model_name"]);
         }
-        assert_eq!(mb.len(), ma.len(), "{}: same keys", a["model_name"]);
+        // plus ours: the window as OpenRouter and vLLM name it (names that serve now)
+        let extra = ["context_length", "max_model_len"]
+            .iter()
+            .filter(|k| !ma.contains_key(**k) && mb.contains_key(**k))
+            .count();
+        assert_eq!(mb.len(), ma.len() + extra, "{}: same keys", a["model_name"]);
     }
     assert!(!info.to_string().contains("api_key"));
 }

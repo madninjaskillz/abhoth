@@ -899,6 +899,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                     options,
                     unset,
                     env,
+                    sampling: IndexMap::new(),
                     notes: ep["notes"].as_str().map(String::from),
                     source: None,
                 },
