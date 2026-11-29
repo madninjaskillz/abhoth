@@ -345,6 +345,63 @@ async fn sign_in_session_csrf_and_revocation() {
         .unwrap();
     assert_eq!(who["admin"], true);
 
+    // Service keys: a revoked one is left out of the list unless asked for, and says so.
+    let bearer = |m: &Value| {
+        let mut h = proxied();
+        h.insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {}", m["key"].as_str().unwrap())).unwrap(),
+        );
+        h
+    };
+    for name in ["svc-a", "svc-b"] {
+        let st = http()
+            .post(format!("{}/admin/api/service-keys", r.url))
+            .headers(bearer(&made))
+            .json(&json!({"name": name, "scopes": ["chat"]}))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(st, 200, "{name}");
+    }
+    let rv = http()
+        .delete(format!("{}/admin/api/service-keys/svc-a", r.url))
+        .headers(bearer(&made))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rv.status(), 200);
+    let list = |q: &'static str| {
+        let h = bearer(&made);
+        let url = format!("{}/admin/api/service-keys{q}", r.url);
+        async move {
+            http()
+                .get(url)
+                .headers(h)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let active = list("").await;
+    let names: Vec<&str> = active["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["svc-b"]);
+    assert_eq!(active["keys"][0]["state"], "active");
+    assert_eq!(active["revoked"], 1);
+    let all = list("?revoked=1").await;
+    assert_eq!(all["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(all["keys"][0]["name"], "svc-a");
+    assert_eq!(all["keys"][0]["state"], "revoked");
+
     // Revoke the key the session was made from: the session ends.
     let rv = http()
         .delete(format!("{}/admin/api/admin-keys/1", r.url))
