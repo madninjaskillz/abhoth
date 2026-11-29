@@ -22,8 +22,8 @@ env:
 jobs:
   # The Android app (mobile/, D160): the proxy's tests and clippy, then the APK. GitHub-hosted:
   # its image has the Android SDK, the NDK and Java 17 (the self-hosted runners have none).
-  # Unsigned until the signing key is set up (a debug-signed APK, kept 3 days, by hand or on a
-  # tag; not attached to releases yet).
+  # Unsigned until the signing key is set up (a debug-signed APK, kept 3 days as the run's
+  # artifact; not attached to releases yet).
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -56,9 +56,8 @@ jobs:
       # The Android project is generated (tauri android init), then: cleartext allowed (the window
       # loads the app's own http://127.0.0.1 proxy; home hubs are often plain HTTP) and the icons.
       - name: Android project
-        env:
-          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           # The app's version is the main workspace's (the update check compares it); after the
           # --locked steps, as it changes the app's own entry in its lock.
           v=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -1)
@@ -69,13 +68,13 @@ jobs:
           npx tauri icon ../assets/abhoth/icons/abhoth-512.png
           gradle=src-tauri/gen/android/app/build.gradle.kts
           grep -n 'getByName("release")' "$gradle"
+          sed -i 's/usesCleartextTraffic"\] = "false"/usesCleartextTraffic"] = "true"/' "$gradle"
           sed -i 's/getByName("release") {/getByName("release") {\n            manifestPlaceholders["usesCleartextTraffic"] = "true"/' "$gradle"
           grep -n usesCleartextTraffic "$gradle" src-tauri/gen/android/app/src/main/AndroidManifest.xml
 
       - name: Build the APK (arm64)
-        env:
-          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           export JAVA_HOME="$JAVA_HOME_17_X64"
           npx tauri android build --apk --target aarch64 --debug
           find src-tauri/gen/android -name '*.apk' -exec ls -la {} \;
@@ -83,7 +82,6 @@ jobs:
           cp "$(find src-tauri/gen/android -name '*.apk' | head -1)" "$RUNNER_TEMP/apk/abhoth-android-arm64-debug.apk"
 
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         continue-on-error: true
         with:
           name: abhoth-android-debug
