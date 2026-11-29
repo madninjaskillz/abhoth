@@ -89,7 +89,7 @@ whenever it changes.
 ```
 Voice PE ──wake word on device──► HA Assist pipeline
    HA: STT (stt.* entity → Sothoth's Wyoming STT port) → conversation agent
-   conversation agent = HA's Ollama integration → POST /avatars/<id>/ollama/<key>/api/chat (stream)
+   conversation agent = HA's Ollama integration → POST /avatars/<id>/ollama/api/chat (stream; the avatar key as its API key)
    Nyarlathotep: pending Ask? → fast path? → fast model (streamed tokens) → tools → [escalate]
    HA: streams the tokens into TTS (tts.* entity → Sothoth's Wyoming TTS port) → Voice PE
 ```
@@ -162,7 +162,7 @@ rest_command:
 
 | Path | Auth | What |
 |---|---|---|
-| `GET,POST /avatars/<id>/ollama/<key>/api/{version,tags,ps,show,pull,chat}` | the key in the path (HA's Ollama integration sends no headers) | HA's conversation agent |
+| `GET,POST /avatars/<id>/ollama[/<key>]/api/{version,tags,ps,show,pull,chat}` | `Bearer nya_…` (the Ollama integration's API key field), or the key in the path | HA's conversation agent |
 | `POST /avatars/<id>/trigger` | `Bearer nya_…` | the trigger webhook |
 | `POST /avatars/<id>/converse` | `Bearer nya_…` | text in, text and events out |
 | `POST /avatars/<id>/v1/chat/completions`, `GET …/v1/models` | `Bearer nya_…` | OpenAI-shaped |

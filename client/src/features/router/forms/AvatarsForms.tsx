@@ -367,7 +367,7 @@ function Hookup({ a }: { a: Avatar }) {
   return (
     <Section title="Home Assistant hookup" blurb="Stock Voice PE firmware: add HA's Ollama integration with this URL (the key in place of <key>), pick the model named after the avatar, and choose that agent in the room's Assist pipeline. Automations call the trigger.">
       <div className="space-y-1 font-mono text-[11px]" data-testid="avatar-urls">
-        <div><span className="text-muted-foreground">Conversation agent (Ollama URL): </span>{u.ollama}</div>
+        <div><span className="text-muted-foreground">Conversation agent (Ollama URL; the avatar key as its API key): </span>{u.ollama}</div>
         <div><span className="text-muted-foreground">Trigger: </span>POST {u.trigger} · Authorization: Bearer nya_…{a.keyHint} · {"{\"prompt\": \"…\", \"context\": {…}}"}</div>
         <div><span className="text-muted-foreground">OpenAI-shaped: </span>{u.openai}</div>
       </div>

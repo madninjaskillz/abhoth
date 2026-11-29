@@ -4,8 +4,8 @@
 //! Avatar endpoints (AVATARS.md 5):
 //! - `POST /avatars/<id>/trigger` `{prompt, context?, speak?, wait?}`: HA automations;
 //! - `POST /avatars/<id>/converse` `{text, conversationId?, stream?, speak?}`;
-//! - `/avatars/<id>/ollama/<key>/api/{chat,tags,show,version}`: HA's Ollama integration as the
-//!   Assist pipeline's conversation agent (no HA change beyond adding the integration);
+//! - `/avatars/<id>/ollama[/<key>]/api/{chat,tags,show,version}`: HA's Ollama integration as the
+//!   Assist pipeline's conversation agent (the avatar key goes in its API key field);
 //! - `POST /avatars/<id>/v1/chat/completions`, `GET /avatars/<id>/v1/models`: OpenAI-shaped,
 //!   for Extended OpenAI Conversation or anything else;
 //! - `GET /avatars/<id>/clips/<token>.wav`: a spoken reply HA fetches (the token is the key).
@@ -160,7 +160,8 @@ pub async fn public(
     let Some(a) = n.store.get(id) else {
         return err(404, "no such avatar");
     };
-    // the Ollama shim: the key is in the path (HA's Ollama integration sends no headers)
+    // the Ollama shim: the key as the integration's API key (Bearer), or in the path for clients
+    // that send no headers
     if parts.get(1) == Some(&"ollama") {
         let (key, sub) = match parts.get(2) {
             Some(k) if k.starts_with("nya_") => (Some(k.to_string()), &parts[3..]),
@@ -452,7 +453,7 @@ fn urls(s: &Settings, a: &Avatar) -> Value {
         s.public_url.trim_end_matches('/').to_string()
     };
     json!({
-        "ollama": format!("{base}/avatars/{}/ollama/<key>", a.id),
+        "ollama": format!("{base}/avatars/{}/ollama", a.id),
         "trigger": format!("{base}/avatars/{}/trigger", a.id),
         "converse": format!("{base}/avatars/{}/converse", a.id),
         "openai": format!("{base}/avatars/{}/v1", a.id),
