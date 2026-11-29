@@ -342,7 +342,11 @@ impl Watch {
             } else {
                 e.state == r.to
             };
-            let from_ok = r.from.is_empty() || prev.as_deref() == Some(r.from.as_str());
+            // `from` may list alternatives: "running|ending"
+            let from_ok = r.from.is_empty()
+                || prev
+                    .as_deref()
+                    .is_some_and(|p| r.from.split('|').any(|f| f.trim() == p));
             if changed && matches && from_ok {
                 self.pending.insert(key.clone(), Instant::now());
             }

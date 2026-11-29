@@ -350,8 +350,9 @@ pub struct PresenceRoom {
     pub speaker: String,
 }
 
-/// When `entity` changes to `to` (from `from`, when given), or stays `to` for `forSeconds`,
-/// the avatar answers `prompt` and says it where `room` says ("occupied", or an area id).
+/// When `entity` changes to `to` (from `from`, when given; `a|b` for either), and stays `to`
+/// for `forSeconds`, the avatar answers `prompt` and says it where `room` says ("occupied", or
+/// an area id).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProactiveRule {
