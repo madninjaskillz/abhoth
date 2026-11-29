@@ -331,6 +331,16 @@ impl AgentObserver for LiveObserver {
         self.bus
             .publish(types::NOTICE, json!({"level": "warning", "text": message}));
     }
+
+    fn on_reconnecting(&mut self, status: &str) {
+        // A quiet line: the request is being sent again, nothing failed (yet).
+        self.bus
+            .publish(types::NOTICE, json!({"level": "info", "text": status}));
+    }
+
+    fn on_retract(&mut self, assistant: usize, reasoning: usize) {
+        self.bus.publish_retract(assistant, reasoning);
+    }
 }
 
 struct Queue {
@@ -852,6 +862,16 @@ fn native_turn_end(r: &Result<TurnEnd, AgentError>) -> (&'static str, Option<&'s
 
 async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source: &str) {
     let bus = shared.bus.clone();
+    if crate::drain::is_draining() {
+        // A prompt queued before the restart began: not started (drain.rs).
+        bus.publish(
+            types::NOTICE,
+            json!({"level": "warning", "text": crate::drain::REFUSED}),
+        );
+        shared.publish_busy();
+        return;
+    }
+    let _running = crate::drain::turn_started(bus.clone());
     *shared.history.lock().unwrap() = session.messages.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     *shared.cancel.lock().unwrap() = Some(tx);
@@ -958,6 +978,9 @@ impl LiveSession for AgentLiveSession {
     async fn submit_prompt(&self, text: &str, source: &str) -> Option<String> {
         if text.trim().is_empty() {
             return Some("Empty prompt.".into());
+        }
+        if crate::drain::is_draining() {
+            return Some(crate::drain::REFUSED.into());
         }
         let n = utf16_len(text);
         if n > MAX_PROMPT_CHARS {

@@ -17,7 +17,7 @@ export const MOODS: Mood[] = ["happy", "sad", "angry", "surprised", "wink", "sle
 export interface TurnSignals {
   /** "done", "error" or "cancelled". */
   outcome: string;
-  /** Why it ended, when the server says (`auth`, `rateLimited`, `quota`, `noModel`, `unavailable`, `server`, `failed`, `iterationLimit`). */
+  /** Why it ended, when the server says (`auth`, `rateLimited`, `quota`, `noModel`, `unavailable`, `server`, `unreachable`, `failed`, `iterationLimit`). */
   reason?: string | null;
   /** Permission prompts answered "no" in the turn. */
   denied: number;
@@ -32,7 +32,7 @@ export interface TurnSignals {
 /** Turn-end reasons meaning something refused to go on: the face is angry. */
 export const BLOCKED_REASONS = ["auth", "rateLimited", "quota", "noModel", "unavailable"];
 /** Turn-end reasons meaning the turn failed: the face is sad. */
-export const FAILED_REASONS = ["server", "failed", "iterationLimit"];
+export const FAILED_REASONS = ["server", "unreachable", "failed", "iterationLimit"];
 
 export interface MoodRule {
   /** null: no face for this turn (the footer shows none). */

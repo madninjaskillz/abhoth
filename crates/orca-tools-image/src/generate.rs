@@ -157,11 +157,9 @@ async fn send_and_decode(
         Some(h) => request.header(orca_core::engine_prefs::PREFER_HEADER, h),
         None => orca_core::engine_prefs::prefer(request, orca_core::engine_prefs::kinds::IMAGE),
     };
-    let response = match request
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .send()
-        .await
-    {
+    let request = request.header("Authorization", format!("Bearer {}", config.api_key));
+    let window = orca_core::client::reconnect::DEFAULT_WINDOW;
+    let response = match orca_core::client::reconnect::send_media(request, window).await {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
             return Err(format!(

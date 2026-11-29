@@ -309,10 +309,12 @@ async fn a_stream_that_dies_after_a_complete_text_tool_call_runs_it() {
 }
 
 #[tokio::test]
-async fn a_stream_that_dies_without_a_tool_call_is_not_retried_when_the_error_is_not_transient() {
+async fn a_stream_that_dies_mid_reply_without_a_tool_call_is_asked_again() {
+    // docs/GRACEFUL-RESTART.md: the connection dropped (a server restart). The partial reply is
+    // taken back and the same request sent again, at once.
     let server = FakeOpenAi::start(vec![
         Reply::text("I am about to look at the files and then").dying_after(3),
-        Reply::text("never asked"),
+        Reply::text("asked again"),
     ])
     .await;
     let work = tempfile::tempdir().unwrap();
@@ -320,7 +322,35 @@ async fn a_stream_that_dies_without_a_tool_call_is_not_retried_when_the_error_is
     let mut notices = Notices::default();
     let end = s.run_turn("q", &mut notices).await.unwrap();
     assert_eq!(end, TurnEnd::Done);
-    assert_eq!(server.requests().len(), 1);
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].body["messages"], reqs[1].body["messages"]);
+    assert!(
+        notices.0.iter().any(|n| n.contains("dropped mid-reply")),
+        "{:?}",
+        notices.0
+    );
+    assert!(
+        !notices
+            .0
+            .iter()
+            .any(|n| n.starts_with("Stream interrupted: "))
+    );
+    assert_eq!(s.last_assistant_response.as_deref(), Some("asked again"));
+}
+
+#[tokio::test]
+async fn a_stream_that_keeps_dying_mid_reply_is_asked_again_three_times() {
+    // Three quick re-asks; then the old rule: a broken stream is not a transient error, so
+    // the turn ends (no backup model).
+    let dying = || Reply::text("I am about to look at the files and then").dying_after(3);
+    let server = FakeOpenAi::start((0..6).map(|_| dying()).collect()).await;
+    let work = tempfile::tempdir().unwrap();
+    let mut s = session_with(config(&server, true), work.path());
+    let mut notices = Notices::default();
+    let end = s.run_turn("q", &mut notices).await.unwrap();
+    assert_eq!(end, TurnEnd::Done);
+    assert_eq!(server.requests().len(), 4);
     assert!(
         notices
             .0
@@ -332,8 +362,8 @@ async fn a_stream_that_dies_without_a_tool_call_is_not_retried_when_the_error_is
 }
 
 #[tokio::test]
-async fn a_stream_that_dies_before_any_text_fails_the_turn() {
-    // Nothing to salvage: the error ends the turn, as the C# exception does.
+async fn a_stream_that_dies_after_reasoning_only_is_asked_again() {
+    // It used to end the turn; now the request is sent again like any broken stream.
     let server = FakeOpenAi::start(vec![
         Reply {
             reasoning: "thinking".into(),
@@ -341,11 +371,14 @@ async fn a_stream_that_dies_before_any_text_fails_the_turn() {
         }
         .with_null_role_content()
         .dying_after(2),
+        Reply::text("answer"),
     ])
     .await;
     let work = tempfile::tempdir().unwrap();
     let mut s = session_with(config(&server, true), work.path());
-    assert!(s.run_turn("q", &mut NullObserver).await.is_err());
+    s.run_turn("q", &mut NullObserver).await.unwrap();
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(s.last_assistant_response.as_deref(), Some("answer"));
 }
 
 #[tokio::test]

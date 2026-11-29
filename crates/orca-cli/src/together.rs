@@ -222,6 +222,8 @@ pub fn start(parts: &Parts) -> Running {
     let mut threads = Vec::new();
     #[cfg(feature = "router")]
     if let Some(args) = parts.router.clone() {
+        // This process drains it on SIGTERM, after the web UI's turns (stop_on_sigterm).
+        orca_router::drain::embed();
         threads.push(spawn_part(
             "router",
             Backoff::default(),
@@ -265,6 +267,28 @@ pub fn start(parts: &Parts) -> Running {
     running
 }
 
+/// What Sothoth keeps of the drain limit for its own requests in flight, after the web UI's
+/// turns.
+#[allow(dead_code)] // unused off unix
+const ROUTER_RESERVE: Duration = Duration::from_secs(30);
+
+/// The drain limit: `ABHOTH_DRAIN_SECONDS`, default 120 s (Sothoth's own rule).
+#[allow(dead_code)] // unused off unix
+fn drain_limit() -> Duration {
+    #[cfg(feature = "router")]
+    {
+        orca_router::drain::limit()
+    }
+    #[cfg(not(feature = "router"))]
+    {
+        let secs = std::env::var("ABHOTH_DRAIN_SECONDS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(120);
+        Duration::from_secs(secs)
+    }
+}
+
 /// A part that is not running and will not be started again.
 fn stopped_with(why: &str) -> PartStatus {
     PartStatus {
@@ -278,9 +302,12 @@ fn stopped_with(why: &str) -> PartStatus {
 }
 
 impl Running {
-    /// SIGTERM (docker stop): the router and supervisor stop on it themselves (and are not
-    /// restarted); wait up to 10 s for them, then stop the process (the web UI listens for
-    /// Ctrl-C only).
+    /// SIGTERM (docker stop): a graceful drain (docs/GRACEFUL-RESTART.md) within
+    /// `ABHOTH_DRAIN_SECONDS` (default 120 s). The web UI starts no new turn and its running
+    /// turns get up to the limit less [`ROUTER_RESERVE`], while Sothoth still serves them; then
+    /// Sothoth stops accepting and lets the requests in flight finish until the limit; the
+    /// supervisor stops on SIGTERM itself. Then the process stops (a turn still running is told
+    /// why).
     fn stop_on_sigterm(&self) {
         #[cfg(unix)]
         {
@@ -293,7 +320,26 @@ impl Running {
                 };
                 term.recv().await;
                 stopping.store(true, Ordering::SeqCst);
-                tracing::info!("SIGTERM: stopping the other parts (if any), then the web UI");
+                let limit = drain_limit();
+                let started = std::time::Instant::now();
+                let deadline = started + limit;
+                tracing::info!(
+                    "SIGTERM: draining (up to {}s): the web UI's turns, then Sothoth's requests",
+                    limit.as_secs()
+                );
+                orca_webui::drain::begin();
+                let turns = orca_webui::drain::running_turns();
+                if turns > 0 {
+                    let web_deadline = deadline - ROUTER_RESERVE.min(limit / 2);
+                    let idle = orca_webui::drain::wait_idle(web_deadline).await;
+                    tracing::info!(
+                        "drain: web UI turns {} after {:.1}s",
+                        if idle { "finished" } else { "still running" },
+                        started.elapsed().as_secs_f64()
+                    );
+                }
+                #[cfg(feature = "router")]
+                orca_router::drain::begin(deadline);
                 let waited = tokio::task::spawn_blocking(move || {
                     let handles: Vec<_> = threads
                         .lock()
@@ -303,7 +349,16 @@ impl Running {
                         let _ = h.join();
                     }
                 });
-                let _ = tokio::time::timeout(Duration::from_secs(10), waited).await;
+                // The parts stop by the deadline; their runtimes take up to 5 s more.
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let _ = tokio::time::timeout(left + Duration::from_secs(6), waited).await;
+                let cut = orca_webui::drain::cut_running();
+                if cut > 0 {
+                    tracing::warn!("drain: {cut} web UI turn(s) stopped by the restart");
+                    // Let the browsers get the notice.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                tracing::info!("stopped after {:.1}s", started.elapsed().as_secs_f64());
                 orca_tools_shell::process::kill_all();
                 std::process::exit(0);
             });

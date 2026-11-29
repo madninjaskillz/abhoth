@@ -45,6 +45,10 @@ pub mod types {
     pub const UNCENSORED: &str = "uncensored";
     pub const AGENT_ENTRY: &str = "agentEntry";
     pub const AGENT_DELTA: &str = "agentDelta";
+    /// Take back the tail of the streamed reply: `{"assistant": n, "thinking": m}` UTF-16 units
+    /// of the current turn's assistant and thinking text (a stream that broke mid-reply is
+    /// asked again, `client::reconnect`).
+    pub const ASSISTANT_RETRACT: &str = "assistantRetract";
 }
 
 /// Why a turn ended, beyond its `outcome` ("done", "error", "cancelled"): the `reason` of a
@@ -63,6 +67,9 @@ pub mod reasons {
     pub const UNAVAILABLE: &str = "unavailable";
     /// The model server failed (other HTTP errors, unreachable, timed out, broken stream).
     pub const SERVER: &str = "server";
+    /// The model server could not be reached for the whole reconnect window (restarting or
+    /// down); requests were sent again until then (`client::reconnect`).
+    pub const UNREACHABLE: &str = "unreachable";
     /// The engine's turn failed.
     pub const FAILED: &str = "failed";
     /// The agent stopped at its iteration limit without finishing.
@@ -225,6 +232,18 @@ impl LiveEventBus {
         }
     }
 
+    /// Take back the tail of the streamed reply ([`types::ASSISTANT_RETRACT`]): the replay
+    /// buffer drops it too, so a client that connects later never sees it.
+    pub fn publish_retract(&self, assistant: usize, thinking: usize) {
+        if assistant + thinking == 0 {
+            return;
+        }
+        self.publish(
+            types::ASSISTANT_RETRACT,
+            json!({"assistant": assistant, "thinking": thinking}),
+        );
+    }
+
     /// Re-publish an event from elsewhere (a worker process), its seq shifted by `seq_offset`.
     pub fn forward(&self, ev: &LiveEvent, seq_offset: i64) {
         let mut s = self.state.lock().unwrap();
@@ -378,6 +397,10 @@ fn remember(s: &mut BusState, ev: &LiveEvent, is_text: bool) {
     ) {
         return;
     }
+    if ev.kind == types::ASSISTANT_RETRACT {
+        retract(s, ev);
+        return;
+    }
     if is_text
         && let Some((last, true)) = s.turn.back_mut()
         && last.kind == ev.kind
@@ -395,6 +418,37 @@ fn remember(s: &mut BusState, ev: &LiveEvent, is_text: bool) {
         s.turn.pop_front();
     }
     s.turn.push_back((ev.clone(), is_text));
+}
+
+/// [`types::ASSISTANT_RETRACT`] on the replay buffer: cut that many UTF-16 units of answer and
+/// thinking text off its trailing text events (the same rule as the web client's reducer).
+fn retract(s: &mut BusState, ev: &LiveEvent) {
+    let units = |k: &str| ev.data[k].as_u64().unwrap_or(0) as usize;
+    let mut left = [
+        (types::ASSISTANT_DELTA, units("assistant")),
+        (types::THINKING_DELTA, units("thinking")),
+    ];
+    while let Some((last, _)) = s.turn.back_mut() {
+        let Some(slot) = left.iter_mut().find(|(k, _)| *k == last.kind) else {
+            break;
+        };
+        if slot.1 == 0 {
+            break;
+        }
+        let text: Vec<u16> = last.data["text"]
+            .as_str()
+            .unwrap_or_default()
+            .encode_utf16()
+            .collect();
+        if text.len() <= slot.1 {
+            slot.1 -= text.len();
+            s.turn.pop_back();
+        } else {
+            let keep = String::from_utf16_lossy(&text[..text.len() - slot.1]);
+            slot.1 = 0;
+            last.data = json!({"text": keep});
+        }
+    }
 }
 
 /// `LiveEventBus.Truncate`: at most `max` UTF-16 units, then "… (N more characters)" with the
@@ -539,6 +593,39 @@ mod tests {
         let s2 = seen.clone();
         let sub = bus.subscribe(move |e| s2.lock().unwrap().push(e.clone()));
         (sub, seen)
+    }
+
+    #[test]
+    fn a_retract_trims_the_replay_buffer_and_reaches_subscribers() {
+        let bus = Arc::new(LiveEventBus::new());
+        let (_sub, seen) = collecting(&bus);
+        bus.publish_turn_start(0, "web");
+        bus.publish_text(types::ASSISTANT_DELTA, "Earlier. ");
+        bus.publish(types::NOTICE, json!({"level": "info", "text": "n"}));
+        bus.publish_text(types::THINKING_DELTA, "hmm");
+        bus.publish_text(types::ASSISTANT_DELTA, "Broken ");
+        bus.publish_text(types::ASSISTANT_DELTA, "off");
+        bus.publish_retract(10, 3);
+        bus.publish_text(types::ASSISTANT_DELTA, "Whole");
+        let turn = bus.current_turn_events();
+        let kinds: Vec<&str> = turn.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                types::TURN_START,
+                types::ASSISTANT_DELTA,
+                types::NOTICE,
+                types::ASSISTANT_DELTA
+            ]
+        );
+        assert_eq!(turn[1].data["text"], "Earlier. ");
+        assert_eq!(turn[3].data["text"], "Whole");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == types::ASSISTANT_RETRACT && e.data["assistant"] == 10)
+        );
     }
 
     #[test]

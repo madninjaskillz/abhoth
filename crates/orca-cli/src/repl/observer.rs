@@ -192,6 +192,21 @@ impl AgentObserver for TurnObserver {
         self.console
             .markup_line(&format!("[yellow]{}[/]", escape(message)));
     }
+
+    fn on_reconnecting(&mut self, status: &str) {
+        self.end_line();
+        self.console
+            .markup_line(&format!("[dim]{}[/]", escape(status)));
+    }
+
+    fn on_retract(&mut self, assistant: usize, reasoning: usize) {
+        // Printed text stays on the terminal: say that the reply above starts over.
+        if assistant + reasoning > 0 && !self.suppressed {
+            self.end_line();
+            self.console
+                .markup_line("[dim](the reply above was cut off; it is asked again)[/]");
+        }
+    }
 }
 
 #[cfg(test)]

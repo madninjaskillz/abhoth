@@ -18,6 +18,9 @@ services:
     image: abhoth:latest
     restart: unless-stopped
     init: false                       # the image runs tini itself
+    # A stop drains first (docs/GRACEFUL-RESTART.md): up to ABHOTH_DRAIN_SECONDS (120) for the
+    # turns and requests in flight, so Docker must wait longer than that before SIGKILL.
+    stop_grace_period: 150s
     # Linux: host networking (the router's ports and the model servers on the LAN, no port
     # list to keep in step). Elsewhere (Docker Desktop), delete this line and use `ports:`.
     network_mode: host

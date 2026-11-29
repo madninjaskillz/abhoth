@@ -568,6 +568,10 @@ impl ControlBackend for ConfigBackend {
         self.tx.subscribe()
     }
 
+    fn reload_from_disk(&self) {
+        self.reload();
+    }
+
     async fn check_config(&self, text: &str) -> CheckResult {
         let current = self.main_text();
         let diff = line_diff(&current, text);

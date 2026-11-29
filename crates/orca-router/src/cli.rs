@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -404,7 +404,9 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
         shim = started.shim;
         state_dir = Some(started.state_dir);
     }
+    // The listeners drained on stop (gateway, lb, slots), and the rest (stopped at once).
     let mut tasks = Vec::new();
+    let mut other_tasks = Vec::new();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let mut bind = |addr: String, mode: Mode| -> Result<()> {
         let std_l =
@@ -519,13 +521,17 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
         std_l.set_nonblocking(true)?;
         let l = tokio::net::TcpListener::from_std(std_l)?;
         eprintln!("abhoth router: profiles shim on {addr}");
-        tasks.push(tokio::spawn(async move {
+        other_tasks.push(tokio::spawn(async move {
             if let Err(e) = crate::switch::shim_backend::serve(l, shim).await {
                 eprintln!("abhoth router: profiles shim: {e}");
             }
         }));
     }
     tokio::spawn(crate::reload::watch(st.clone(), Duration::from_secs(2)));
+    tokio::spawn(crate::reload::watch_control(
+        st.clone(),
+        Duration::from_secs(2),
+    ));
     tokio::spawn(crate::ondemand::background(st.clone()));
     tokio::spawn(crate::observe::run(st.clone()));
     tokio::spawn(crate::observe::canary(st.clone()));
@@ -541,11 +547,30 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
             }
         });
     }
-    shutdown_signal().await;
-    eprintln!("abhoth router: stopping");
+    // Graceful drain (drain.rs): stop accepting (clients retry until the next process
+    // answers), let the requests and streams in flight finish, until the deadline.
+    crate::drain::wait_for_stop().await;
+    let deadline =
+        crate::drain::deadline().unwrap_or_else(|| Instant::now() + crate::drain::limit());
+    let started = Instant::now();
+    eprintln!(
+        "abhoth router: draining: new connections refused, up to {}s for the requests in flight",
+        deadline.saturating_duration_since(started).as_secs()
+    );
     let _ = tx.send(true);
-    for t in tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(10), t).await;
+    for t in other_tasks {
+        t.abort();
+    }
+    let all = futures_util::future::join_all(tasks);
+    match tokio::time::timeout_at(deadline.into(), all).await {
+        Ok(_) => eprintln!(
+            "abhoth router: drained in {:.1}s; stopping",
+            started.elapsed().as_secs_f64()
+        ),
+        Err(_) => eprintln!(
+            "abhoth router: drain limit reached after {:.0}s; stopping with requests still in flight",
+            started.elapsed().as_secs_f64()
+        ),
     }
     Ok(0)
 }

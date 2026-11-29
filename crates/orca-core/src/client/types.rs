@@ -332,6 +332,13 @@ pub enum StreamEvent {
     UpdateEnd {
         tool_call_delta: bool,
     },
+    /// The server could not be reached (or the stream broke before anything of the reply
+    /// arrived) and the request is being sent again (`client::reconnect`). Nothing of this
+    /// response has been reported yet; `status` is the line to show.
+    Reconnecting {
+        waited: std::time::Duration,
+        status: String,
+    },
 }
 
 /// One raw tool-call fragment of a streamed update, as the server sent it (the C# client's

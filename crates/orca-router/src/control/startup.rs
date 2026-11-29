@@ -1232,12 +1232,10 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
     })?;
     let c = Arc::new(l.config);
     // Bridges (ROUTER-MEDIA-PLAN.md 13): `/bridge/ws` and `/admin/api/bridges`, with the control
-    // plane on or off.
-    {
-        let hub = crate::bridges::Hub::new(std::path::Path::new(&c.router.state_dir), c.clone());
-        crate::bridges::install(hub.clone());
-        let _ = st.bridges.set(hub);
-    }
+    // plane on or off. Its base is the config as last loaded (saved or edited by hand).
+    let hub = crate::bridges::Hub::new(std::path::Path::new(&c.router.state_dir), c.clone());
+    crate::bridges::install(hub.clone());
+    let _ = st.bridges.set(hub.clone());
     if !c.control.enabled {
         // The admin pages still work (D151): config forms, admin keys; nothing switches.
         let message = match crate::control_api::install_admin_only(st, main, &c) {
@@ -1314,11 +1312,14 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
     }
     let running = Arc::new(Mutex::new(running));
 
+    // The overlay reads the config as last loaded, so a saved or hand-edited router.toml
+    // changes the routes and cloud providers without a restart (`reload::watch_control`
+    // applies it again).
     let ov = {
-        let (c, server, running) = (c.clone(), server.clone(), running.clone());
+        let (hub, server, running) = (hub.clone(), server.clone(), running.clone());
         Arc::new(move |rc: &mut RouterConfig| {
             let r = running.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            overlay(&c, &server, &r, rc);
+            overlay(&hub.base(), &server, &r, rc);
         })
     };
     st.overlay.set(ov).ok();

@@ -184,6 +184,26 @@ function closeStreaming(items: ChatItem[]): ChatItem[] {
   return items;
 }
 
+/** Cut `assistant` and `thinking` characters off the trailing assistant/thinking items. */
+export function retractText(items: ChatItem[], assistant: number, thinking: number): ChatItem[] {
+  const left: Record<string, number> = { assistant, thinking };
+  const out = items.slice();
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    if (last.kind !== "assistant" && last.kind !== "thinking") break;
+    const n = left[last.kind];
+    if (!n) break;
+    if (last.text.length <= n) {
+      left[last.kind] = n - last.text.length;
+      out.pop();
+    } else {
+      left[last.kind] = 0;
+      out[out.length - 1] = { ...last, text: last.text.slice(0, last.text.length - n) };
+    }
+  }
+  return out;
+}
+
 /** Fold one event into the transcript (pure; also used for a snapshot's current turn). */
 function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
   const d = ev.data ?? {};
@@ -208,6 +228,10 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
       }
       return { items: [...closeStreaming(items), { kind, key: nextKey++, text: d.text ?? "", streaming: true }] };
     }
+    case "assistantRetract":
+      // A stream broke mid-reply and is asked again: drop the text it had shown (UTF-16 units,
+      // as JS strings count), from the end, as the server's replay buffer does.
+      return { items: retractText(state.items, d.assistant ?? 0, d.thinking ?? 0) };
     case "toolCall":
       return {
         items: [

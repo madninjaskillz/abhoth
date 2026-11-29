@@ -51,7 +51,7 @@ impl ChatBackend for super::OpenAiClient {
 /// so another server may answer.
 pub fn is_transport_failure(e: &ChatError) -> bool {
     match e {
-        ChatError::Transport { .. } | ChatError::Timeout(_) => true,
+        ChatError::Transport { .. } | ChatError::Timeout(_) | ChatError::Unreachable { .. } => true,
         ChatError::Http { status, .. } => *status >= 500,
         _ => false,
     }

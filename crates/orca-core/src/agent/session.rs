@@ -59,6 +59,15 @@ pub trait AgentObserver: Send {
     /// summary is requested (the buffer starts over with its answer), `Some(prose)` when the
     /// model's earlier wrap-up stands instead.
     fn on_wrap_up(&mut self, _replacement: Option<&str>) {}
+    /// The model server could not be reached and the request is being sent again
+    /// (`client::reconnect`): a quiet status line, not an error.
+    fn on_reconnecting(&mut self, status: &str) {
+        self.on_notice(status);
+    }
+    /// Take back the last `assistant` and `reasoning` UTF-16 units streamed by `on_text` and
+    /// `on_reasoning`: the stream broke mid-reply and the request is asked again, so that text
+    /// would otherwise show twice.
+    fn on_retract(&mut self, _assistant: usize, _reasoning: usize) {}
 }
 
 pub struct NullObserver;
@@ -110,6 +119,9 @@ pub struct AgentSession {
     pub total_output_tokens: i64,
     /// Text chunks of the last streamed reply (token fallback when the server sends no usage).
     pub(super) last_chunk_count: i64,
+    /// UTF-16 units of answer and reasoning text the last stream showed (taken back when that
+    /// stream broke and is asked again).
+    pub(super) last_stream_shown: (usize, usize),
     pub last_assistant_response: Option<String>,
     /// Files read (or written) this session with their mtime then: read-before-edit.
     pub files_read: std::collections::HashMap<std::path::PathBuf, Option<std::time::SystemTime>>,
@@ -205,6 +217,7 @@ impl AgentSession {
             files_modified: Vec::new(),
             total_output_tokens: 0,
             last_chunk_count: 0,
+            last_stream_shown: (0, 0),
             last_assistant_response: None,
             files_read: Default::default(),
             record_raw_arguments: false,

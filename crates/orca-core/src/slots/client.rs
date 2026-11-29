@@ -249,6 +249,10 @@ impl FactoryParts {
         settings.idle_timeout = Duration::from_secs(lm.streaming_timeout_seconds.max(1) as u64);
         settings.echo_reasoning = echo;
         settings.direct = direct;
+        if direct {
+            // A copy that cannot be reached fails over to another copy at once.
+            settings.reconnect_window = Duration::ZERO;
+        }
         settings.session_field = self.config.agent.uncensored.field();
         settings.uncensored_gate =
             Some(crate::client::uncensored_gate::UncensoredGate::for_config(

@@ -71,6 +71,8 @@ pub trait ControlBackend: Send + Sync {
     fn leases(&self) -> LeasesView;
     fn routes(&self) -> Vec<RouteView>;
     fn subscribe(&self) -> broadcast::Receiver<Event>;
+    /// Read the control config file again (it was edited by hand: `reload::watch_control`).
+    fn reload_from_disk(&self) {}
 
     async fn check_config(&self, text: &str) -> CheckResult;
     /// Save with optimistic concurrency: `if_match` must be the current rev.
@@ -786,7 +788,11 @@ fn events(b: Arc<dyn ControlBackend>) -> Response {
             if let Some(e) = first {
                 return Some((Ok::<_, Infallible>(sse(&e)), (rx, None, b)));
             }
-            let next = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
+            // A drain (a restart) ends the stream: the page reconnects to the next process.
+            let next = tokio::select! {
+                n = tokio::time::timeout(Duration::from_secs(15), rx.recv()) => n,
+                _ = crate::drain::started() => return None,
+            };
             let chunk = match next {
                 Err(_) => Bytes::from_static(b": keepalive\n\n"),
                 Ok(Ok(e)) => sse(&e),

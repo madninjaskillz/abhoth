@@ -44,3 +44,33 @@ test("the uncensored event flips the marker, and the command's answer shows as a
   s.getState().applyEvents([{ seq: 5, type: "uncensored", at: "", data: { on: true } }]);
   assert.equal(s.getState().uncensored, false);
 });
+
+test("a retract takes back the tail of the streamed reply, and the retried stream carries on", () => {
+  const s = sessionStore("retract");
+  s.getState().loadSnapshot(snapshot());
+  s.getState().applyEvents([
+    { seq: 11, type: "thinkingDelta", at: "", data: { text: "Let me think" } },
+    { seq: 12, type: "assistantDelta", at: "", data: { text: "Hello wor" } },
+    { seq: 13, type: "assistantRetract", at: "", data: { assistant: 9, thinking: 12 } },
+    { seq: 14, type: "notice", at: "", data: { level: "info", text: "asking again" } },
+    { seq: 15, type: "assistantDelta", at: "", data: { text: "Hello world" } },
+  ]);
+  const items = s.getState().items;
+  assert.deepEqual(
+    items.map((i) => i.kind),
+    ["notice", "assistant"],
+  );
+  const last = items.at(-1);
+  assert.equal(last?.kind === "assistant" ? last.text : "", "Hello world");
+});
+
+test("a retract stops at text from before the broken stream", () => {
+  const s = sessionStore("retract-partial");
+  s.getState().loadSnapshot(snapshot());
+  s.getState().applyEvents([
+    { seq: 11, type: "assistantDelta", at: "", data: { text: "Earlier. Broken" } },
+    { seq: 12, type: "assistantRetract", at: "", data: { assistant: 7, thinking: 0 } },
+  ]);
+  const last = s.getState().items.at(-1);
+  assert.equal(last?.kind === "assistant" ? last.text : "", "Earlier.");
+});

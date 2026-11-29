@@ -3,12 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::f32_json;
+use super::reconnect;
 use super::served_models::{self, ServedModels};
 use super::tool_images;
 use super::types::{
@@ -37,6 +39,17 @@ pub enum ChatError {
     /// An error message the server gave some other way (the server error probe).
     #[error("{0}")]
     Server(String),
+    /// The server could not be reached for the whole reconnect window
+    /// (`ClientSettings::reconnect_window`): it is restarting or down.
+    #[error(
+        "The model server at {host} has not answered for {} s: it is restarting or down. Send the prompt again once it is back. (Last error: {last})",
+        waited.as_secs()
+    )]
+    Unreachable {
+        host: String,
+        waited: Duration,
+        last: String,
+    },
     /// The stream broke after it had started (the connection dropped, a chunk could not be
     /// read). `partial` holds what arrived before, without tool calls: the C# client only
     /// surfaces those once the stream has ended.
@@ -68,6 +81,7 @@ impl ChatError {
             ChatError::Http { status: 429, .. } => reasons::RATE_LIMITED,
             ChatError::Http { status: 402, .. } => reasons::QUOTA,
             ChatError::NoModel => reasons::NO_MODEL,
+            ChatError::Unreachable { .. } => reasons::UNREACHABLE,
             _ => reasons::SERVER,
         }
     }
@@ -98,6 +112,9 @@ pub struct ClientSettings {
     /// Whether the server takes images (`lmStudio.vision`); `None` = ask the server once
     /// ([`super::tool_images::supports_vision`]).
     pub vision: Option<bool>,
+    /// How long a request that cannot reach the server is sent again ([`super::reconnect`]);
+    /// zero = fail at once (a slot copy, whose caller fails over to another copy).
+    pub reconnect_window: Duration,
 }
 
 impl ClientSettings {
@@ -117,6 +134,7 @@ impl ClientSettings {
             uncensored_gate: None,
             direct: false,
             vision: None,
+            reconnect_window: super::reconnect::DEFAULT_WINDOW,
         }
     }
 }
@@ -362,14 +380,28 @@ impl OpenAiClient {
     ) -> Result<ChatResponse, ChatError> {
         let body = self.build_body_with(messages, options, false, session_field, drop)?;
         let requested = body["model"].as_str().map(str::to_string);
-        self.served.begin(actor);
-        let response = self.send(&body).await?;
-        self.note_header(actor, &response);
-        let url = self.endpoint();
-        let text = tokio::time::timeout(self.settings.request_timeout, response.text())
-            .await
-            .map_err(|_| ChatError::Timeout(self.settings.request_timeout))?
-            .map_err(|source| ChatError::Transport { url, source })?;
+        let mut retry = Retry::default();
+        let mut quiet = |_: Duration, _: String| {};
+        let text = loop {
+            self.served.begin(actor);
+            let response = self
+                .send_reconnecting(&body, &mut retry, &mut quiet)
+                .await?;
+            self.note_header(actor, &response);
+            let url = self.endpoint();
+            match tokio::time::timeout(self.settings.request_timeout, response.text())
+                .await
+                .map_err(|_| ChatError::Timeout(self.settings.request_timeout))?
+            {
+                Ok(text) => break text,
+                // The connection broke while the answer was read: nothing was reported yet.
+                Err(source) if reconnect::is_retryable_transport(&source) || source.is_body() => {
+                    let e = ChatError::Transport { url, source };
+                    self.wait_or_give_up(e, &mut retry, &mut quiet).await?;
+                }
+                Err(source) => return Err(ChatError::Transport { url, source }),
+            }
+        };
         let v: Value =
             serde_json::from_str(&text).map_err(|e| ChatError::Protocol(format!("{e}: {text}")))?;
         let mut out = ChatResponse {
@@ -562,9 +594,77 @@ impl OpenAiClient {
     ) -> Result<ChatResponse, ChatError> {
         let body = self.build_body_with(messages, options, true, session_field, drop)?;
         let requested = body["model"].as_str().map(str::to_string);
+        let mut retry = Retry::default();
+        loop {
+            let delivered = AtomicBool::new(false);
+            let broke = AtomicBool::new(false);
+            let result = self
+                .stream_attempt(
+                    actor,
+                    &body,
+                    requested.as_deref(),
+                    on_event,
+                    on_tool_delta
+                        .as_mut()
+                        .map(|f| &mut **f as &mut (dyn FnMut(&ToolCallDelta) + Send)),
+                    (&delivered, &broke),
+                    &mut retry,
+                )
+                .await;
+            match result {
+                // The stream broke before anything of the reply was reported: send it again
+                // (reconnect.rs). A stream that broke mid-reply is the agent loop's to retry.
+                Err(e @ ChatError::Interrupted { .. })
+                    if broke.load(Ordering::SeqCst) && !delivered.load(Ordering::SeqCst) =>
+                {
+                    let mut notify = |waited: Duration, status: String| {
+                        on_event(StreamEvent::Reconnecting { waited, status });
+                    };
+                    self.wait_or_give_up(e, &mut retry, &mut notify).await?;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// One attempt of [`Self::stream_raw`]: the request (sent again while the server cannot be
+    /// reached), then its stream. `flags`: (anything of the reply was reported, the connection
+    /// broke: not an error the server sent).
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_attempt(
+        &self,
+        actor: &str,
+        body: &Value,
+        requested: Option<&str>,
+        on_event: &mut (dyn FnMut(StreamEvent) -> StreamControl + Send),
+        on_tool_delta: Option<&mut (dyn FnMut(&ToolCallDelta) + Send)>,
+        flags: (&AtomicBool, &AtomicBool),
+        retry: &mut Retry,
+    ) -> Result<ChatResponse, ChatError> {
+        let (delivered, broke) = flags;
         self.served.begin(actor);
-        let response = self.send(&body).await?;
+        let response = {
+            let mut notify = |waited: Duration, status: String| {
+                on_event(StreamEvent::Reconnecting { waited, status });
+            };
+            self.send_reconnecting(body, retry, &mut notify).await?
+        };
         self.note_header(actor, &response);
+        let mut seen = |e: StreamEvent| -> StreamControl {
+            if !matches!(e, StreamEvent::UpdateEnd { .. } | StreamEvent::Usage(_)) {
+                delivered.store(true, Ordering::SeqCst);
+            }
+            on_event(e)
+        };
+        let mut tool_delta = on_tool_delta.map(|f| {
+            move |d: &ToolCallDelta| {
+                delivered.store(true, Ordering::SeqCst);
+                f(d)
+            }
+        });
+        let mut on_tool_delta = tool_delta
+            .as_mut()
+            .map(|f| f as &mut (dyn FnMut(&ToolCallDelta) + Send));
 
         let idle = self.settings.idle_timeout;
         let mut bytes = response.bytes_stream();
@@ -582,6 +682,7 @@ impl OpenAiClient {
             let chunk = match chunk {
                 Ok(c) => c,
                 Err(e) => {
+                    broke.store(true, Ordering::SeqCst);
                     // No URL in the message: C# shows the transport's own words, and a port
                     // number must not look like a status code to the retry classifier.
                     failure = Some(format!(
@@ -595,7 +696,7 @@ impl OpenAiClient {
                 if data.trim() == "[DONE]" {
                     break 'outer;
                 }
-                match acc.apply_observed(&data, on_event, on_tool_delta.as_deref_mut()) {
+                match acc.apply_observed(&data, &mut seen, on_tool_delta.as_deref_mut()) {
                     Ok(StreamControl::Continue) => {}
                     Ok(StreamControl::Stop) => {
                         stopped = true;
@@ -610,7 +711,7 @@ impl OpenAiClient {
                     served_done = true;
                     self.served.complete(
                         actor,
-                        requested.as_deref(),
+                        requested,
                         acc.model.as_deref(),
                         self.settings.direct,
                     );
@@ -622,7 +723,7 @@ impl OpenAiClient {
                 if data.trim() == "[DONE]" {
                     continue;
                 }
-                match acc.apply_observed(&data, on_event, on_tool_delta.as_deref_mut()) {
+                match acc.apply_observed(&data, &mut seen, on_tool_delta.as_deref_mut()) {
                     Ok(StreamControl::Continue) => {}
                     Ok(StreamControl::Stop) => {
                         stopped = true;
@@ -641,7 +742,7 @@ impl OpenAiClient {
             self.served.for_actor(actor).and_then(|s| s.served)
         } else {
             self.served
-                .complete(actor, requested.as_deref(), None, self.settings.direct)
+                .complete(actor, requested, None, self.settings.direct)
                 .served
         };
         if let Some(message) = failure {
@@ -657,6 +758,78 @@ impl OpenAiClient {
         out.stopped = stopped;
         out.served_model = served;
         Ok(out)
+    }
+
+    /// [`Self::send`], sent again while the failure means the server is not there right now
+    /// ([`reconnect`]) and the reconnect window lasts. `notify` sees each status line.
+    async fn send_reconnecting(
+        &self,
+        body: &Value,
+        retry: &mut Retry,
+        notify: &mut (dyn FnMut(Duration, String) + Send),
+    ) -> Result<reqwest::Response, ChatError> {
+        loop {
+            match self.send(body).await {
+                Ok(r) => {
+                    if retry.attempt > 0 {
+                        tracing::info!(
+                            "Model server answering again after {:.1}s ({} retries)",
+                            retry.waited().as_secs_f64(),
+                            retry.attempt
+                        );
+                    }
+                    return Ok(r);
+                }
+                Err(e) if is_retryable(&e) => self.wait_or_give_up(e, retry, notify).await?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// After a failure worth retrying: wait for the next attempt, or give up with `e` (no
+    /// reconnect window: a slot copy) or [`ChatError::Unreachable`] once the window is over.
+    async fn wait_or_give_up(
+        &self,
+        e: ChatError,
+        retry: &mut Retry,
+        notify: &mut (dyn FnMut(Duration, String) + Send),
+    ) -> Result<(), ChatError> {
+        let window = self.settings.reconnect_window;
+        if window.is_zero() {
+            return Err(e);
+        }
+        let first = *retry.first_failure.get_or_insert_with(Instant::now);
+        let waited = first.elapsed();
+        let delay = reconnect::backoff(retry.attempt);
+        if waited + delay > window {
+            tracing::warn!(
+                "Model server unreachable for {:.0}s, giving up: {}",
+                waited.as_secs_f64(),
+                short_error(&e)
+            );
+            return Err(ChatError::Unreachable {
+                host: reconnect::host_of(&self.settings.base_url).to_string(),
+                waited,
+                last: short_error(&e),
+            });
+        }
+        tracing::warn!(
+            "Model server not answering (retry {} in {:.1}s, {:.1}s so far): {}",
+            retry.attempt + 1,
+            delay.as_secs_f64(),
+            waited.as_secs_f64(),
+            short_error(&e)
+        );
+        // The first retry, then about every 30 s.
+        if retry.attempt.is_multiple_of(6) {
+            notify(
+                waited,
+                reconnect::status_line(retry.attempt == 0, waited, window),
+            );
+        }
+        retry.attempt += 1;
+        tokio::time::sleep(delay).await;
+        Ok(())
     }
 
     async fn send(&self, body: &Value) -> Result<reqwest::Response, ChatError> {
@@ -694,6 +867,43 @@ impl OpenAiClient {
                 return;
             }
         }
+    }
+}
+
+/// Retries of one request while the server cannot be reached ([`reconnect`]).
+#[derive(Default)]
+struct Retry {
+    first_failure: Option<Instant>,
+    attempt: u32,
+}
+
+impl Retry {
+    fn waited(&self) -> Duration {
+        self.first_failure.map(|t| t.elapsed()).unwrap_or_default()
+    }
+}
+
+/// Whether a failed send means the server is not there right now ([`reconnect`]).
+fn is_retryable(e: &ChatError) -> bool {
+    match e {
+        ChatError::Transport { source, .. } => reconnect::is_retryable_transport(source),
+        ChatError::Http { status, body, .. } => reconnect::is_retryable_status(*status, body),
+        _ => false,
+    }
+}
+
+/// A failure in a few words, without the URL (for the log and [`ChatError::Unreachable`]).
+fn short_error(e: &ChatError) -> String {
+    match e {
+        ChatError::Transport { source, .. } => {
+            let text = error_chain(source);
+            match source.url() {
+                Some(u) => text.replace(&format!(" for url ({u})"), ""),
+                None => text,
+            }
+        }
+        ChatError::Http { status, .. } => format!("HTTP {status}"),
+        other => other.to_string(),
     }
 }
 

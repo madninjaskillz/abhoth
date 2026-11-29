@@ -179,7 +179,11 @@ pub fn events(cp: Arc<ControlPlane>, p: Principal) -> Response {
             return Some((Ok::<_, Infallible>(f), s));
         }
         loop {
-            let next = tokio::time::timeout(Duration::from_secs(15), s.rx.recv()).await;
+            // A drain (a restart) ends the stream: the page reconnects to the next process.
+            let next = tokio::select! {
+                n = tokio::time::timeout(Duration::from_secs(15), s.rx.recv()) => n,
+                _ = crate::drain::started() => return None,
+            };
             let ev = match next {
                 Err(_) => return Some((Ok(Bytes::from_static(b": keepalive\n\n")), s)),
                 Ok(Err(broadcast::error::RecvError::Closed)) => return None,

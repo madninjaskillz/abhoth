@@ -28,6 +28,34 @@ pub fn reload_now(st: &Arc<AppState>) -> Result<String, String> {
     }
 }
 
+/// Watch the control config (`router.toml` / `sothoth.toml`) too: a hand edit is read again
+/// (the standing and media engines, the bridges and the overlay follow the loaded file), and
+/// once a new revision is loaded (a hand edit or an admin save) the overlay is applied again,
+/// so routes and cloud providers change without a restart. Invalid files keep the old one.
+pub async fn watch_control(st: Arc<AppState>, every: Duration) {
+    let Some(cp) = st.control.get().cloned() else {
+        return;
+    };
+    let doc = cp.backend.config();
+    let path = std::path::PathBuf::from(&doc.path);
+    let mut sig = FileSig::of(&path);
+    let mut rev = doc.rev;
+    loop {
+        tokio::time::sleep(every).await;
+        let now = FileSig::of(&path);
+        if now.is_some() && now != sig {
+            sig = now;
+            cp.backend.reload_from_disk();
+        }
+        let loaded = cp.backend.config().rev;
+        if loaded != rev {
+            rev = loaded;
+            st.reapply_overlay();
+            tracing::info!("router: control config rev {rev} applied (routes, cloud providers)");
+        }
+    }
+}
+
 /// Watch the config file; returns when `stop` fires.
 pub async fn watch(st: Arc<AppState>, every: Duration) {
     let Some(path) = st.config_path.clone() else {

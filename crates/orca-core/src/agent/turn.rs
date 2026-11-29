@@ -51,6 +51,8 @@ pub(super) struct LoopState {
     pub test_fail_retries: u32,
     pub same_model_retry_attempts: u32,
     pub total_retry_delay: Duration,
+    /// Streams that broke mid-reply and were asked again since the last healthy one.
+    pub stream_drop_retries: u32,
     pub budget_advisory_injected: bool,
     pub task_brief: Option<String>,
     pub iterations_since_reminder: i32,
@@ -84,6 +86,9 @@ impl LoopState {
         self.same_model_retry_attempts = 0;
     }
 }
+
+/// Streams broken mid-reply that are asked again at once (before the usual delayed retries).
+const MAX_STREAM_DROP_RETRIES: u32 = 3;
 
 /// What to do after a failed request.
 enum Recovery {
@@ -220,6 +225,9 @@ impl AgentSession {
                         "Streaming timeout: no tokens received for {}s",
                         d.as_secs()
                     ));
+                    // What it showed before it went quiet is asked again.
+                    let (text, reasoning) = std::mem::take(&mut self.last_stream_shown);
+                    observer.on_retract(text, reasoning);
                     match self.retry_or_failover(&mut s, None, observer).await {
                         Recovery::Continue => {
                             iteration += 1;
@@ -327,10 +335,31 @@ impl AgentSession {
                 // tool call (the generation wasn't wasted); otherwise retry.
                 let salvageable = !response.tool_calls.is_empty()
                     || !tool_call_parser::parse_tool_calls_from_text(&response.text).is_empty();
+                if !salvageable && s.stream_drop_retries < MAX_STREAM_DROP_RETRIES {
+                    // The connection dropped mid-reply (a server restart): take the partial
+                    // reply back and ask again from the same conversation (it was never added),
+                    // at once; the client waits for the server to answer again. No tool of
+                    // this reply has run (calls only run once a reply is complete).
+                    s.stream_drop_retries += 1;
+                    tracing::warn!(
+                        target: log_lines::LOOP,
+                        "Stream broke mid-reply ({err}) \u{2014} asking again ({}/{MAX_STREAM_DROP_RETRIES})",
+                        s.stream_drop_retries
+                    );
+                    let (text, reasoning) = std::mem::take(&mut self.last_stream_shown);
+                    observer.on_retract(text, reasoning);
+                    observer.on_reconnecting(
+                        "Connection to the model server dropped mid-reply \u{2014} asking again\u{2026}",
+                    );
+                    iteration += 1;
+                    continue;
+                }
                 if !salvageable {
                     observer.on_notice(&format!(
                         "Stream interrupted: {err} \u{2014} partial text had no complete tool call."
                     ));
+                    let (text, reasoning) = std::mem::take(&mut self.last_stream_shown);
+                    observer.on_retract(text, reasoning);
                     match self.retry_or_failover(&mut s, Some(err), observer).await {
                         Recovery::Continue => {
                             iteration += 1;
@@ -345,6 +374,7 @@ impl AgentSession {
             } else {
                 // A healthy stream proves the connection is good again.
                 s.same_model_retry_attempts = 0;
+                s.stream_drop_retries = 0;
             }
 
             // The server's real prompt size becomes the base for the next estimate.

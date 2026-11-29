@@ -94,6 +94,11 @@ impl Hub {
         *self.base.write().unwrap() = base;
     }
 
+    /// `router.toml` as last loaded (without the bridges).
+    pub fn base(&self) -> Arc<ControlConfig> {
+        self.base.read().unwrap().clone()
+    }
+
     /// `router.toml` as last loaded, with the bridges merged in ([`effective_with`]): what the
     /// media routes place on (D153).
     pub fn config(&self) -> ControlConfig {

@@ -116,13 +116,16 @@ fn call(
 
 /// Send; the answer's bytes, its content type and the "served by" line, or the tool's error.
 async fn send(c: Call, what: &str) -> Result<(Vec<u8>, String, Option<String>), String> {
-    let r = c.rb.send().await.map_err(|e| {
-        if e.is_timeout() {
-            format!("The {what} engine did not answer in time.")
-        } else {
-            format!("Could not reach the {what} engine: {}", e.without_url())
-        }
-    })?;
+    let window = orca_core::client::reconnect::DEFAULT_WINDOW;
+    let r = orca_core::client::reconnect::send_media(c.rb, window)
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("The {what} engine did not answer in time.")
+            } else {
+                format!("Could not reach the {what} engine: {}", e.without_url())
+            }
+        })?;
     let status = r.status();
     let served = engine_prefs::served_line(r.headers()).or_else(|| {
         c.local

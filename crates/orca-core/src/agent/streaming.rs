@@ -49,6 +49,9 @@ struct Counters {
     update_text: String,
     /// "First token received from LLM" was logged.
     first_token_seen: bool,
+    /// UTF-16 units of answer and reasoning text shown so far.
+    shown_text: usize,
+    shown_reasoning: usize,
 }
 
 impl Counters {
@@ -98,6 +101,7 @@ impl AgentSession {
                         }
                         c.update_text.push_str(&t);
                         if !t.is_empty() {
+                            c.shown_text += t.encode_utf16().count();
                             observer.on_text(&t);
                         }
                     }
@@ -108,6 +112,7 @@ impl AgentSession {
                             c.budget_exceeded = true;
                         }
                         think.append_external_thinking(&r);
+                        c.shown_reasoning += r.encode_utf16().count();
                         observer.on_reasoning(&r);
                         if runaway_cap > 0 && c.thinking >= runaway_cap && c.text_parts == 0 {
                             c.runaway = true;
@@ -116,6 +121,7 @@ impl AgentSession {
                     }
                     StreamEvent::ToolCallStarted { .. } => c.note_first_token(),
                     StreamEvent::Usage(_) => {}
+                    StreamEvent::Reconnecting { status, .. } => observer.on_reconnecting(&status),
                     StreamEvent::UpdateEnd { tool_call_delta } => {
                         let reasoning = std::mem::take(&mut c.update_reasoning);
                         let text = std::mem::take(&mut c.update_text);
@@ -154,12 +160,14 @@ impl AgentSession {
                 .await
         };
 
+        self.last_stream_shown = (c.shown_text, c.shown_reasoning);
         let mut stream_error = None;
         let response = match result {
             Ok(r) => r,
-            // The stream died mid-response but text already arrived: keep it and let the
-            // loop decide whether it holds a complete tool call.
-            Err(ChatError::Interrupted { message, partial }) if partial.text_parts > 0 => {
+            // The stream died mid-response (the client already sent the request again while
+            // nothing had arrived): keep what came and let the loop decide whether it holds a
+            // complete tool call, or ask again.
+            Err(ChatError::Interrupted { message, partial }) => {
                 tracing::warn!(
                     target: STREAM,
                     "Stream died mid-response after {} text parts \u{2014} preserving partial output",
