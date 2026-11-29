@@ -84,7 +84,15 @@ pub async fn run(cx: &super::Cx<'_>, content_type: &str, raw: &Bytes) -> Tried {
         target: None,
         failed: vec![],
     };
-    let a = match parse(content_type, raw) {
+    let a = match parse(content_type, raw).and_then(|mut a| {
+        a.model = super::automodel::pick(
+            cx.c,
+            &[ModelKind::Stt],
+            a.model.as_deref(),
+            a.server.as_deref(),
+        )?;
+        Ok(a)
+    }) {
         Ok(a) => a,
         Err(e) => return fail(400, &e),
     };

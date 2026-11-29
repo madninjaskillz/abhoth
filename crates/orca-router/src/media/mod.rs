@@ -6,10 +6,15 @@
 //! - `/v1/images/*`: to the image API shim (phase 4 brings its logic into the router);
 //! - `/comfyui/*`: ComfyUI's API, UI and `/ws`, signed in only.
 //!
+//! A `model` the router does not have for the kind (or `auto`) is placed as if none was given
+//! and answered with `x-abhoth-model: auto(<requested>)` (automodel.rs); `name@server` pins
+//! stay strict.
+//!
 //! Each request goes to the best card that lists the kind (`cards.<id>.engines`), DeepThought
 //! before the bridges, and to the next one when an engine does not answer (place.rs). Answers
 //! stream back; request bodies have a limit per route.
 
+pub mod automodel;
 pub mod choices;
 pub mod comfy;
 pub mod images;
@@ -206,9 +211,18 @@ pub async fn handle(st: Arc<AppState>, ctx: RequestCtx, route: Route, req: Reque
         .get(prefer::HEADER)
         .map(|v| v.to_str().unwrap_or("\u{0}").to_string());
     let hint = Arc::new(prefer::Hint::new(raw.as_deref()));
-    let mut r = prefer::HINT
-        .scope(hint.clone(), handle_hinted(st, ctx, route, req))
+    let auto = Arc::new(std::sync::Mutex::new(None));
+    let mut r = automodel::AUTO
+        .scope(
+            auto.clone(),
+            prefer::HINT.scope(hint.clone(), handle_hinted(st, ctx, route, req)),
+        )
         .await;
+    if let Some(v) = automodel::outcome(&auto)
+        && let Ok(v) = axum::http::HeaderValue::from_str(&v)
+    {
+        r.headers_mut().insert(automodel::HEADER, v);
+    }
     let h = r.headers();
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     let served = match (
@@ -407,6 +421,9 @@ fn log(
         rec.insert("server".into(), json!(t.server));
         rec.insert("card".into(), json!(t.card));
         rec.insert("engine".into(), json!(t.engine));
+    }
+    if let Some(m) = automodel::current() {
+        rec.insert("model_auto".into(), json!(m));
     }
     rec.insert("status".into(), json!(r.status().as_u16()));
     rec.insert(

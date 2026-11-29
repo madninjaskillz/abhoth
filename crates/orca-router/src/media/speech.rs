@@ -154,7 +154,15 @@ pub fn targets(
 }
 
 pub async fn run(cx: &super::Cx<'_>, raw: &[u8]) -> Tried {
-    let a = match parse(raw) {
+    let a = match parse(raw).and_then(|mut a| {
+        a.model = super::automodel::pick(
+            cx.c,
+            &[ModelKind::Tts],
+            a.model.as_deref(),
+            a.server.as_deref(),
+        )?;
+        Ok(a)
+    }) {
         Ok(a) => a,
         Err(e) => {
             return Tried {

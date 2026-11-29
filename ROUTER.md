@@ -1047,7 +1047,7 @@ is inventory only:
 | `POST /v1/audio/speech` (OpenAI) | tts | `openai-speech` (store Kokoro/Chatterbox, Kokoro-FastAPI) or `synth` (tts-nano's `GET /synth`) |
 | `POST /v1/audio/transcriptions` (OpenAI, multipart, WAV) | stt | `wyoming` (the router speaks Wyoming itself; WAV is mixed to 16 kHz mono) or `openai-stt` |
 | `POST /v1/audio/music` (`{prompt, seconds, bpm, seed, negative}`) | music | `sa3`: waits and answers with the MP3; `?async=1` gives `202 {id, status_url}`, then `GET /v1/audio/music/<id>` and `/<id>.mp3` from the server that ran it |
-| `/v1/images/*` | image | `openai-images` (the image API shim, until phase 4 brings its logic in) |
+| `/v1/images/*` | image | `comfyui`: rendered by the router (phase 4, below); `openai-images` only when no recipe and ComfyUI are configured |
 | `/comfyui/*`, `/comfyui/@<server>/*`, `/comfyui/ws` | image, video | `comfyui`, passed through (redirects kept under the prefix); signed in only (an access key or the web UI session; a session only from this site) |
 
 - **Placement**: the cards whose `engines` list the kind and whose engine has a port there;
@@ -1094,8 +1094,9 @@ and a ComfyUI engine are configured (else they go to an `openai-images` engine a
 - A **recipe** is an image model with `needs` (its components by `role`: `diffusion`,
   `text_encoder`, `vae`, optional `lora`; each component's `artifacts.comfyui.file`) and an
   optional `recipe = { workflow = "qwen21", sigmas = "...", cfg = 1.0, edits = true, default =
-  false }`. A name or alias picks one; any other name gets the default recipe (`default = true`,
-  else `qwen-image`). `name@server` pins (`@truenas` means DeepThought, as in the shim).
+  false }`. A name or alias picks one; any other name, or `auto`, gets the default recipe
+  (`default = true`, else `qwen-image`) and `x-abhoth-model: auto(<name>)`. `name@server` pins
+  (`@truenas` means DeepThought, as in the shim); an unknown name pinned is a 400.
 - Sizes snap to the nearest ~1 MP bucket (1024x1024, 1184x896, 1248x832, 1376x768 and their
   portraits). The answer is `{"created", "backend", "model", "data": [{"b64_json"}]}`.
 - Only ComfyUIs whose last probe lists every file the recipe loads (never probed: the
@@ -1108,6 +1109,17 @@ and a ComfyUI engine are configured (else they go to an `openai-images` engine a
 - `/comfyui/prompt` with several ComfyUIs goes only to those whose probe lists every model file
   the workflow loads (400 naming the missing files when none does). ComfyUI's page works under
   `/comfyui/` (its URLs are relative), signed in.
+
+**Unknown media models are `auto` (0.16.40):** on the media routes (`/v1/images/*`,
+`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/audio/music`; video has no route yet and
+will follow the same rule) a `model` the router has no model of that kind for (by id or alias,
+not a component; an engine id that lists the kind counts as known), or the literal `auto`, means
+"the router decides": the request is placed exactly as if it named no model (images: the default
+recipe). It is not a 404. The answer carries `x-abhoth-model: auto(<requested>)`
+(`auto(auto)` for the literal), and the request log line has `"model_auto": "<requested>"`.
+Pins stay strict: `<unknown>@<server>` is a 400 naming `auto@<server>`, which lets the router
+pick the model on that server. A known model, with or without a pin, is unchanged. Chat routes
+(`/v1/chat/completions`, `/v1/completions`) are not affected.
 
 When every engine fails, the answer (503, or 429 when the last one said so, with its
 `Retry-After`) names each one tried and why, including the reason in an engine's or bridge's

@@ -2,7 +2,8 @@
 //! ROUTER-MEDIA-PLAN.md 4.3): the image API shim's logic over the ComfyUI engines.
 //!
 //! - A model name (or alias) is a recipe: an image model with `needs` (its components by
-//!   role) and an optional `recipe` table; an unknown name gets the default recipe.
+//!   role) and an optional `recipe` table; an unknown name, or `auto`, gets the default recipe
+//!   (answered with `x-abhoth-model: auto(<name>)`); an unknown name pinned `@server` is a 400.
 //! - Sizes snap to the nearest ~1 MP bucket (2K is off, as in the shim).
 //! - A request waits (FIFO, up to an hour) for an idle ComfyUI that has the recipe's files:
 //!   none of this router's renders on it and an empty ComfyUI queue. A render that fails there
@@ -750,12 +751,29 @@ pub async fn run(cx: &super::Cx<'_>, path: &str, content_type: &str, raw: &Bytes
         }
         None => (None, None),
     };
+    // `auto` (or `auto@server`) is the default recipe, as is a name the router does not have
+    let name = match name {
+        Some(n) if super::automodel::is_auto(&n) => {
+            super::automodel::note(&n);
+            None
+        }
+        n => n,
+    };
     let (p, redirected) = match resolve(cx.c, name.as_deref()) {
         Ok(x) => x,
         Err(e) => return fail(400, &e),
     };
-    if let Some(r) = &redirected {
-        tracing::info!("media: images: model {r} -> {}", p.model);
+    if let (Some(r), Some(n)) = (&redirected, &name) {
+        if let Some(pin) = &pin {
+            return fail(
+                400,
+                &format!(
+                    "unknown image model '{n}': a pinned '{n}@{pin}' must name a model the                      router has (use 'auto@{pin}' to let it pick)"
+                ),
+            );
+        }
+        tracing::info!("media: images: model {r} -> {} (auto)", p.model);
+        super::automodel::note(r);
     }
     if edit && !p.edits {
         return fail(400, &format!("{} does not do edits", p.model));
