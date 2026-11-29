@@ -24,7 +24,8 @@ jobs:
   # its image has the Android SDK, the NDK and Java 17 (the self-hosted runners have none).
   # Every run: a debug APK started on an emulator (both kept 3 days as the run's artifact). On a
   # release tag: the release APK signed with the release key (secrets ANDROID_KEYSTORE_B64,
-  # ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD, ANDROID_KEY_ALIAS) and attached to the
+  # ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD; the key's alias is "abhoth", not a secret,
+  # as a secret would mask the app's name in every log) and attached to the
   # release as abhoth-<version>-android-arm64.apk, which the app's update check looks for.
   # Notifications (FCM): with the GOOGLE_SERVICES_JSON secret (base64) the APK can receive them;
   # without it a placeholder builds the same code, which never receives (notifications off).
@@ -106,7 +107,7 @@ jobs:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_ALIAS: abhoth
         run: |
           set -euo pipefail
           export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
@@ -148,10 +149,13 @@ jobs:
           disable-animations: true
           script: |
             adb install -r "$RUNNER_TEMP/apk/abhoth-android-debug.apk"
+            adb shell pm grant app.abhoth.mobile android.permission.POST_NOTIFICATIONS
             adb shell monkey -p app.abhoth.mobile -c android.intent.category.LAUNCHER 1
             sleep 25
             adb exec-out screencap -p > "$RUNNER_TEMP/apk/android-connect.png"
             adb shell pidof app.abhoth.mobile
+            adb shell run-as app.abhoth.mobile ls -la files
+            adb shell run-as app.abhoth.mobile cat files/abhoth-device-dir
             adb logcat -d -t 400 | grep -iE "abhoth|tauri|RustStdoutStderr|AndroidRuntime" | tail -40 || true
 
       - uses: actions/upload-artifact@v7

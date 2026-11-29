@@ -144,8 +144,8 @@ is. CI uses the project's `google-services.json` from the `GOOGLE_SERVICES_JSON`
 (base64), or a placeholder that builds the same code and never receives.
 
 **Release APK:** each `abhoth-v*` tag builds the release APK (arm64), signs it with the release
-key (GitHub secrets `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`,
-`ANDROID_KEY_ALIAS`; RSA 4096, alias `abhoth`; the offline backup is the owner's) and attaches
+key (GitHub secrets `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`;
+RSA 4096, alias `abhoth`; the offline backup is the owner's) and attaches
 it to the release as `abhoth-<version>-android-arm64.apk`, which the app's update check
 prefers.
 
