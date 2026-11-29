@@ -398,6 +398,9 @@ fn log(
     );
     rec.insert("id".into(), json!(ctx.id));
     rec.insert("client".into(), json!(ctx.client));
+    if let Some(w) = &ctx.who {
+        rec.insert("who".into(), json!(w));
+    }
     rec.insert("path".into(), json!(path));
     rec.insert("kind".into(), json!(route.name()));
     if let Some(t) = t {

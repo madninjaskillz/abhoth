@@ -1606,6 +1606,21 @@ mapping is a clamp onto the target's list, so new engines only declare their lis
 - **Anonymous LAN** (`[access] anonymous_lan = ["lan-cidr"]`) keeps today's clients (Jarvis,
   the video pipelines) working without keys at cutover; each gets a key afterwards, and the
   option is removed later (open question 6).
+- **`[access] require_keys = true`** ends that for the HTTP API: chat, `/v1/models`,
+  `/v1/model/info`, `/v1/abhoth/engines`, the media routes and `/comfyui`, the card paths
+  (`/a/...`, `/<engine>/...`) and the `:8092` pool answer 401 to a caller with no key or a bad
+  one. Callers on the router's own machine (loopback, not passed on by a proxy) and the web
+  UI's signed-in proxy keep working; health, status, metrics, discovery, key requests, the
+  admin pages and the `:8098`/`:8099` listeners are unchanged; Wyoming (no keys in the
+  protocol) stays limited to `anonymous_lan`. Every request's caller is in the request log
+  (`"who": "service:jarvis-ha#4"`, never a key); refusals are logged and, once per caller and
+  path per 10 minutes, audited (`access.refused`). Off (the default), keyless LAN callers and
+  even a bad key are let in as before, named in the log (`anonymous-lan`, `invalid-key`).
+- **Router service keys**: `GET|POST /admin/api/service-keys` (`{name, scopes, note}`, the key
+  shown once) and `DELETE /admin/api/service-keys/{id}` issue named client keys with the web
+  UI's scopes from the router itself (admins only), for routers without the web UI or when an
+  admin works from the router's admin key. They live in their own `router.db` part
+  (`router_service_keys`); an older build ignores them.
 - Upstream (engine and cloud) keys are never visible to any principal.
 
 ### 11.2 Where the pages live

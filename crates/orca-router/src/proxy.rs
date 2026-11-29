@@ -25,6 +25,9 @@ pub struct RequestCtx {
     pub started: Option<Instant>,
     /// The TCP peer (never a forwarded header): access rules use this.
     pub peer: Option<std::net::IpAddr>,
+    /// Who is calling, as the request log and audit name it (`service:jarvis-ha#4`,
+    /// `anonymous-lan`, never a key); `None` where nobody asked (tests, other listeners).
+    pub who: Option<String>,
 }
 
 /// LiteLLM's error shape: `{"error": {"message", "type", "param", "code"}}`, code = the status.
@@ -138,6 +141,9 @@ pub async fn chat(st: Arc<AppState>, ctx: RequestCtx, headers: HeaderMap, raw: B
     );
     rec.set("id", ctx.id);
     rec.set("client", ctx.client.clone());
+    if let Some(w) = &ctx.who {
+        rec.set("who", w.clone());
+    }
     rec.set("path", "/v1/chat/completions");
     let parsed: Result<Value, _> = serde_json::from_slice(&raw);
     let body = match parsed {
@@ -520,6 +526,9 @@ pub async fn lb(
     );
     rec.set("id", ctx.id);
     rec.set("client", ctx.client.clone());
+    if let Some(w) = &ctx.who {
+        rec.set("who", w.clone());
+    }
     rec.set("path", rest.clone());
     let mut tried = Vec::new();
     let max_attempts = 1 + snap.config.settings.failovers as usize;

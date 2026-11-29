@@ -210,6 +210,7 @@ fn admin_only_read(sub: &str) -> bool {
         || first == "audit"
         || first == "routes"
         || first == "admin-keys"
+        || first == "service-keys"
         || first == "gateway"
         || first == "inventory"
         || first == "bridges"
@@ -340,6 +341,56 @@ pub async fn handle(
                     ok(&k)
                 }
                 Err(m) => err(422, &m),
+            }
+        }
+        // The router's own service keys (named client keys with scopes; admins only).
+        (Method::GET, ["service-keys"]) => match &cp.access.local_keys {
+            None => ok(&json!({"keys": [], "local": false})),
+            Some(k) => match k.list_service() {
+                Ok(keys) => ok(&json!({"keys": keys, "local": true,
+                    "scopes": orca_core::router_link::SERVICE_SCOPES})),
+                Err(m) => err(500, &m),
+            },
+        },
+        (Method::POST, ["service-keys"]) => {
+            let Some(keys) = &cp.access.local_keys else {
+                return err(404, "this router keeps no keys of its own");
+            };
+            let scopes: Vec<String> = body["scopes"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            match keys.create_service(&s(&body, "name"), &scopes, body["note"].as_str(), &who) {
+                Ok(k) => {
+                    b.record(
+                        &who,
+                        "service-key.create",
+                        &k.info.name,
+                        "",
+                        "",
+                        "",
+                        &k.info.scopes.join(" "),
+                    );
+                    ok(&k)
+                }
+                Err(m) => err(422, &m),
+            }
+        }
+        (Method::DELETE, ["service-keys", id]) => {
+            let Some(keys) = &cp.access.local_keys else {
+                return err(404, "this router keeps no keys of its own");
+            };
+            match keys.revoke_service(id) {
+                Ok(name) => {
+                    b.record(&who, "service-key.revoke", &name, "", "", "", "");
+                    ok(&json!({"ok": true}))
+                }
+                Err(m) => err(404, &m),
             }
         }
         (Method::DELETE, ["admin-keys", id]) => {

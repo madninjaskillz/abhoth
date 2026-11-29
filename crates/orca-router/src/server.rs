@@ -74,17 +74,26 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
         .or_else(|| peer.map(|p| p.ip().to_string()))
         .unwrap_or_default();
     let loopback = peer.is_some_and(|p| p.ip().is_loopback());
-    let ctx = RequestCtx {
+    let mut ctx = RequestCtx {
         id: st.next_id(),
         client,
         started: Some(Instant::now()),
         peer: peer.map(|p| p.ip()),
+        who: None,
     };
     // A bridge dialling in (ROUTER-MEDIA-PLAN.md 13.1): a WebSocket, before any body is read.
     if cx.mode == Mode::Gateway
         && crate::bridges::ws::is_bridge_path(req.method(), req.uri().path())
     {
         return crate::bridges::ws::upgrade(st.bridges.get().cloned(), req).await;
+    }
+    // Who is calling the HTTP API (logged on every request), and with `access.require_keys` a
+    // keyless caller from off this machine is refused here (before any body is read).
+    if keyed_path(&st, cx.mode, req.method(), req.uri()) {
+        match caller(&st, req.headers(), ctx.peer, req.method(), req.uri().path()).await {
+            Ok(who) => ctx.who = who,
+            Err(r) => return refused(&st, &ctx, req.method(), req.uri().path(), r),
+        }
     }
     // D153: media routes, before the body is read (each has its own limit; answers stream).
     if cx.mode == Mode::Gateway
@@ -401,4 +410,165 @@ async fn admin(st: &Arc<AppState>, method: &Method, path: &str, raw: &Bytes) -> 
         }
         _ => not_found(),
     }
+}
+
+/// Paths that run models: chat, the model lists, media (and `/comfyui`), the card paths
+/// (`/a/...`, `/<engine>/...`) and every path of the `:8092` pool. Health, status, metrics,
+/// discovery, key requests, the admin pages and the slots/profiles listeners are not.
+fn keyed_path(st: &AppState, mode: Mode, method: &Method, uri: &axum::http::Uri) -> bool {
+    let path = uri.path();
+    match mode {
+        Mode::Slots => false,
+        Mode::Lb => !path.starts_with("/health"),
+        Mode::Gateway => {
+            if crate::bridges::ws::is_bridge_path(method, path) {
+                return false;
+            }
+            if crate::media::route_of(method, path).is_some() {
+                return true;
+            }
+            match path {
+                "/v1/chat/completions"
+                | "/chat/completions"
+                | "/v1/completions"
+                | "/completions"
+                | "/v1/embeddings"
+                | "/embeddings"
+                | "/v1/models"
+                | "/models"
+                | "/v1/model/info"
+                | "/model/info" => true,
+                p if p == orca_core::router_mode::ENGINES_PATH => true,
+                p if crate::admin_ui::is_ui_path(p)
+                    || p.starts_with("/admin")
+                    || p.starts_with("/slots")
+                    || p.starts_with("/health")
+                    || p.starts_with("/v1/abhoth/")
+                    || p.starts_with("/.well-known/") =>
+                {
+                    false
+                }
+                _ => {
+                    let path_q = uri
+                        .path_and_query()
+                        .map(|p| p.as_str().to_string())
+                        .unwrap_or_else(|| path.to_string());
+                    lb_target(&st.snapshot(), &path_q).is_some()
+                }
+            }
+        }
+    }
+}
+
+/// The caller's label for the log, or the refusal (401 for a bad key or, with
+/// `require_keys`, none; 503 when the accounts server can't vouch for a key).
+async fn caller(
+    st: &AppState,
+    headers: &axum::http::HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    method: &Method,
+    path: &str,
+) -> Result<Option<String>, (u16, &'static str)> {
+    let Some(cp) = st.admin_plane() else {
+        return Ok(None);
+    };
+    match cp
+        .access
+        .authenticate(headers, peer, method.as_str(), path)
+        .await
+    {
+        Ok(p) => {
+            if cp.access.keyless_refused(&p, peer, headers) {
+                return Err((
+                    401,
+                    "this router needs an API key: send Authorization: Bearer abk_... (ask an admin for a service key, or request one in the app)",
+                ));
+            }
+            Ok(Some(p.label()))
+        }
+        // Enforcing: a key that is not good is refused. Not enforcing: let it in as before
+        // (keyless LAN callers were never asked for one), and name it in the log.
+        Err(crate::access::AuthError::Unauthorized(m)) => {
+            if cp.access.settings.require_keys {
+                Err((401, m))
+            } else {
+                Ok(Some("invalid-key".into()))
+            }
+        }
+        Err(crate::access::AuthError::Unavailable) => {
+            if cp.access.settings.require_keys {
+                Err((503, "the accounts server could not check the key"))
+            } else {
+                Ok(Some("unchecked-key".into()))
+            }
+        }
+    }
+}
+
+/// Answer a refused request: logged (no key ever) and, once per caller and path per 10
+/// minutes, written to the audit.
+fn refused(
+    st: &AppState,
+    ctx: &RequestCtx,
+    method: &Method,
+    path: &str,
+    (status, msg): (u16, &'static str),
+) -> Response {
+    let mut rec = Map::new();
+    rec.insert(
+        "at".into(),
+        json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+    );
+    rec.insert("id".into(), json!(ctx.id));
+    rec.insert("client".into(), json!(ctx.client));
+    rec.insert("path".into(), json!(path));
+    rec.insert("kind".into(), json!("refused"));
+    rec.insert("status".into(), json!(status));
+    rec.insert("error".into(), json!(msg));
+    st.log.write(&Value::Object(rec));
+    if let Some(cp) = st.admin_plane()
+        && audit_due(&format!("{}|{}|{}", ctx.client, method, path))
+    {
+        cp.backend.record(
+            &format!("ip:{}", ctx.client),
+            "access.refused",
+            path,
+            "",
+            "",
+            "",
+            msg,
+        );
+    }
+    tracing::info!(
+        "refused {method} {path} from {}: {status} {msg}",
+        ctx.client
+    );
+    proxy::error(
+        status,
+        msg,
+        if status == 401 {
+            "authentication_error"
+        } else {
+            "service_unavailable"
+        },
+        None,
+    )
+}
+
+/// One audit row per caller and path per 10 minutes (a polling client is not a flood).
+fn audit_due(k: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    let now = Instant::now();
+    m.retain(|_, t| now.duration_since(*t).as_secs() < 600);
+    if m.contains_key(k) {
+        return false;
+    }
+    if m.len() < 10_000 {
+        m.insert(k.to_string(), now);
+    }
+    true
 }

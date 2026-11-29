@@ -41,6 +41,11 @@ pub struct AccessSettings {
     /// `/v1/model/info` stays open to anonymous LAN callers until the legacy mirror ends
     /// (open question 15).
     pub model_info_lan: bool,
+    /// The HTTP API (chat, models, media, `/comfyui`, the card paths and the `:8092` pool) needs
+    /// a key: a caller with none is refused (401) unless it is on this machine (loopback, not
+    /// passed on by a proxy). `anonymous_lan` still covers Wyoming, which carries no key. Off:
+    /// keyless LAN callers are let in as before.
+    pub require_keys: bool,
     pub cache_seconds: u64,
     pub negative_cache_seconds: u64,
     pub stale_seconds: u64,
@@ -64,6 +69,7 @@ impl Default for AccessSettings {
             anonymous_lan: Vec::new(),
             loopback_admin: true,
             model_info_lan: true,
+            require_keys: false,
             cache_seconds: 60,
             negative_cache_seconds: 10,
             stale_seconds: 900,
@@ -284,6 +290,9 @@ impl Principal {
             }
             Principal::Key(i) if i.scopes.iter().any(|s| s == local_keys::LOCAL_SCOPE) => {
                 format!("router-key:{}#{}", i.key_name, i.key_id)
+            }
+            Principal::Key(i) if i.scopes.iter().any(|s| s == local_keys::SERVICE_SCOPE) => {
+                format!("router-service:{}#{}", i.key_name, i.key_id)
             }
             Principal::Key(i) => match i.role {
                 Role::Service => format!("service:{}#{}", i.key_name, i.key_id),
@@ -553,6 +562,10 @@ impl Access {
         let key = key.trim();
         let digest = orca_core::router_link::key_digest(key);
         if let Some(i) = self.local_keys.as_ref().and_then(|l| l.check(key)) {
+            if i.role != Role::Admin {
+                self.sessions.failed(peer);
+                return Err(SignInError::NotAdmin);
+            }
             return Ok((i, KeySource::Local(digest)));
         }
         let answer = match &self.keys {
@@ -575,6 +588,19 @@ impl Access {
 
     pub fn allows(&self, p: &Principal, perm: Perm) -> bool {
         p.allows(perm, self.settings.model_info_lan)
+    }
+
+    /// With `require_keys`, is this keyless caller refused on the HTTP API? Callers on this
+    /// machine (loopback, not passed on by a proxy) keep working without a key.
+    pub fn keyless_refused(
+        &self,
+        p: &Principal,
+        peer: Option<IpAddr>,
+        headers: &HeaderMap,
+    ) -> bool {
+        self.settings.require_keys
+            && matches!(p, Principal::Anonymous { .. })
+            && !(peer.is_some_and(|ip| ip.is_loopback()) && !forwarded(headers))
     }
 }
 
