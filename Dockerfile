@@ -1,3 +1,9 @@
+# THE DEPLOY IMAGE. This repo-root Dockerfile is the one DeepThought deploys (the one image with
+# the web UI, Sothoth and Nodens, and its HEALTHCHECK), built with the Claude engine:
+#   docker build -t abhoth --build-arg FEATURES=claude-engine .
+# deploy/docker/Dockerfile is NOT the deploy image: it is the older web-UI-only image (no
+# healthcheck), kept for setups that run the parts as separate containers.
+#
 # Abhoth in one image (D148): the web UI, Sothoth (the router: gateway + control plane) and
 # Nodens (the supervisor: telemetry hub, Home Assistant, Glance feed) in one container and one
 # process (docs/NAMES.md for the names; the old ones all still work).

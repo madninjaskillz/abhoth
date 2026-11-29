@@ -1,3 +1,8 @@
+# NOT THE DEPLOY IMAGE. This is the older web-UI-only image (no HEALTHCHECK, no Sothoth or
+# Nodens), kept for setups that run the parts as separate containers (deploy/docker/compose.yaml).
+# To deploy (DeepThought), build the repo-root Dockerfile instead:
+#   docker build -t abhoth --build-arg FEATURES=claude-engine .
+#
 # Abhoth web UI in a container (Linux). Build from the abhoth repo root (rust/ in the openorca
 # repo, with the React client at client/; see tools/split-abhoth-repo.sh for that layout):
 #   docker build -f deploy/docker/Dockerfile -t local/abhoth-web:<tag> .
