@@ -188,6 +188,7 @@ pub(crate) fn redact_mcp(config: &OrcaConfig) -> Value {
 async fn list(State(state): State<Arc<AppState>>) -> Response {
     let m = load(&state);
     let config = &m.config;
+    let availability = media_availability(config).await;
     let tools: Vec<Value> = state
         .options
         .tools
@@ -199,6 +200,9 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
             let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
             v["settingsKeys"] = json!(tool_sets::settings_keys(&t.name));
             v["mediaKind"] = json!(tool_sets::media_kind(&t.name));
+            if let Some(k) = tool_sets::media_kind(&t.name) {
+                v["availability"] = availability.get(k).cloned().unwrap_or(Value::Null);
+            }
             v["advertisedByDefault"] = json!(
                 orca_core::agent::tool_exposure::is_advertised_by_lists(&t.name, config)
             );
@@ -598,4 +602,61 @@ async fn project_set(
         .audit
         .write(None, "tools.project", json!({"project": pid, "set": set}));
     axum::Json(json!({"ok": true})).into_response()
+}
+
+/// The media kinds' availability for the Tools tab (a tool with no engine is shown disabled,
+/// with why and where to fix it; the model is offered only the tools that work now, as
+/// `tool_exposure` decides): `{kind: {available, reason, fix}}`. `fix.kind`: `add-engine`
+/// (Local Engines, that kind), `router` (the router has no engine of it) or `use-router` (a
+/// custom image server that won't work).
+async fn media_availability(config: &OrcaConfig) -> serde_json::Map<String, Value> {
+    use orca_core::engine_prefs::kinds;
+    use orca_core::media_route;
+    let lm = &config.lm_studio;
+    let router = lm.is_router();
+    if router {
+        media_route::refresh_router_kinds(
+            &lm.base_url,
+            &lm.resolve_api_key(),
+            &orca_core::router_mode::probe_client(),
+        )
+        .await;
+    }
+    let label = |k: &str| match k {
+        kinds::IMAGE => "image",
+        kinds::TTS => "speech",
+        kinds::STT => "transcription",
+        kinds::MUSIC => "music",
+        kinds::VIDEO => "video",
+        _ => "media",
+    };
+    let mut out = serde_json::Map::new();
+    for k in kinds::ALL {
+        let custom =
+            k == kinds::IMAGE && crate::engine_choices::image_custom(&config.image_gen, lm);
+        let ok = media_route::available(lm, k) || (k == kinds::IMAGE && config.image_gen.enabled);
+        let v = if !ok && router {
+            json!({"available": false, "reason": format!("No {} engine: the Sothoth Router has none.", label(k)),
+                   "fix": {"kind": "router", "engineKind": k}})
+        } else if !ok {
+            json!({"available": false, "reason": format!("No {} engine in Local Engines (or none exposed as a tool).", label(k)),
+                   "fix": {"kind": "add-engine", "engineKind": k}})
+        } else if router && custom {
+            match crate::engine_choices::image_server_problem(
+                &config.image_gen.base_url,
+                &orca_core::router_mode::probe_client(),
+            )
+            .await
+            {
+                Some(p) => json!({"available": true,
+                    "reason": format!("Images go to {}: {}", config.image_gen.base_url, p["message"].as_str().unwrap_or_default()),
+                    "fix": {"kind": "use-router", "engineKind": k}}),
+                None => json!({"available": true}),
+            }
+        } else {
+            json!({"available": true})
+        };
+        out.insert(k.to_string(), v);
+    }
+    out
 }

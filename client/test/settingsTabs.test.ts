@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   SETTINGS_TABS, TAB_ALIASES, TAB_GROUPS, groupsOfTab, nextTabIndex, paneMatches, parseSettingsHash, pickTab, placeSetting, searchTabs, settingsHash, tabById,
-  tabForSection, unsavedByTab, visibleTabs,
+  TOOL_SETTINGS, tabForSection, toolFromHash, toolOfSetting, unsavedByTab, visibleTabs,
 } from "../src/features/settings/settingsTabs.ts";
 
 const s = (key: string, label = key, description = "") => ({ key, label, description, profile: null as string | null });
@@ -44,7 +44,8 @@ test("the real schema was read", () => {
 });
 
 test("every real setting has a named place (a group names its key), and nothing lands in Advanced", () => {
-  const named = new Set(SETTINGS_TABS.flatMap((t) => (t.groups ?? []).flatMap((g) => g.keys ?? [])));
+  // a group names it, or it is a tool's (shown on its entry in the Tools tab)
+  const named = new Set([...SETTINGS_TABS.flatMap((t) => (t.groups ?? []).flatMap((g) => g.keys ?? [])), ...Object.values(TOOL_SETTINGS).flat()]);
   for (const sec of realSchema)
     for (const x of sec.settings) {
       assert.ok(named.has(x.key), `${x.key} is not in any group`);
@@ -59,6 +60,12 @@ test("every real setting is reachable: its tab is visible to a desktop admin and
       const p = placeSetting(sec.name, x.key);
       const tab = tabs.find((t) => t.id === p.tab);
       assert.ok(tab, `${x.key}: tab ${p.tab} not visible`);
+      if (p.tab === "tools") {
+        // a tool's setting: on its Tools entry only, and a search for the tool lands there
+        assert.equal(toolOfSetting(sec.name, x.key), p.group, x.key);
+        assert.ok(searchTabs(tabs, realSchema, p.group).some((h) => h.tab.id === "tools" && h.pane), `${p.group} not found by search`);
+        continue;
+      }
       assert.ok(groupsOfTab(tab, realSchema).some((g) => g.name === p.group && g.settings.some((y) => y.key === x.key)), `${x.key} not shown on ${p.tab}`);
       // ...and the search finds it by its key.
       assert.ok(searchTabs(tabs, realSchema, x.key).some((h) => h.sections.some((g) => g.settings.some((y) => y.key === x.key))), `${x.key} not found by search`);
@@ -142,7 +149,7 @@ test("a tab's groups come in the tab's order, advanced ones flagged", () => {
 test("search covers all tabs and says which tab each match is on", () => {
   const tabs = visibleTabs(admin, schema);
   const hits = searchTabs(tabs, schema, "base url");
-  assert.deepEqual(ids(hits.map((h) => h.tab)), ["connection", "agent"]);
+  assert.deepEqual(ids(hits.map((h) => h.tab)), ["connection"], "the image server's URL is on the Tools tab's generate_image now");
   assert.deepEqual(hits[0].sections[0].settings.map((x) => x.key), ["lmStudio.baseUrl"]);
   // By key, by description, by the server's section name, by the group's heading.
   assert.deepEqual(ids(searchTabs(visibleTabs(desk, schema), schema, "closeToTray").map((h) => h.tab)), ["desktop"]);
@@ -158,6 +165,9 @@ test("search covers all tabs and says which tab each match is on", () => {
   assert.ok(searchTabs(tabs, schema, "sign in with abhoth").some((h) => h.tab.id === "connection" && h.pane));
   assert.ok(searchTabs(visibleTabs(desk, schema), schema, "approvals").some((h) => h.tab.id === "migo" && h.pane));
   assert.deepEqual(searchTabs(tabs, schema, "zzz-nothing"), []);
+  // "image": the Tools tab (generate_image has every image setting), and no config tab
+  assert.deepEqual(ids(searchTabs(tabs, schema, "image").map((h) => h.tab)), ["tools"]);
+  for (const w of ["speak", "transcribe", "make_music", "send to"]) assert.ok(searchTabs(tabs, schema, w).some((h) => h.tab.id === "tools"), w);
   // Hidden keys are not found; a non-admin's search finds no server settings.
   assert.deepEqual(ids(searchTabs(tabs, schema, "default profile", (x) => x.key === "profiles.active").map((h) => h.tab)), []);
   assert.deepEqual(ids(searchTabs(visibleTabs(user, schema), schema, "base url").map((h) => h.tab)), []);
@@ -196,8 +206,15 @@ test("old links keep working: every earlier tab id still opens, and old names ma
   assert.equal(pickTab("this-machine", tabs), "machine");
   assert.equal(pickTab("engines", tabs), "local-engines");
   assert.equal(pickTab("cloud", tabs), "local-engines");
-  // D156: the Images tab is gone; its link opens Local Engines, where the image engine is
-  assert.equal(pickTab("images", tabs), "local-engines");
+  // The Images tab and Agent & tools' Image tool are gone: their links open Tools → generate_image
+  assert.equal(pickTab("images", tabs), "tools");
+  assert.equal(pickTab("image-generation", tabs), "tools");
+  assert.equal(pickTab("tools/generate_image", tabs), "tools");
+  assert.equal(toolFromHash("#settings/images"), "generate_image");
+  assert.equal(toolFromHash("#settings/image-tool"), "generate_image");
+  assert.equal(toolFromHash("#settings/tools/speak"), "speak");
+  assert.equal(toolFromHash("#settings/tools"), null);
+  assert.equal(toolFromHash("#chat"), null);
   assert.equal(tabById("sothoth")?.id, "connection");
   for (const to of Object.values(TAB_ALIASES)) assert.ok(tabById(to), to);
 });

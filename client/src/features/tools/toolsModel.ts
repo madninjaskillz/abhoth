@@ -18,6 +18,34 @@ export interface CatalogTool {
   advertisedByDefault: boolean;
   /** The old lists (permissions.disabledTools / alwaysApprove): what they say about it. */
   legacy: Mode | null;
+  /** Media tools: whether an engine does the work now; if not, why and where to fix it. */
+  availability?: Availability | null;
+}
+
+export interface Availability {
+  available: boolean;
+  reason?: string | null;
+  fix?: { kind: "add-engine" | "router" | "use-router"; engineKind: string } | null;
+}
+
+const KIND_NAMES: Record<string, string> = { image: "an image", tts: "a speech", stt: "a transcription", music: "a music", video: "a video" };
+
+/**
+ * The fix button under a tool that can't work now: Local Engines → Add engine (that kind), the
+ * Sothoth Router's admin pages for an admin when this app links them (`routerTabs`; else where
+ * to add one, or a line to ask the router's admin), or back to the router for
+ * a custom image server that won't answer. `tab`: the settings tab it opens; null = no button.
+ */
+export function fixFor(a: Availability | null | undefined, admin: boolean, routerTabs = admin): { label: string; tab: string | null; action?: "use-router" } | null {
+  const f = a?.fix;
+  if (!f) return null;
+  const what = KIND_NAMES[f.engineKind] ?? "an";
+  if (f.kind === "add-engine") return { label: `Add ${what} engine`, tab: `local-engines/add/${f.engineKind}` };
+  if (f.kind === "use-router") return { label: "Use Sothoth Router instead", tab: null, action: "use-router" };
+  if (admin && routerTabs) return { label: "Open Sothoth Router admin", tab: "inference" };
+  return admin
+    ? { label: `Add ${what} engine on your Sothoth Router (its Engine store).`, tab: null }
+    : { label: `Ask your router admin to add ${what} engine.`, tab: null };
 }
 
 export interface ToolSet {
@@ -305,3 +333,22 @@ def roll_dice(count: int = 1) -> list:
     sides = int(settings.get("sides", 6))
     return [random.randint(1, sides) for _ in range(max(1, min(count, 100)))]
 `;
+
+/** A collapsed group's header: "Media · 6 tools" and its modes, "4 Always · 2 Ask" (most first). */
+export function groupHeader(group: string, modes: Mode[]): { title: string; modes: string } {
+  const n = modes.length;
+  const short: Record<Mode, string> = { allow: "Always", ask: "Ask", off: "Off" };
+  const counts = (["allow", "ask", "off"] as Mode[]).map((m) => ({ m, c: modes.filter((x) => x === m).length })).filter((x) => x.c > 0);
+  counts.sort((a, b) => b.c - a.c);
+  return { title: `${group} · ${n} ${n === 1 ? "tool" : "tools"}`, modes: counts.map((x) => `${x.c} ${short[x.m]}`).join(" · ") };
+}
+
+/**
+ * Which groups show open: the ones the viewer opened (remembered), every group while the
+ * filter has text (only matching groups are listed then), and the group of a deep-linked tool.
+ */
+export function openGroups(groups: { group: string; tools: { name: string }[] }[], remembered: string[], filter: string, focus: string | null): Set<string> {
+  const out = new Set(remembered.filter((g) => groups.some((x) => x.group === g)));
+  for (const g of groups) if (filter.trim() || (focus && g.tools.some((t) => t.name === focus))) out.add(g.group);
+  return out;
+}

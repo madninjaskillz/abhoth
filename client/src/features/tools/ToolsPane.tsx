@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/misc";
 import { cn } from "@/lib/utils";
-import { settingsApi, type Setting } from "@/lib/api";
+import { isAdmin } from "@/lib/auth";
+import { api, settingsApi, type Setting } from "@/lib/api";
 import { localEnginesApi, toolChoices, type EngineKind } from "@/features/machine/localEngines";
 import { engineChoicesKey, putEnginePreference, useEngineChoices } from "@/features/chat/MediaEngines";
 import { ROUTER_CHOSEN, statusText } from "@/lib/engineChoices";
@@ -18,6 +19,9 @@ import {
   TOOLS_KEY,
   UNLISTED_LABELS,
   effectiveMode,
+  fixFor,
+  groupHeader,
+  openGroups,
   freshSetName,
   groupTools,
   listedMode,
@@ -34,15 +38,51 @@ import {
   type Unlisted,
 } from "./toolsApi";
 import { AddToolDialog, type AddKind } from "./AddToolDialog";
+import { toolFromHash, toolFromTab } from "@/features/settings/settingsTabs";
+import { useSettingsNav } from "@/features/settings/settingsNav";
+import { ImageSendTo } from "./ImageSendToPanel";
 
 const field = "h-8 rounded-md border bg-background px-2 text-sm outline-none focus:border-primary disabled:opacity-60";
 const MODES: Mode[] = ["off", "ask", "allow"];
 
-export function ToolsPane() {
+/** Settings search hands its words to the Tools tab's filter when it opens the tab. */
+let pendingFilter = "";
+export function openToolsWithFilter(q: string) {
+  pendingFilter = q;
+}
+
+const OPEN_KEY = "abhoth.tools.openGroups";
+function readOpen(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(OPEN_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function writeOpen(groups: string[]) {
+  try {
+    localStorage.setItem(OPEN_KEY, JSON.stringify(groups));
+  } catch {
+    // private window or blocked storage: open groups are just not remembered
+  }
+}
+
+/** Opens another settings tab (a fix button's target). */
+type OnTab = (tab: string) => void;
+
+export function ToolsPane({ onTab }: { onTab?: OnTab } = {}) {
   const qc = useQueryClient();
-  const q = useQuery({ queryKey: TOOLS_KEY, queryFn: toolsApi.get });
+  // engines come and go: availability is checked when the tab opens and every 15 s
+  const q = useQuery({ queryKey: TOOLS_KEY, queryFn: toolsApi.get, refetchOnMount: "always", refetchInterval: 15_000 });
   const [setName, setSetName] = useState<string | null>(null);
-  const [filter, setFilter] = useState("");
+  const [filter, setFilter] = useState(() => {
+    const f = pendingFilter;
+    pendingFilter = "";
+    return f;
+  });
+  // #settings/images, #settings/tools/generate_image…: that tool's entry, open
+  const [focus] = useState(() => toolFromTab(useSettingsNav.getState().tab) ?? (typeof window === "undefined" ? null : toolFromHash(window.location.hash)));
   const [adding, setAdding] = useState<{ kind: AddKind; edit?: CustomTool; mcp?: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries({ queryKey: TOOLS_KEY });
@@ -104,6 +144,8 @@ export function ToolsPane() {
         onEditCustom={(t) => setAdding({ kind: t.kind, edit: t })}
         onEditMcp={(name) => setAdding({ kind: "mcp", mcp: name })}
         run={(f) => run.mutate(f)}
+        focus={focus}
+        onTab={onTab}
       />
     </div>
   );
@@ -290,6 +332,8 @@ function ToolList({
   doc,
   set,
   filter,
+  focus,
+  onTab,
   setMode,
   onEditCustom,
   onEditMcp,
@@ -302,22 +346,59 @@ function ToolList({
   onEditCustom: (t: CustomTool) => void;
   onEditMcp: (name: string) => void;
   run: (f: () => Promise<unknown>) => void;
+  focus?: string | null;
+  onTab?: OnTab;
 }) {
   const shown = doc.tools.filter((t) => t.source !== "mcp" && toolMatches(t, filter));
   const groups = groupTools(shown);
   const servers = Object.keys(doc.mcpServers);
+  const [remembered, setRemembered] = useState(readOpen);
+  const open = openGroups(groups, remembered, filter, focus ?? null);
+  const toggle = (g: string) => {
+    const next = open.has(g) ? remembered.filter((x) => x !== g) : [...remembered.filter((x) => x !== g), g];
+    setRemembered(next);
+    writeOpen(next);
+  };
   return (
-    <div className="space-y-4" data-testid="tools-list">
-      {groups.map((g) => (
-        <section key={g.group} className="space-y-1">
-          <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{g.group}</h3>
+    <div className="space-y-2" data-testid="tools-list">
+      {groups.map((g) => {
+        const h = groupHeader(
+          g.group,
+          g.tools.map((t) => effectiveMode(t, set, doc.approvals).mode),
+        );
+        const isOpen = open.has(g.group);
+        return (
+        <section key={g.group} className="space-y-1" data-testid="tools-group" data-group={g.group} data-open={isOpen ? "yes" : "no"}>
+          <button
+            className="flex w-full items-center gap-2 rounded-md px-1 py-1 text-left hover:bg-secondary/40"
+            aria-expanded={isOpen}
+            onClick={() => toggle(g.group)}
+            data-testid="tools-group-toggle"
+          >
+            {isOpen ? <ChevronDown className="size-4 text-muted-foreground" /> : <ChevronRight className="size-4 text-muted-foreground" />}
+            <span className="text-xs font-medium uppercase tracking-wide">{h.title}</span>
+            <span className="text-xs text-muted-foreground">{h.modes}</span>
+          </button>
+          {isOpen && (
           <div className="divide-y rounded-md border">
             {g.tools.map((t) => (
-              <ToolRow key={t.name} t={t} doc={doc} set={set} setMode={setMode} custom={doc.custom.find((c) => c.functions?.some((f) => f.name === t.name))} onEditCustom={onEditCustom} />
+              <ToolRow
+                key={t.name}
+                t={t}
+                doc={doc}
+                set={set}
+                setMode={setMode}
+                custom={doc.custom.find((c) => c.functions?.some((f) => f.name === t.name))}
+                onEditCustom={onEditCustom}
+                focused={focus === t.name}
+                onTab={onTab}
+              />
             ))}
           </div>
+          )}
         </section>
-      ))}
+        );
+      })}
       {servers.length > 0 && (
         <section className="space-y-1" data-testid="tools-mcp">
           <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">MCP servers</h3>
@@ -363,6 +444,8 @@ function ToolRow({
   setMode,
   custom,
   onEditCustom,
+  focused,
+  onTab,
 }: {
   t: CatalogTool;
   doc: ToolsDoc;
@@ -370,18 +453,35 @@ function ToolRow({
   setMode: (tool: string, mode: Mode | null) => void;
   custom?: CustomTool;
   onEditCustom: (c: CustomTool) => void;
+  focused?: boolean;
+  onTab?: OnTab;
 }) {
-  const [open, setOpen] = useState(false);
+  const qc = useQueryClient();
+  const av = t.availability;
+  const off = !!av && !av.available;
+  const info = useQuery({ queryKey: ["info"], queryFn: api.info, staleTime: 60000 });
+  const fix = fixFor(av, isAdmin(), !!info.data?.router);
+  const useRouter = useMutation({
+    mutationFn: async () => {
+      await settingsApi.set(null, "imageGen.enabled", false);
+      await putEnginePreference("image", "");
+    },
+    onSettled: () => Promise.all([qc.invalidateQueries({ queryKey: TOOLS_KEY }), qc.invalidateQueries({ queryKey: ["image-target"] })]),
+  });
+  const [open, setOpen] = useState(!!focused);
+  const scrollTo = (el: HTMLDivElement | null) => {
+    if (el && focused) el.scrollIntoView({ block: "start" });
+  };
   const eff = effectiveMode(t, set, doc.approvals);
   const listed = listedMode(set, t.name) !== null;
   const hasSettings = t.settingsKeys.length > 0 || !!t.mediaKind || !!custom;
   return (
-    <div className="px-2.5 py-2" data-testid="tool-row" data-tool={t.name} data-mode={eff.mode}>
+    <div ref={scrollTo} className="px-2.5 py-2" data-testid="tool-row" data-tool={t.name} data-mode={eff.mode} data-available={off ? "no" : "yes"}>
       <div className="flex flex-wrap items-center gap-2">
         <button className={cn("text-muted-foreground", !hasSettings && "invisible")} onClick={() => setOpen(!open)} aria-label="Settings" data-testid="tool-expand">
           {open ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
         </button>
-        <span className="font-mono text-[13px]">{t.name}</span>
+        <span className={cn("font-mono text-[13px]", off && "text-muted-foreground line-through decoration-muted-foreground/50")}>{t.name}</span>
         {t.source !== "built-in" && <Badge variant="outline">{SOURCE_LABELS[t.source]}</Badge>}
         <Badge variant={RISK_VARIANT[t.risk]}>{RISK_LABEL[t.risk]}</Badge>
         <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={t.description}>
@@ -393,11 +493,32 @@ function ToolRow({
             <RotateCcw className="size-3.5" />
           </button>
         )}
-        <ModeControl value={eff.mode} dim={!listed} onChange={(m) => setMode(t.name, m)} testid="tool-mode" />
+        {/* kept when there's no engine: the choice works as soon as one appears */}
+        <div className={cn(off && "opacity-50")} title={off ? "Kept for when an engine appears" : undefined}>
+          <ModeControl value={eff.mode} dim={!listed || off} onChange={(m) => setMode(t.name, m)} testid="tool-mode" />
+        </div>
       </div>
+      {av?.reason && !(open && fix?.action === "use-router") && (
+        <div className={cn("ml-6 mt-1 flex flex-wrap items-center gap-2 text-xs", off ? "text-muted-foreground" : "text-warning")} data-testid="tool-unavailable">
+          <span>{av.reason}{off ? " The agent isn't offered it until then." : ""}</span>
+          {fix && (fix.tab || fix.action) ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={useRouter.isPending}
+              onClick={() => (fix.action === "use-router" ? useRouter.mutate() : fix.tab && onTab?.(fix.tab))}
+              data-testid="tool-fix"
+            >
+              {fix.label}
+            </Button>
+          ) : (
+            fix && <span>{fix.label}</span>
+          )}
+        </div>
+      )}
       {open && hasSettings && (
         <div className="ml-6 mt-2 space-y-2 rounded-md bg-secondary/30 p-2" data-testid="tool-settings">
-          {t.mediaKind && <MediaDestination kind={t.mediaKind} />}
+          {t.mediaKind === "image" ? <ImageSendTo /> : t.mediaKind && <MediaDestination kind={t.mediaKind} />}
           {t.settingsKeys.length > 0 && <ConfigKeys keys={t.settingsKeys} />}
           {custom && (
             <div className="flex items-center gap-2 text-xs">

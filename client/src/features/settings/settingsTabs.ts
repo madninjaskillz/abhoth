@@ -152,16 +152,7 @@ export const SETTINGS_TABS: TabDef[] = [
         section: "Permissions",
       },
       { title: "Tool lists", blurb: "Tools that never ask, and tools that are turned off.", keys: ["permissions.alwaysApprove", "permissions.disabledTools"] },
-      // D156: the image server is an engine in Local Engines now (Expose as tool, its timeout and
-      // /uncensored model); only where images are saved stays a setting of the tool.
-      { title: "Image tool", blurb: "Where generate_image saves images when the call names no path. Its engine is picked in Local Engines.", keys: ["imageGen.outputDirectory"] },
-      {
-        title: "Image server without Local Engines",
-        blurb: "The older setting: used only where no image engine is exposed as a tool (the CLI, a host with Local Engines off). Local Engines took a copy of it.",
-        keys: ["imageGen.enabled", "imageGen.baseUrl", "imageGen.apiKey", "imageGen.model", "imageGen.timeoutSeconds", "agent.uncensored.imageModel"],
-        section: "Image Generation",
-        advanced: true,
-      },
+      // The image tool's settings live on its entry in the Tools tab (TOOL_SETTINGS below).
     ],
     visible: admins,
   },
@@ -171,7 +162,12 @@ export const SETTINGS_TABS: TabDef[] = [
     kind: "pane",
     group: "app",
     blurb: "Tool sets (Off, Ask or Always allow for each tool), which models use each set, tool settings, and Add tool (MCP server, Python script, HTTP / OpenAPI).",
-    keywords: ["tools", "tool sets", "tool set", "off", "ask", "always allow", "approve", "permissions", "mcp", "mcp server", "script", "python", "openapi", "http", "add tool", "custom tool", "pi", "chat only"],
+    keywords: [
+      "tools", "tool sets", "tool set", "off", "ask", "always allow", "approve", "permissions", "mcp", "mcp server", "script", "python", "openapi", "http", "add tool", "custom tool", "pi", "chat only",
+      // the media tools' settings (TOOL_SETTINGS): found here, and only here
+      "image", "images", "image generation", "generate_image", "edit_image", "send to", "send images to", "image server", "output folder", "uncensored",
+      "speak", "speech", "tts", "voice", "transcribe", "stt", "make_music", "music",
+    ],
     visible: admins,
   },
   {
@@ -200,7 +196,7 @@ export const SETTINGS_TABS: TabDef[] = [
     kind: "config",
     group: "pc",
     panel: "migo",
-    blurb: "Migo Bridge: share this PC's GPUs and engines with your Sothoth Router.",
+    blurb: "Migo Bridge: share this PC's GPUs and engines with your Sothoth Router. Not needed to use the router's models or its image tool; that is Settings, Tools.",
     keywords: ["migo", "bridge", "share", "sharing", "approve", "approvals", "pending", "remote config", "undo", "audit", "changes by a router admin"],
     groups: [
       {
@@ -338,9 +334,11 @@ export const TAB_ALIASES: Record<string, string> = {
   approvals: "migo",
   "remote-config": "migo",
   "this-machine": "machine",
-  // D156: the Images tab is gone; its server is an image engine in Local Engines
-  images: "local-engines",
-  "image-generation": "local-engines",
+  // The Images tab and Agent & tools' Image tool are gone: Tools → generate_image has it all
+  images: "tools",
+  "image-generation": "tools",
+  "image-tool": "tools",
+  "image-server": "tools",
   update: "updates",
   "check-for-updates": "updates",
   engines: "local-engines",
@@ -370,6 +368,8 @@ export interface Placement {
 
 /** Where a setting is shown: by its key, else by its schema section, else in Advanced. */
 export function placeSetting(section: string, key: string): Placement {
+  const tool = toolOfSetting(section, key);
+  if (tool) return { tab: "tools", group: tool, advanced: false };
   for (const t of SETTINGS_TABS)
     for (const g of t.groups ?? []) if (g.keys?.includes(key)) return { tab: t.id, group: g.title, advanced: !!g.advanced };
   for (const t of SETTINGS_TABS)
@@ -491,6 +491,50 @@ export function searchTabs<S extends SearchableSetting>(
 
 const HASH = "#settings";
 
+/**
+ * Settings that belong to a tool: shown only under its entry in the Tools tab (TOOLS.md 3.2),
+ * never on a config tab or Advanced. The keys stay what they were, so stored configs load.
+ * Mirrors orca_core::agent::tool_sets::settings_keys (and the image tool's Send to, which edits
+ * imageGen.enabled / baseUrl / apiKey).
+ */
+export const TOOL_SETTINGS: Record<string, string[]> = {
+  generate_image: ["imageGen.enabled", "imageGen.baseUrl", "imageGen.apiKey", "imageGen.model", "imageGen.timeoutSeconds", "imageGen.outputDirectory", "agent.uncensored.imageModel"],
+};
+/** Schema sections whose every key is a tool's (keys added there later land on the tool too). */
+const TOOL_SECTIONS: Record<string, string> = { "Image Generation": "generate_image" };
+
+/** The tool a setting belongs to, if any. */
+export function toolOfSetting(section: string, key: string): string | null {
+  for (const [tool, keys] of Object.entries(TOOL_SETTINGS)) if (keys.includes(key)) return tool;
+  return TOOL_SECTIONS[section] ?? null;
+}
+
+/** Old links that meant a tool's settings: `#settings/images` and friends, `#settings/tools/<tool>`. */
+const TOOL_LINKS: Record<string, string> = {
+  images: "generate_image",
+  "image-generation": "generate_image",
+  "image-tool": "generate_image",
+  "image-server": "generate_image",
+};
+
+/** The kind a `local-engines/add/<kind>` request opens Add engine for (a Tools fix button). */
+export function addEngineKind(id: string | null | undefined): string | null {
+  const m = /^local-engines\/add\/([a-z]+)$/.exec(id ?? "");
+  return m ? m[1] : null;
+}
+
+/** The tool entry a settings hash points at (opened and scrolled to in the Tools tab), if any. */
+export function toolFromHash(hash: string): string | null {
+  return toolFromTab(parseSettingsHash(hash));
+}
+
+/** The same from the requested tab id (the settings' nav store): `tools/<tool>`, `images`… */
+export function toolFromTab(id: string | null | undefined): string | null {
+  if (!id) return null;
+  if (id.startsWith("tools/")) return id.slice("tools/".length) || null;
+  return TOOL_LINKS[id] ?? null;
+}
+
 /** The tab a URL hash opens: `#settings` (the first tab: ""), `#settings/models`; null when the hash isn't the settings'. */
 export function parseSettingsHash(hash: string): string | null {
   if (hash === HASH) return "";
@@ -504,7 +548,9 @@ export function settingsHash(tab: string): string {
 
 /** The tab to show for a requested id (or an old name for it): it if the user sees it, else the first they see. */
 export function pickTab(requested: string | null | undefined, tabs: TabDef[]): string | undefined {
-  const id = requested ? (TAB_ALIASES[requested] ?? requested) : requested;
+  // "tools/<tool>", "local-engines/add/<kind>": the tab, with where to go in it
+  const req = requested?.split("/")[0];
+  const id = req ? (TAB_ALIASES[req] ?? req) : req;
   return tabs.find((t) => t.id === id)?.id ?? tabs[0]?.id;
 }
 

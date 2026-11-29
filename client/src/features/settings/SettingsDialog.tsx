@@ -15,6 +15,7 @@ import { isAdmin } from "@/lib/auth";
 import { inDesktop, windowCommands } from "@/lib/desktop";
 import { openSettings, useSettingsNav } from "./settingsNav";
 import { ConnectionPanel } from "./ConnectionPanel";
+import { openToolsWithFilter } from "@/features/tools/ToolsPane";
 import { modeOf, visibleInMode } from "./connection";
 import { MigoPanel } from "@/features/machine/MigoSharing";
 import { LocalEnginesPane } from "@/features/machine/LocalEnginesPane";
@@ -128,6 +129,8 @@ export function SettingsDialog({ project, requested, onClose }: { project: Proje
   const tryClose = () => (dirty.size > 0 ? setAskClose(true) : onClose());
 
   const onTab = (id: string) => {
+    // a search that opens the Tools tab filters it to what was searched for
+    if (id === "tools" && query.trim()) openToolsWithFilter(query.trim());
     setQuery("");
     show(id);
   };
@@ -355,7 +358,7 @@ function Pane({ id, onTab }: { id: string; onTab: (tab: string) => void }) {
   if (id === "users") return <div className="flex h-full flex-col"><UsersPane /></div>;
   if (id === "about") return <AboutPane />;
   if (id === "local-engines") return <LocalEnginesPane />;
-  if (id === "tools") return <ToolsPane />;
+  if (id === "tools") return <ToolsPane onTab={onTab} />;
   if (id === "machine") return <MachineFrame />;
   if (id === "inference") return <div className="flex h-full flex-col"><RouterOverviewPane /></div>;
   if (id === "routes") return <div className="flex h-full flex-col"><RouterRoutesPane /></div>;

@@ -7,6 +7,8 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/misc";
 import { openMachine } from "./machineNav";
+import { addEngineKind } from "@/features/settings/settingsTabs";
+import { useSettingsNav } from "@/features/settings/settingsNav";
 import { AddEngineDialog, EmptyEngines, type AddHow } from "./AddEngine";
 import { EndpointForm, LOCAL_ENGINES_KEY } from "./EndpointForm";
 import {
@@ -28,7 +30,8 @@ const QK = LOCAL_ENGINES_KEY;
 export function LocalEnginesPane() {
   const q = useQuery({ queryKey: QK, queryFn: localEnginesApi.get, refetchInterval: 5000 });
   const [editing, setEditing] = useState<{ id: string | null; group: EndpointGroup } | null>(null);
-  const [adding, setAdding] = useState<AddHow | null>(null);
+  // a Tools fix button ("Add a speech engine") opens Add engine
+  const [adding, setAdding] = useState<AddHow | null>(() => (addEngineKind(useSettingsNav.getState().tab) ? "choose" : null));
   const pick = (h: Exclude<AddHow, "choose">) => (h === "store" ? openMachine("store") : setAdding(h));
   if (q.isLoading) return <div className="p-4 text-sm text-muted-foreground">Loading…</div>;
   if (q.isError || !q.data) return <div className="p-4 text-sm text-destructive">Local Engines could not be read: {String((q.error as Error)?.message ?? "no answer")}</div>;
