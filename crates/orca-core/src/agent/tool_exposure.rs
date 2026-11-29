@@ -45,8 +45,24 @@ pub const CORE_TOOLS: &[&str] = &[
 /// `PiLeadModeTool.ToolName`: registered only in `agent.leadMode` "auto", then advertised.
 const LEAD_MODE_TOOL: &str = "lead_mode";
 
-/// Whether the tool `name` is advertised under `config`.
+/// Whether the tool `name` is advertised under `config`, for its primary model.
 pub fn is_advertised(name: &str, config: &OrcaConfig) -> bool {
+    is_advertised_for(name, config, super::tool_sets::model_of(config))
+}
+
+/// Whether the tool `name` is advertised to `model` (TOOLS.md 3.1): its tool set's Off hides
+/// it, an Ask or Always allow (or an "on" set) offers it, anything else follows the lists below.
+pub fn is_advertised_for(name: &str, config: &OrcaConfig, model: Option<&str>) -> bool {
+    use super::tool_sets::{Resolved, ToolMode, active_set};
+    match active_set(config, model).resolve(name, config) {
+        Resolved::Mode(ToolMode::Off) => false,
+        Resolved::Mode(_) | Resolved::On => true,
+        Resolved::Default => is_advertised_by_lists(name, config),
+    }
+}
+
+/// The advertised list without tool sets (the core set, `tools.extraTools`, the Pi profile).
+pub fn is_advertised_by_lists(name: &str, config: &OrcaConfig) -> bool {
     if orca_tools_pi::is_pi_profile(&config.tool_profile) {
         return is_advertised_pi(name, config);
     }
@@ -130,5 +146,33 @@ mod tests {
         assert!(is_advertised("apply_patch", &config));
         config.tools.extended_tools = true;
         assert!(is_advertised("archive", &config));
+    }
+
+    #[test]
+    fn tool_sets_hide_and_offer() {
+        let mut config = OrcaConfig::default();
+        config.permissions.disabled_tools = vec!["read_file".into()];
+        assert!(!is_advertised("read_file", &config));
+        config.tools.sets.insert(
+            "Default".into(),
+            crate::config::ToolSetConfig {
+                modes: [
+                    ("archive".to_string(), "ask".to_string()),
+                    ("bash".to_string(), "off".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                unlisted: String::new(),
+            },
+        );
+        assert!(is_advertised("archive", &config));
+        assert!(!is_advertised("bash", &config));
+        config
+            .tools
+            .model_sets
+            .insert("chat".into(), "Chat only".into());
+        assert!(!is_advertised_for("glob", &config, Some("chat")));
+        assert!(is_advertised_for("glob", &config, Some("coder")));
+        assert!(is_advertised_for("archive", &config, Some("coder")));
     }
 }

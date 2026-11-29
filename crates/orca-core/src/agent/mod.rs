@@ -22,6 +22,7 @@ pub mod think_tag_filter;
 pub mod tool_call_parser;
 pub mod tool_exposure;
 pub mod tool_hooks;
+pub mod tool_sets;
 mod turn;
 
 pub use context::SessionCompactor;

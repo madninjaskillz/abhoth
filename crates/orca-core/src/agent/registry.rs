@@ -13,6 +13,8 @@ pub type AdvertiseFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub struct ToolRegistry {
     tools: Vec<Arc<dyn Tool>>,
     advertise: Option<AdvertiseFilter>,
+    /// Lowercase tool name -> tag, for tools registered with [`Self::register_tagged`].
+    tags: std::collections::HashMap<String, &'static str>,
 }
 
 impl ToolRegistry {
@@ -22,6 +24,7 @@ impl ToolRegistry {
 
     /// Register a tool; a later tool with the same name (any case) replaces the earlier one.
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        self.tags.remove(&tool.name().to_ascii_lowercase());
         self.tools
             .retain(|t| !t.name().eq_ignore_ascii_case(tool.name()));
         self.tools.push(tool);
@@ -37,6 +40,26 @@ impl ToolRegistry {
             Some(i) => self.tools[i] = tool,
             None => self.tools.push(tool),
         }
+    }
+
+    /// Register `tool` under `tag` (custom tools), so [`Self::remove_tagged`] can take them out.
+    pub fn register_tagged(&mut self, tool: Arc<dyn Tool>, tag: &'static str) {
+        let key = tool.name().to_ascii_lowercase();
+        self.register(tool);
+        self.tags.insert(key, tag);
+    }
+
+    /// Take out every tool registered under `tag`.
+    pub fn remove_tagged(&mut self, tag: &'static str) {
+        let tags = &self.tags;
+        self.tools
+            .retain(|t| tags.get(&t.name().to_ascii_lowercase()) != Some(&tag));
+        self.tags.retain(|_, t| *t != tag);
+    }
+
+    /// The tag a tool was registered under.
+    pub fn tag_of(&self, name: &str) -> Option<&'static str> {
+        self.tags.get(&name.to_ascii_lowercase()).copied()
     }
 
     pub fn register_all(&mut self, tools: impl IntoIterator<Item = Arc<dyn Tool>>) {
@@ -106,6 +129,19 @@ impl ToolRegistry {
     /// The schemas sent for native function calling (the advertised tools).
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.advertised()
+            .map(|t| ToolDefinition {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                parameters: t.parameter_schema(),
+            })
+            .collect()
+    }
+
+    /// The schemas of every registered tool, advertised or not (the session filters them by
+    /// its tool set).
+    pub fn all_definitions(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .iter()
             .map(|t| ToolDefinition {
                 name: t.name().to_string(),
                 description: t.description().to_string(),

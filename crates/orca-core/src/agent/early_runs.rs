@@ -203,8 +203,9 @@ impl AgentSession {
                 _ => return false,
             };
             if !matches!(
-                permissions::evaluate_permission(
-                    perms,
+                permissions::evaluate_in_set(
+                    &config,
+                    super::tool_sets::model_of(&config),
                     tool.name(),
                     tool.risk_level(),
                     tool.permission_arg_name(),

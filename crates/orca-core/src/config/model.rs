@@ -47,6 +47,10 @@ pub struct OrcaConfig {
     /// config.json the C# build wrote stays byte-identical after a Rust save.
     #[serde(skip_serializing_if = "DesktopConfig::is_default")]
     pub desktop: DesktopConfig,
+    /// Runtime-only: a project's overrides (`project.toolSet`, from the web UI's
+    /// `project-toolsets.json`); never read from or written to config.json.
+    #[serde(skip)]
+    pub project: ProjectOverrideConfig,
 
     /// Rust-only: top-level keys this port doesn't know, kept as they were.
     #[serde(flatten)]
@@ -91,6 +95,7 @@ impl Default for OrcaConfig {
             bridges: BridgesConfig::default(),
             profiles: ProfilesConfig::default(),
             desktop: DesktopConfig::default(),
+            project: ProjectOverrideConfig::default(),
             extra: Map::new(),
             active_profile: None,
             demo_mode: false,
@@ -461,6 +466,134 @@ impl Default for PiProfileConfig {
 pub struct ToolExposureConfig {
     pub extended_tools: bool,
     pub extra_tools: Vec<String>,
+    /// Rust-only (TOOLS.md 3.1): the set models without one of their own use (`None`: "Default").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_set: Option<String>,
+    /// Rust-only: tool sets by name (a missing "Default" behaves as the old settings did).
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub sets: Map<ToolSetConfig>,
+    /// Rust-only: model name -> tool set name.
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub model_sets: Map<String>,
+    /// Rust-only (TOOLS.md 3.4): tools users built (scripts, HTTP / OpenAPI operations).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<CustomToolConfig>,
+}
+
+/// A tool set (TOOLS.md 3.1): a mode per tool, and what tools it doesn't list get.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ToolSetConfig {
+    /// Tool name (or `mcp:<server>`) -> "off", "ask" or "allow".
+    pub modes: Map<String>,
+    /// "default" (empty too: the advertised list and the Approvals settings), "on", "off",
+    /// "ask" or "allow".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unlisted: String,
+}
+
+/// One setting a custom tool declares (Open WebUI's valves).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomToolSetting {
+    pub name: String,
+    /// "text", "int", "bool" or "secret".
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Value>,
+}
+
+/// A tool a user built (TOOLS.md 3.4): a Python script whose public functions are tools, or
+/// operations of an OpenAPI document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomToolConfig {
+    /// Unique, `a-z0-9_-`.
+    pub id: String,
+    /// "script" or "http".
+    pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Scripts: the Python source.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    /// HTTP: the OpenAPI document (JSON or YAML).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub spec: String,
+    /// HTTP: the base URL (empty: the document's first server).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_url: String,
+    /// HTTP: the operationIds made into tools (empty: all).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<String>,
+    /// Seconds before the call is stopped.
+    pub timeout_seconds: u32,
+    /// Scripts: may use the network (where the sandbox can turn it off).
+    pub network: bool,
+    /// Declared settings (scripts: from `SETTINGS` in the code; HTTP: the auth header).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<CustomToolSetting>,
+    /// Setting values (secrets too: the API never returns them).
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub values: Map<Value>,
+    /// The tools it makes, worked out when it is saved (scripts: the public functions; HTTP:
+    /// the chosen operations), so sessions register them without running anything.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<CustomFunctionConfig>,
+}
+
+/// One tool of a custom tool definition.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomFunctionConfig {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// JSON Schema of the arguments.
+    pub parameters: Value,
+    /// HTTP: `{method, path, path_params, query, header_params, body}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http: Option<Value>,
+}
+
+impl Default for CustomToolConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            kind: "script".into(),
+            title: String::new(),
+            description: String::new(),
+            code: String::new(),
+            spec: String::new(),
+            base_url: String::new(),
+            operations: Vec::new(),
+            timeout_seconds: 30,
+            network: false,
+            settings: Vec::new(),
+            values: Map::new(),
+            functions: Vec::new(),
+        }
+    }
+}
+
+/// What a project overrides (TOOLS.md 3.1). Set on a project's session only (runtime), until
+/// the "This project" override list replaces it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectOverrideConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_set: Option<String>,
+}
+
+impl ProjectOverrideConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

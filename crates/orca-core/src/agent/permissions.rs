@@ -248,6 +248,85 @@ pub fn evaluate_permission(
     }
 }
 
+/// Whether a `permissions.denyPatterns` rule refuses the call (an unparsable rule refuses).
+fn denied_by_pattern(config: &PermissionsConfig, tool_name: &str, relevant: Option<&str>) -> bool {
+    config
+        .deny_patterns
+        .iter()
+        .any(|p| match PermissionPattern::parse(p) {
+            None => true,
+            Some(pattern) => pattern.matches(tool_name, relevant),
+        })
+}
+
+fn allowed_by_pattern(config: &PermissionsConfig, tool_name: &str, relevant: Option<&str>) -> bool {
+    config
+        .allow_patterns
+        .iter()
+        .filter_map(|p| PermissionPattern::parse(p))
+        .any(|pattern| pattern.matches(tool_name, relevant))
+}
+
+/// [`evaluate_permission`] under the active tool set for `model` (TOOLS.md 3.1): Off refuses,
+/// Ask asks even when an auto-approve setting would allow, Always allow runs (deny rules still
+/// win). Tools the set doesn't give a mode follow the Approvals settings; the old
+/// `disabledTools` / `alwaysApprove` lists count only in the Default set.
+pub fn evaluate_in_set(
+    config: &crate::config::OrcaConfig,
+    model: Option<&str>,
+    tool_name: &str,
+    risk: ToolRiskLevel,
+    permission_arg_name: &str,
+    args: &Value,
+    session_approved: &std::collections::HashSet<String>,
+) -> PermissionVerdict {
+    use super::tool_sets::{Resolved, ToolMode, active_set};
+    let set = active_set(config, model);
+    let perms = &config.permissions;
+    let relevant = extract_relevant_arg(permission_arg_name, args);
+    match set.resolve(tool_name, config) {
+        Resolved::Mode(ToolMode::Off) => PermissionVerdict::Deny,
+        Resolved::Mode(mode) => {
+            if denied_by_pattern(perms, tool_name, relevant.as_deref()) {
+                return PermissionVerdict::Deny;
+            }
+            if mode == ToolMode::Allow || allowed_by_pattern(perms, tool_name, relevant.as_deref())
+            {
+                return PermissionVerdict::Allow;
+            }
+            let scope_key = build_scope_key(tool_name, permission_arg_name, relevant.as_deref());
+            if session_approved.contains(&scope_key.to_lowercase()) {
+                PermissionVerdict::Allow
+            } else {
+                PermissionVerdict::Ask { scope_key }
+            }
+        }
+        Resolved::On | Resolved::Default if set.legacy => evaluate_permission(
+            perms,
+            tool_name,
+            risk,
+            permission_arg_name,
+            args,
+            session_approved,
+        ),
+        Resolved::On | Resolved::Default => {
+            let other = PermissionsConfig {
+                disabled_tools: Vec::new(),
+                always_approve: Vec::new(),
+                ..perms.clone()
+            };
+            evaluate_permission(
+                &other,
+                tool_name,
+                risk,
+                permission_arg_name,
+                args,
+                session_approved,
+            )
+        }
+    }
+}
+
 /// `PermissionManager.CheckPermissionAsync` without a prompter: approval needed means denied.
 pub fn check_permission(
     config: &PermissionsConfig,
@@ -389,5 +468,82 @@ mod tests {
             "path",
             &json!({})
         ));
+    }
+
+    #[test]
+    fn tool_set_modes_decide_before_the_approval_flags() {
+        use crate::config::{OrcaConfig, ToolSetConfig};
+        let mut c = OrcaConfig::default();
+        c.permissions.auto_approve_all = true;
+        c.permissions.deny_patterns = vec!["bash(rm *)".into()];
+        c.tools.sets.insert(
+            "Default".into(),
+            ToolSetConfig {
+                modes: [
+                    ("read_file".to_string(), "ask".to_string()),
+                    ("glob".to_string(), "off".to_string()),
+                    ("bash".to_string(), "allow".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                unlisted: String::new(),
+            },
+        );
+        let none = Default::default();
+        let ev = |tool: &str, arg: &str, args: Value| {
+            evaluate_in_set(&c, None, tool, ToolRiskLevel::ReadOnly, arg, &args, &none)
+        };
+        assert!(matches!(
+            ev("read_file", "path", json!({"path": "a/b.txt"})),
+            PermissionVerdict::Ask { .. }
+        ));
+        assert_eq!(ev("glob", "path", json!({})), PermissionVerdict::Deny);
+        assert_eq!(
+            ev("bash", "command", json!({"command": "ls"})),
+            PermissionVerdict::Allow
+        );
+        assert_eq!(
+            ev("bash", "command", json!({"command": "rm x"})),
+            PermissionVerdict::Deny
+        );
+        // Unlisted: the old rules (auto-approve all).
+        assert_eq!(ev("grep", "path", json!({})), PermissionVerdict::Allow);
+        // "Yes to all" covers an Ask.
+        let approved = ["read_file::a/b".to_string()].into_iter().collect();
+        assert_eq!(
+            evaluate_in_set(
+                &c,
+                None,
+                "read_file",
+                ToolRiskLevel::ReadOnly,
+                "path",
+                &json!({"path": "a/b/c.txt"}),
+                &approved
+            ),
+            PermissionVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn old_lists_apply_only_in_the_default_set() {
+        use crate::config::OrcaConfig;
+        let mut c = OrcaConfig::default();
+        c.permissions.disabled_tools = vec!["write_file".into()];
+        c.tools.model_sets.insert("m".into(), "Full".into());
+        let none = Default::default();
+        let args = json!({"path": "x"});
+        let ev = |model| {
+            evaluate_in_set(
+                &c,
+                model,
+                "write_file",
+                ToolRiskLevel::Moderate,
+                "path",
+                &args,
+                &none,
+            )
+        };
+        assert_eq!(ev(None), PermissionVerdict::Deny);
+        assert!(matches!(ev(Some("m")), PermissionVerdict::Ask { .. }));
     }
 }

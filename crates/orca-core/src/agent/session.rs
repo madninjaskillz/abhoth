@@ -252,8 +252,16 @@ impl AgentSession {
     /// (`SystemPromptBuilder.GetSystemPromptAsync`); `native_tools` decides the tool-calling
     /// protocol section (text when no tools are registered).
     pub fn default_system_prompt(&self) -> String {
-        let mut tools = PromptTool::from_registry(&self.registry);
-        tools.retain(|t| super::tool_exposure::is_advertised(&t.name, &self.config));
+        let model = self.active_model();
+        let tools: Vec<PromptTool> = self
+            .registry
+            .all()
+            .iter()
+            .filter(|t| {
+                super::tool_exposure::is_advertised_for(t.name(), &self.config, model.as_deref())
+            })
+            .map(|t| PromptTool::new(t.name(), t.description(), t.parameter_schema()))
+            .collect();
         let native = self.native_tools && !tools.is_empty();
         self.prompt_builder.get_system_prompt_for_mode(
             &self.config,
@@ -362,10 +370,14 @@ impl AgentSession {
     /// may not use.
     pub fn tools_for_mode(&self) -> Vec<crate::client::ToolDefinition> {
         let read_only = self.plan_mode || self.config.sandbox_mode;
+        // The tool set follows the model requests go to (TOOLS.md 3.1).
+        let model = self.active_model();
         self.registry
-            .definitions()
+            .all_definitions()
             .into_iter()
-            .filter(|d| super::tool_exposure::is_advertised(&d.name, &self.config))
+            .filter(|d| {
+                super::tool_exposure::is_advertised_for(&d.name, &self.config, model.as_deref())
+            })
             .filter(|d| !super::policies::is_denied_for_lead(&self.config, &d.name))
             .filter(|d| {
                 !read_only
@@ -742,8 +754,10 @@ impl AgentSession {
         permission_arg_name: &str,
         args: &Value,
     ) -> bool {
-        match permissions::evaluate_permission(
-            &self.config.permissions,
+        let model = self.active_model();
+        match permissions::evaluate_in_set(
+            &self.config,
+            model.as_deref(),
             tool_name,
             risk,
             permission_arg_name,
