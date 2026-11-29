@@ -476,10 +476,12 @@ async fn update_check(State(app): State<Arc<App>>) -> Response {
     let v: Value = match r {
         Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
         Ok(r) => {
-            return fail(
-                StatusCode::BAD_GATEWAY,
-                &format!("GitHub answered HTTP {}", r.status().as_u16()),
-            );
+            let why = match r.status().as_u16() {
+                403 | 429 => "GitHub is limiting update checks from this network; try again later"
+                    .to_string(),
+                n => format!("GitHub answered HTTP {n}"),
+            };
+            return fail(StatusCode::BAD_GATEWAY, &why);
         }
         Err(e) => {
             return fail(
