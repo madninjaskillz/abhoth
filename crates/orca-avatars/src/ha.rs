@@ -520,6 +520,13 @@ impl HaPort for HaClient {
     ) -> Result<Value, String> {
         let (tx, rx) = oneshot::channel();
         let mut msg = json!({"type": "call_service", "domain": domain, "service": service});
+        // a read that answers (weather.get_forecasts): `return_response` goes on the message
+        let mut data = data;
+        if let Some(o) = data.as_object_mut()
+            && o.remove("return_response") == Some(Value::Bool(true))
+        {
+            msg["return_response"] = json!(true);
+        }
         if let Some(target) = data.get("entity_id") {
             msg["target"] = json!({"entity_id": target});
             let mut d = data.clone();

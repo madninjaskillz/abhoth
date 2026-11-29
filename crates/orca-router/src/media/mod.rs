@@ -29,6 +29,7 @@ pub mod video;
 pub mod wav;
 pub mod wyoming;
 pub mod wyoming_listen;
+pub mod wyoming_speech;
 
 #[cfg(test)]
 mod prefer_tests;

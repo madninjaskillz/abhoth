@@ -284,6 +284,70 @@ pub async fn speak_proactively(
     Ok(detail)
 }
 
+/// Today's first three stories from the news pipeline's script (`<dir>/<date>/script.json`):
+/// each headline with the first sentence of its narration.
+pub fn headlines(dir: &str, date: &str) -> Vec<String> {
+    let p = std::path::Path::new(dir).join(date).join("script.json");
+    let Ok(text) = std::fs::read_to_string(&p) else {
+        return Vec::new();
+    };
+    let v: Value = serde_json::from_str(&text).unwrap_or_default();
+    v["segments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["kind"] == "story")
+        .take(3)
+        .map(|s| {
+            let head = s["headline"].as_str().unwrap_or("").trim();
+            let first = s["narration"]
+                .as_str()
+                .unwrap_or("")
+                .split_inclusive(['.', '!', '?'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            format!("{head}: {first}")
+        })
+        .collect()
+}
+
+/// What the briefing is told: the weather now and today's forecast, and the headlines.
+pub async fn briefing_context(n: &Nyarlathotep, s: &Settings) -> Value {
+    let b = &s.briefing;
+    let mut ctx = json!({"briefing": true});
+    if !b.weather.is_empty() {
+        if let Some(e) = n.ha().view().entities.get(&b.weather) {
+            ctx["weatherNow"] = json!({"condition": e.state, "temperature": e.attributes.get("temperature"),
+                "unit": e.attributes.get("temperature_unit"), "wind": e.attributes.get("wind_speed"), "humidity": e.attributes.get("humidity")});
+        }
+        let r = n
+            .ha()
+            .call_service(
+                "weather",
+                "get_forecasts",
+                json!({"entity_id": b.weather, "type": "daily", "return_response": true}),
+            )
+            .await;
+        if let Ok(v) = r {
+            let today = v["response"][&b.weather]["forecast"][0].clone();
+            if !today.is_null() {
+                ctx["forecastToday"] = today;
+            }
+        }
+    }
+    if !b.news_dir.is_empty() {
+        let (date, _) = local_now(&s.time_zone);
+        let h = headlines(&b.news_dir, &date);
+        ctx["headlines"] = if h.is_empty() {
+            json!("no AI news run today yet")
+        } else {
+            json!(h)
+        };
+    }
+    ctx
+}
+
 /// The proactive watcher's memory between passes.
 #[derive(Default)]
 pub struct Watch {
@@ -447,6 +511,11 @@ pub fn start(n: &Arc<Nyarlathotep>) {
                 let n = n.clone();
                 tokio::spawn(async move {
                     let what = format!("{kind}: {name}");
+                    let ctx = if kind == "briefing" {
+                        briefing_context(&n, &n.store.settings()).await
+                    } else {
+                        ctx
+                    };
                     if let Err(e) =
                         speak_proactively(&n, &avatar, &prompt, ctx, &room, dry, &what).await
                     {
@@ -580,6 +649,29 @@ mod tests {
             &json!({"state": "2026-11-29T20:00:30Z", "attributes": {}}),
         );
         assert!(w.pass(&v, &s, &[den()], now).is_empty(), "cooldown");
+    }
+
+    #[test]
+    fn headlines_are_todays_first_three_stories() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("2026-11-30")).unwrap();
+        let script = json!({"segments": [
+            {"kind": "intro", "headline": "The Big Five", "narration": "Hello."},
+            {"kind": "story", "headline": "One", "narration": "First thing. More."},
+            {"kind": "story", "headline": "Two", "narration": "Second thing! More."},
+            {"kind": "story", "headline": "Three", "narration": "Third thing? More."},
+            {"kind": "story", "headline": "Four", "narration": "Not this."}]});
+        std::fs::write(d.path().join("2026-11-30/script.json"), script.to_string()).unwrap();
+        let h = headlines(&d.path().display().to_string(), "2026-11-30");
+        assert_eq!(
+            h,
+            vec![
+                "One: First thing.",
+                "Two: Second thing!",
+                "Three: Third thing?"
+            ]
+        );
+        assert!(headlines(&d.path().display().to_string(), "2026-12-01").is_empty());
     }
 
     #[test]

@@ -403,6 +403,11 @@ pub struct Briefing {
     pub prompt: String,
     /// Areas it may happen in (empty: any with a speaker).
     pub areas: Vec<String>,
+    /// The weather entity for the briefing (its daily forecast).
+    pub weather: String,
+    /// A folder of the news pipeline's episodes (`<dir>/<YYYY-MM-DD>/script.json`): today's
+    /// first three stories are the headlines. Empty: no news.
+    pub news_dir: String,
 }
 
 impl Default for Briefing {
@@ -413,8 +418,10 @@ impl Default for Briefing {
             avatar: String::new(),
             start: "06:00".into(),
             end: "11:00".into(),
-            prompt: "Good morning. Give a short spoken morning briefing: today's weather, what is on the calendar today, and two or three news headlines. Under 40 seconds.".into(),
+            prompt: "Good morning. Give a short spoken morning briefing from the context: today's weather, then the three AI news headlines. Under 40 seconds, no lists read out as lists.".into(),
             areas: Vec::new(),
+            weather: "weather.forecast_home".into(),
+            news_dir: String::new(),
         }
     }
 }

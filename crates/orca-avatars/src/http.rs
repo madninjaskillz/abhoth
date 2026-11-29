@@ -603,6 +603,38 @@ pub async fn admin(
             }
         }
         (&Method::GET, ["ha"]) => json_resp(200, &ha_pickers(n)),
+        // the morning briefing now (a dry run unless dryRun is false), to try it out
+        (&Method::POST, ["briefing"]) => {
+            let body = match body_json(&raw) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            let s = n.store.settings();
+            let avatar = body["avatar"]
+                .as_str()
+                .unwrap_or(&s.briefing.avatar)
+                .to_string();
+            let room = body["room"].as_str().unwrap_or("occupied").to_string();
+            let dry = body["dryRun"].as_bool().unwrap_or(true);
+            let ctx = crate::presence::briefing_context(n, &s).await;
+            match crate::presence::speak_proactively(
+                n,
+                &avatar,
+                &s.briefing.prompt,
+                ctx.clone(),
+                &room,
+                dry,
+                &format!("briefing test: {who}"),
+            )
+            .await
+            {
+                Ok(mut v) => {
+                    v["context"] = ctx;
+                    json_resp(200, &v)
+                }
+                Err(e) => err(400, &e),
+            }
+        }
         (&Method::GET, ["presence"]) => {
             let view = n.ha().view();
             let s = n.store.settings();

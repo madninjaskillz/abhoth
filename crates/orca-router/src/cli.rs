@@ -35,6 +35,8 @@ USAGE:
                 [--wyoming stt=ADDR] [--wyoming tts=ADDR]   (raw Wyoming ports for Home Assistant:
                                           to the stt / tts engines with media_api = wyoming;
                                           needs --control; repeatable)
+                [--wyoming speech=ADDR@MODEL@VOICE,…]  (a Wyoming TTS port made by this router's
+                                          /v1/audio/speech with MODEL, e.g. kokoro; streams)
                                           (how clients see it: /.well-known/abhoth-router and
                                            mDNS _abhoth-router._tcp; auto = on unless loopback)
   abhoth router observe-summary --dir DIR [--date YYYY-MM-DD]   (the decision-only shadow's day)
@@ -332,6 +334,7 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
     let mut discovery = crate::discovery::Discovery::default();
     let mut mdns = crate::discovery::mdns::MdnsMode::Auto;
     let mut wyoming: Vec<(crate::control::schema::ModelKind, String)> = Vec::new();
+    let mut speech: Vec<crate::media::wyoming_speech::Speech> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -347,6 +350,12 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
                     .ok_or_else(|| anyhow!("--mdns takes auto, on or off (not {v})"))?;
             }
             "--listen" => listen = Some(take(args, &mut i, "--listen")?),
+            "--wyoming" if args.get(i + 1).is_some_and(|v| v.starts_with("speech=")) => {
+                let v = take(args, &mut i, "--wyoming")?;
+                speech.push(crate::media::wyoming_speech::parse_flag(&v).ok_or_else(|| {
+                    anyhow!("--wyoming speech= takes speech=ADDR@MODEL[@VOICE,…] (not {v})")
+                })?);
+            }
             "--wyoming" => {
                 let v = take(args, &mut i, "--wyoming")?;
                 wyoming
@@ -452,6 +461,28 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
     }
     if !wyoming.is_empty() && control.is_none() {
         bail!("--wyoming needs --control (its engines come from the control plane)");
+    }
+    let own_port = addr
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8010);
+    for sp in speech {
+        let st = st.clone();
+        let base = format!("http://127.0.0.1:{own_port}");
+        tokio::spawn(async move {
+            let l = loop {
+                match tokio::net::TcpListener::bind(&sp.addr).await {
+                    Ok(l) => break l,
+                    Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+                }
+            };
+            eprintln!(
+                "abhoth router: Wyoming speech ({}) on {}",
+                sp.model, sp.addr
+            );
+            crate::media::wyoming_speech::serve(l, st, sp, base).await;
+        });
     }
     for (kind, addr) in wyoming {
         // not awaited on shutdown (a held Wyoming connection would only delay it); a port still

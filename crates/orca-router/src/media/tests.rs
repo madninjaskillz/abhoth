@@ -1519,3 +1519,68 @@ async fn speech_with_an_unknown_model_is_auto_and_a_pinned_one_is_refused() {
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-abhoth-model"], "auto(auto)");
 }
+
+/// The Wyoming speech port (wyoming_speech.rs): `describe` lists the voices with streaming; a
+/// streamed synthesize speaks each sentence as soon as it is complete (the first audio comes
+/// before the last chunk of text is sent) through this router's /v1/audio/speech.
+#[tokio::test]
+async fn wyoming_speech_streams_sentence_by_sentence() {
+    use super::wyoming_speech::{Speech, event_bytes, read_event, serve};
+    use tokio::io::AsyncWriteExt;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let c2 = calls.clone();
+    let app = axum::Router::new().route(
+        "/v1/audio/speech",
+        axum::routing::post(move |b: axum::Json<Value>| {
+            let c2 = c2.clone();
+            async move {
+                c2.lock().unwrap().push(format!("{}|{}|{}", b["model"], b["voice"], b["input"]));
+                let w = orca_avatars::listen::wav16(&[0i16; 1600]);
+                ([("content-type", "audio/wav")], w)
+            }
+        }),
+    );
+    let hl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", hl.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(hl, app).await });
+    let st = crate::state::AppState::new(Snapshot::build(RouterConfig::default(), None).unwrap(), None);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let s = Speech { addr: addr.to_string(), model: "kokoro".into(), voices: vec!["bm_fable".into()] };
+    tokio::spawn(serve(l, st, s, base));
+    let sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (r, mut w) = sock.into_split();
+    let mut r = tokio::io::BufReader::new(r);
+    w.write_all(&event_bytes("describe", &json!({}), &[])).await.unwrap();
+    let info = read_event(&mut r).await.unwrap().unwrap();
+    assert_eq!(info.kind, "info");
+    assert_eq!(info.data["tts"][0]["voices"][0]["name"], "bm_fable");
+    assert_eq!(info.data["tts"][0]["supports_synthesize_streaming"], true);
+    w.write_all(&event_bytes("synthesize-start", &json!({"voice": {"name": "bm_fable"}}), &[])).await.unwrap();
+    w.write_all(&event_bytes("synthesize-chunk", &json!({"text": "Hello there. The second"}), &[])).await.unwrap();
+    // the first sentence is spoken before the rest of the text arrives
+    let first = read_event(&mut r).await.unwrap().unwrap();
+    assert_eq!(first.kind, "audio-start");
+    assert_eq!(first.data["rate"], 16000);
+    let chunk = read_event(&mut r).await.unwrap().unwrap();
+    assert_eq!(chunk.kind, "audio-chunk");
+    assert!(!chunk.payload.is_empty());
+    w.write_all(&event_bytes("synthesize-chunk", &json!({"text": " one is here."}), &[])).await.unwrap();
+    w.write_all(&event_bytes("synthesize", &json!({"text": "Hello there. The second one is here."}), &[])).await.unwrap();
+    w.write_all(&event_bytes("synthesize-stop", &json!({}), &[])).await.unwrap();
+    let mut kinds = Vec::new();
+    loop {
+        let ev = read_event(&mut r).await.unwrap().unwrap();
+        kinds.push(ev.kind.clone());
+        if ev.kind == "synthesize-stopped" {
+            break;
+        }
+    }
+    assert_eq!(kinds.last().map(String::as_str), Some("synthesize-stopped"));
+    assert!(kinds.contains(&"audio-stop".to_string()));
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].contains("Hello there."), "{calls:?}");
+    assert!(calls[1].contains("The second one is here."), "{calls:?}");
+    assert!(calls[0].starts_with("\"kokoro\"|\"bm_fable\""));
+}

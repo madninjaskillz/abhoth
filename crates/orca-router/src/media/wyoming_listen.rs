@@ -63,7 +63,7 @@ async fn refuse(mut sock: TcpStream, code: &str, text: &str) {
     let _ = sock.shutdown().await;
 }
 
-async fn allowed(st: &AppState, peer: SocketAddr) -> Result<(), String> {
+pub(crate) async fn allowed(st: &AppState, peer: SocketAddr) -> Result<(), String> {
     let Some(cp) = st.admin_plane() else {
         return Ok(());
     };
