@@ -159,6 +159,17 @@ async fn with_require_keys_a_proxied_keyless_call_is_refused_and_keys_are_logged
     assert_eq!(ok.len(), 2, "{raw}");
     assert_eq!(ok[0]["who"], "service:video-pipeline-ai-news#9");
     assert_eq!(ok[1]["who"], "anonymous-lan");
+    // the media routes take keys the same way, video included
+    for p in ["/v1/video/generations", "/v1/images/generations"] {
+        let resp = c
+            .post(format!("{}{p}", r.url))
+            .header("x-forwarded-for", "203.0.113.9")
+            .json(&json!({"prompt": "a cat surfing"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "{p}");
+    }
 }
 
 #[tokio::test]

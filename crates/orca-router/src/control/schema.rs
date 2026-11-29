@@ -1231,7 +1231,7 @@ pub struct Model {
     pub recipe: Option<Recipe>,
 }
 
-/// An image recipe's workflow settings (ROUTER-MEDIA-PLAN.md 4.3). Its files are its `needs`, by
+/// An image or video recipe's workflow settings (ROUTER-MEDIA-PLAN.md 4.3). Its files are its `needs`, by
 /// role (`diffusion`, `text_encoder`, `vae`, `lora`).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -1250,6 +1250,16 @@ pub struct Recipe {
     /// Asked for without a model (or by a name no model has): the default recipe.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    /// Video recipes (`wan22`): sampler steps, the model-sampling shift, frames per second and
+    /// the default length in frames; unset: the family's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
 }
 
 impl Model {

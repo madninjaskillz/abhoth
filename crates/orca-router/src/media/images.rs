@@ -243,7 +243,7 @@ fn seed() -> u64 {
 // ── placement: who has the files, who is idle ────────────────────────────────────────────────
 
 /// The shim's backend names: `@truenas` was DeepThought's ComfyUI.
-fn pin_server(c: &ControlConfig, pin: &str) -> String {
+pub(super) fn pin_server(c: &ControlConfig, pin: &str) -> String {
     if c.servers.contains_key(pin) {
         return pin.to_string();
     }
@@ -260,15 +260,20 @@ fn pin_server(c: &ControlConfig, pin: &str) -> String {
 
 /// Does `t` have every file `p` loads? Its last probe says; with none, the components' `servers`.
 pub fn has_files(c: &ControlConfig, t: &Target, p: &Plan) -> bool {
+    has_all(c, t, &p.files, &p.needs)
+}
+
+/// Does `t` have every one of `files`? Its last probe says; with none, the `needs` models'
+/// `servers`.
+pub fn has_all(c: &ControlConfig, t: &Target, files: &[String], needs: &[String]) -> bool {
     match caps::files_on(&t.engine, &t.server) {
-        Some(folders) => p.files.iter().all(|f| {
+        Some(folders) => files.iter().all(|f| {
             folders
                 .values()
                 .flatten()
                 .any(|x| x == f || x.rsplit(['/', '\\']).next() == Some(f.as_str()))
         }),
-        None => p
-            .needs
+        None => needs
             .iter()
             .all(|n| c.models.get(n).is_none_or(|m| m.on_server(&t.server))),
     }
@@ -335,7 +340,7 @@ async fn queue_len(cx: &super::Cx<'_>, t: &Target) -> Result<usize, String> {
 }
 
 /// Wait (in arrival order) for an idle target not yet tried; claim it.
-async fn acquire(
+pub(super) async fn acquire(
     cx: &super::Cx<'_>,
     ts: &[Target],
     tried: &[String],
@@ -431,7 +436,7 @@ async fn call(
 }
 
 #[derive(Debug)]
-enum Fail {
+pub(super) enum Fail {
     /// Not reachable, hung, lost: cool it.
     Down(String),
     /// It answered, but the job failed (an execution error, a refused workflow).
@@ -492,6 +497,18 @@ async fn render(
         }
         edit_workflow(p, prompt, &names, s)
     };
+    run_prompt(cx, t, wf, JOB_TIMEOUT, &["images"]).await
+}
+
+/// Queue `wf` on `t`, wait for it (up to `timeout`), and fetch its first output file under one
+/// of `keys` (`images`; a video's `SaveVideo` answers under `images` too, VHS under `gifs`).
+pub(super) async fn run_prompt(
+    cx: &super::Cx<'_>,
+    t: &Target,
+    wf: Value,
+    timeout: Duration,
+    keys: &[&str],
+) -> Result<Bytes, Fail> {
     let body = json!({"prompt": wf, "client_id": "abhoth-router"}).to_string();
     let (status, b) = call(
         cx,
@@ -522,7 +539,7 @@ async fn render(
         return Err(Fail::Job("no prompt_id in ComfyUI's answer".into()));
     };
     super::comfy::remember_prompt(&pid, t);
-    let end = Instant::now() + JOB_TIMEOUT;
+    let end = Instant::now() + timeout;
     let mut fails = 0;
     while Instant::now() < end {
         tokio::time::sleep(POLL).await;
@@ -579,7 +596,10 @@ async fn render(
             .as_object()
             .into_iter()
             .flat_map(|o| o.values())
-            .find_map(|o| o["images"].as_array().and_then(|a| a.first()).cloned());
+            .find_map(|o| {
+                keys.iter()
+                    .find_map(|k| o[*k].as_array().and_then(|a| a.first()).cloned())
+            });
         if let Some(img) = img {
             let q = format!(
                 "/view?filename={}&subfolder={}&type={}",
@@ -627,7 +647,7 @@ async fn render(
     .await;
     Err(Fail::Down(format!(
         "the render took longer than {} s",
-        JOB_TIMEOUT.as_secs()
+        timeout.as_secs()
     )))
 }
 

@@ -92,6 +92,10 @@ pub fn list(
 ) -> Vec<Choice> {
     let mut out: Vec<Choice> = Vec::new();
     for kind in kinds {
+        // video only with a recipe the router builds: no listing, no `make_video`
+        if *kind == ModelKind::Video && !super::video::handles(c) {
+            continue;
+        }
         let mut ts: Vec<(Target, bool)> = Vec::new();
         for (card_id, card) in &c.cards {
             let Some(map) = &card.engines else { continue };

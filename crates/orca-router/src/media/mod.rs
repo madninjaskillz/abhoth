@@ -25,6 +25,7 @@ pub mod prefer;
 pub mod send;
 pub mod speech;
 pub mod stt;
+pub mod video;
 pub mod wav;
 pub mod wyoming;
 pub mod wyoming_listen;
@@ -33,6 +34,8 @@ pub mod wyoming_listen;
 mod prefer_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod video_tests;
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -58,6 +61,7 @@ pub enum Route {
     Music,
     Images,
     Comfy,
+    Video,
 }
 
 impl Route {
@@ -68,6 +72,7 @@ impl Route {
             Route::Music => "music",
             Route::Images => "images",
             Route::Comfy => "comfyui",
+            Route::Video => "video",
         }
     }
 
@@ -79,6 +84,7 @@ impl Route {
             Route::Transcribe => 100 << 20,
             Route::Images => 100 << 20,
             Route::Comfy => 512 << 20,
+            Route::Video => 64 << 10,
         }
     }
 }
@@ -90,6 +96,7 @@ pub fn route_of(method: &Method, path: &str) -> Option<Route> {
         "/v1/audio/transcriptions" | "/audio/transcriptions" if post => Some(Route::Transcribe),
         p if p == "/v1/audio/music" || p.starts_with("/v1/audio/music/") => Some(Route::Music),
         p if p.starts_with("/v1/images/") || p == "/compat/image-api/health" => Some(Route::Images),
+        "/v1/video/generations" | "/video/generations" if post => Some(Route::Video),
         p if p == comfy::PREFIX || p.starts_with("/comfyui/") => Some(Route::Comfy),
         _ => None,
     }
@@ -340,6 +347,7 @@ async fn handle_hinted(st: Arc<AppState>, ctx: RequestCtx, route: Route, req: Re
         }
         Route::Images => images(&cx, method.as_str(), &path_q, &headers, &raw).await,
         Route::Comfy => comfy::http(&cx, method.as_str(), &path_q, &headers, &raw).await,
+        Route::Video => video::run(&cx, &raw).await,
     };
     let mut r = tried.response;
     if !tried.failed.is_empty()
