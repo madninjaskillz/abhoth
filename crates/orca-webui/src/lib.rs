@@ -7,6 +7,7 @@ pub mod auth;
 pub mod bench;
 pub mod bridge;
 pub mod connection;
+pub mod engine_choices;
 pub mod files;
 pub mod git;
 pub mod glance;

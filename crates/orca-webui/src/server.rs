@@ -248,6 +248,10 @@ impl WebUiServer {
             .map(|a| a.port())
             .unwrap_or(options.port);
 
+        // the composer's engine preferences (engine_choices.rs), from the app's home only
+        if let Some(home) = &options.config_home {
+            orca_core::engine_prefs::init(home);
+        }
         let store = ProjectStore::new(
             options
                 .projects_file
@@ -527,6 +531,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(crate::git::github_user_endpoints::routes())
         .merge(crate::settings::routes())
         .merge(crate::connection::routes())
+        .merge(crate::engine_choices::routes())
         .merge(crate::files::attachments::routes())
         .merge(crate::files::preview::routes())
         .merge(crate::pty::routes());

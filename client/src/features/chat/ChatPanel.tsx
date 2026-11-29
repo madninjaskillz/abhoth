@@ -12,6 +12,7 @@ import { cancelTurn, resolvePermission, sendPrompt, sendPromptWithAttachments } 
 import { AttachmentChips, useAttachments } from "./Attachments";
 import { EngineBanner, EnginePicker, useEngineFlow } from "./EnginePicker";
 import { ProfilePicker } from "@/features/profiles/Profiles";
+import { MediaEngines, ServedByBadge } from "./MediaEngines";
 import { QuestionPrompts } from "./QuestionPrompts";
 import { MediaPreviews, useInlineMedia } from "./InlineMedia";
 import { FileLink, MediaViewer } from "./FileLink";
@@ -314,6 +315,7 @@ function ToolCard({ item, media }: { item: Extract<ChatItem, { kind: "tool" }>; 
           {path ? <FileLink path={path} /> : summarizeArgs(item.name, item.args)}
         </span>
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {item.done && <ServedByBadge result={item.result} />}
           {item.elapsedMs != null && <span className="text-muted-foreground tabular-nums">{formatMs(item.elapsedMs)}</span>}
           {!item.done ? (
             <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
@@ -489,6 +491,7 @@ function Composer() {
         <div className="mt-1.5 flex min-h-4 flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <EnginePicker flow={engineFlow} />
           <ProfilePicker pid={pid} busy={busy} />
+          <MediaEngines />
           <InlineMediaToggle />
           <MoodsToggle />
           <UncensoredToggle />
