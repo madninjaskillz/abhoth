@@ -1,0 +1,4 @@
+# the avatar's key and the OTA password live here, never in git
+secrets.yaml
+.esphome/
+build/
