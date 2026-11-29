@@ -308,6 +308,8 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
     let mut vad = Vad::default();
     let mut muted = false;
     let mut follow_until: Option<Instant> = None;
+    // the device is still playing the reply: its own voice must not be heard as a question
+    let mut deaf_until: Option<Instant> = None;
     let mut busy: Option<tokio::task::JoinHandle<Option<Duration>>> = None;
     let mut history: Vec<Value> = Vec::new();
     let (done_tx, mut done_rx) = mpsc::channel::<(Option<Duration>, Vec<Value>)>(4);
@@ -319,7 +321,7 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
                 let Some(Ok(m)) = m else { break };
                 match m {
                     Message::Binary(b) => {
-                        if muted || busy.is_some() {
+                        if muted || busy.is_some() || deaf_until.is_some_and(|t| Instant::now() < t) {
                             continue;
                         }
                         let samples: Vec<i16> = b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
@@ -366,6 +368,7 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
                                     h.abort();
                                     send(&tx, json!({"type": "audio-end"})).await;
                                 }
+                                deaf_until = None;
                                 follow_until = None;
                                 vad.reset();
                                 state(&tx, if muted { "muted" } else { "idle" }).await;
@@ -384,14 +387,21 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
                 if let Some(audio) = spoke {
                     let a = n.store.get(&id);
                     let secs = a.as_ref().map_or(10, |a| a.listening.follow_up_seconds);
-                    follow_until = Some(Instant::now() + audio + Duration::from_secs(u64::from(secs)));
+                    let quiet = Instant::now() + audio + Duration::from_millis(300);
+                    deaf_until = Some(quiet);
+                    follow_until = Some(quiet + Duration::from_secs(u64::from(secs)));
                     if !new_hist.is_empty() {
                         history = new_hist;
                         if history.len() > 12 {
                             history.drain(..history.len() - 12);
                         }
                     }
-                    state(&tx, "followup").await;
+                    // the ring shows "speaking" until the device has played it all
+                    let txf = tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(quiet.into()).await;
+                        state(&txf, "followup").await;
+                    });
                 } else {
                     let open = follow_until.is_some_and(|t| Instant::now() < t);
                     state(&tx, if muted { "muted" } else if open { "followup" } else { "idle" }).await;
@@ -408,7 +418,7 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
 }
 
 /// One utterance: STT, the address check, and (when addressed) the turn with its reply streamed
-/// back. Returns how long the reply's audio lasts (None: nothing was said) and the history.
+/// back. Returns how much of the reply the device has still to play (None: nothing was said) and the history.
 async fn utterance(
     n: Arc<Nyarlathotep>,
     a: Avatar,
@@ -451,6 +461,7 @@ async fn utterance(
     tokio::spawn(brain::run(n.clone(), a.clone(), turn, etx));
     let mut started = false;
     let mut first_audio_ms = None;
+    let mut first_at: Option<Instant> = None;
     let mut audio = Duration::ZERO;
     let mut reply = String::new();
     let mut timings = Value::Null;
@@ -466,6 +477,7 @@ async fn utterance(
                     state(tx, "speaking").await;
                     send(tx, json!({"type": "audio-start", "rate": rate, "width": width, "channels": ch})).await;
                     first_audio_ms = Some(speech_end.elapsed().as_millis() as u64);
+                    first_at = Some(Instant::now());
                 }
                 let per_sec = (rate as usize) * (ch as usize) * (width as usize);
                 if per_sec > 0 {
@@ -494,7 +506,9 @@ async fn utterance(
     if !reply.is_empty() {
         history.push(json!({"role": "assistant", "content": reply}));
     }
-    (started.then_some(audio), history)
+    // how much of the reply the device has still to play (it plays in real time from the first chunk)
+    let left = first_at.map(|t| (t + audio).saturating_duration_since(Instant::now()));
+    (left, history)
 }
 
 #[cfg(test)]

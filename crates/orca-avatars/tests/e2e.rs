@@ -723,7 +723,8 @@ async fn device_stream_name_anywhere_follow_up_and_mute() {
     assert!(texts.iter().any(|v| v["type"] == "audio-start"));
     assert!(texts.iter().any(|v| v["state"] == "thinking"));
     // 3. the follow-up window: no name needed
-    let (texts, _, _) = read(&mut ws, Duration::from_millis(300)).await;
+    // the device plays the reply first (the mic is not heard meanwhile), then the window opens
+    let (texts, _, _) = read(&mut ws, Duration::from_millis(3000)).await;
     assert!(texts.iter().any(|v| v["state"] == "followup"), "{texts:?}");
     say!("and the kitchen too");
     let (texts, audio, turn) = read(&mut ws, Duration::from_secs(5)).await;

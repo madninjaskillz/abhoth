@@ -273,34 +273,47 @@ this: set the room's TV override, or ignore the player.
   microphone stream at the device: the firmware sends nothing while it is muted, and the server
   treats a muted device as offline.
 
-## 10. Phase 2: thin-client firmware and listening (design only)
+## 10. Phase 2: thin-client firmware and listening
 
-**Firmware** (ESPHome-based, as voicepe-realtime and the Gemini Live port do):
+**Firmware** (`firmware/voice-pe/`): the official Voice PE ESPHome config, pinned to one commit,
+plus one custom component, `avatar_stream`.
 
-- The device streams 16 kHz mono PCM to `wss://<router>/avatars/<id>/stream`, authenticated with
-  a per-device key that maps to the avatar. It receives Opus or PCM back on the same socket and
-  plays it.
-- The device keeps its LED ring, its button (push to talk, and stop) and its mute switch. The
-  mute switch stops the stream and the device sends `{"type":"mute"}`.
-- On-device wake word is optional. In "name" mode, the server's STT decides whether the avatar
-  was addressed.
-- Echo cancellation runs on the XMOS chip. While the avatar speaks, the stream is still sent but
-  marked `playing`, so barge-in ("stop") works.
+- The **Avatar mode** switch is off by default, so a freshly flashed device behaves exactly like
+  the stock one: wake word on the device and HA's Assist pipeline. With the switch on, the
+  on-device wake word is stopped and the mic (the XMOS processed channel, 16 kHz mono s16le)
+  streams to `ws://<router>/avatars/<id>/stream?key=nya_…`. Reply PCM plays on the
+  announcement speaker.
+- The hardware mute switch and the Mute switch stop sending, tell the server
+  (`{"type":"mute"}`), and show on the stock "muted" ring. The server's `state` messages
+  (listening, thinking, speaking, followup, idle, offline) drive the stock LED animations.
+- A press of the button while the avatar speaks stops the reply (`{"type":"stop"}`).
+- While a reply is coming in or playing, the device sends no mic audio. The server is also
+  deaf until the reply has played (about 0.3 s after), so the avatar never hears itself.
+- The URL holds the avatar's key and lives in `secrets.yaml`, which is git-ignored. The key is
+  never logged.
 
-**Server listening loop:**
+**Server loop** (`crates/orca-avatars/src/listen.rs`, the `GET /avatars/<id>/stream`
+WebSocket):
 
-1. The server runs VAD on the stream and cuts it into utterances.
-2. Streaming STT (Sothoth STT through a streaming route) produces partial transcripts.
-3. **Addressed?** The avatar's name or an alias appears anywhere in the sentence ("lights off,
-   Jarvis"), or the follow-up window (`followUpSeconds`, default 10 s after the avatar last
-   spoke) is open, or `listening.always` is on.
-4. If not addressed, the transcript is dropped. Nothing is logged, kept or sent on.
-5. If addressed, the name is stripped and the turn runs as in 4.4, with the reply streamed back
-   to the device. The first chunk can start before the utterance ends, once the partial
-   transcript is stable.
+1. An energy VAD cuts the stream into utterances. It adapts to the noise floor, starts speech
+   after 60 ms over it, ends speech after 700 ms of quiet or at 15 s, and keeps the 300 ms
+   before the start.
+2. Each utterance is transcribed through Sothoth (the avatar's STT model, on card C).
+3. **Addressed?** The utterance is addressed when any of these holds:
+   - the avatar's name or an alias appears anywhere in the sentence ("lights off, Jarvis"; a
+     leading "hey" or "ok" is dropped);
+   - the follow-up window is open (`followUpSeconds`, from when the reply has finished
+     playing);
+   - `listening.always` is on.
+4. If it is not addressed, the PCM, WAV and text are dropped in memory. Nothing is logged,
+   audited or kept.
+5. If it is addressed, the turn runs as in 4.4 and the reply streams back sentence by sentence
+   (`audio-start`, PCM, `audio-end`, then `turn` with its timings). `stream.turn` in the audit
+   holds timings only.
 
-**Latency target (phase 2):** about 0.4–0.7 s from end of speech to first audio. HA's pipeline
-hop is gone and STT partials overlap with speech.
+**Rollback:** flash the stock firmware back by OTA. The stock build is kept ready, along with
+the exact commands; see the report for each flash. Before that, turning the Avatar mode switch
+off returns the device to stock behaviour without flashing anything.
 
 ## 11. Open questions
 
@@ -344,3 +357,28 @@ Times are from the end of the audio.
 
 HA's own pipeline (its STT and TTS entities) is not in these numbers. Its debug view shows them
 once the hookup is made.
+
+## 13. Presence and proactive speech
+
+`crates/orca-avatars/src/presence.rs` works out where people are and speaks to them there.
+
+- **Rooms:** each HA area has presence sensors and a speaker.
+  - The sensors are its occupancy or presence binary sensors. Motion sensors count only where
+    there is nothing better. Frigate's cat, dog, car and "all" sensors never count.
+  - The speaker is the area's avatar, else a speaker in the area (Sonos first).
+  - Each room can be overridden in the settings (`presence`). A speaker of `"none"` means
+    never speak there.
+  - `GET /admin/api/avatars/presence` lists the rooms and the Avatars tab shows them.
+- **The room the user is in:** every occupied room that has a speaker
+  (`presenceMultiple: "all"`), or only the most recently occupied one (`"latest"`). When no
+  room is occupied, the avatar's own room is used.
+- **Trigger webhook:** `room` is `"occupied"`, `"own"` or an area. With `dryRun` the trigger
+  works everything out, audits it (`proactive.dry`, with the text and the rooms) and says
+  nothing.
+- **Rules** (`proactive`) are watched router-side, so they need no HA automation. A rule names
+  an entity and its `to`, `from`, `forSeconds`, `cooldownSeconds`, prompt, room and `look`
+  camera. A `to` of `"*"` matches any change, which suits event entities such as a doorbell
+  press.
+- **Morning briefing** (`briefing`): runs once a day, the first time someone walks into a room
+  with a speaker between `start` and `end` (local `timeZone`).
+- **Defaults:** every rule and the briefing are off and in dry run until changed.
