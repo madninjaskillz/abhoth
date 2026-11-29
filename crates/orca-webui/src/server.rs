@@ -599,6 +599,7 @@ fn router(state: Arc<AppState>) -> Router {
     }
     api.merge(crate::login::routes())
         .merge(crate::router_admin::routes())
+        .merge(crate::router_user::routes())
         .merge(crate::sso::routes())
         .merge(crate::synced::routes())
         .merge(crate::sync_client::routes())
@@ -697,6 +698,8 @@ async fn info(
         "bench": state.bench.is_some(),
         "profiles": state.options.profiles_url.is_some(),
         "router": admin && state.options.router.is_some(),
+        // The router's model and media API for apps with a key (router_user.rs, D160).
+        "routerApi": state.options.router.is_some(),
         // This machine and Local Engines (D155, D156): admins, where the host runs them.
         "machine": admin && machine_fn(&state.options).is_some(),
         "glance": state.glance.is_some(),

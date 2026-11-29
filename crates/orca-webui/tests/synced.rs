@@ -851,3 +851,307 @@ async fn a_phone_hears_what_waits_but_not_what_it_says() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(sent.lock().unwrap().len(), before);
 }
+
+/// The router's API for the phone (router_user.rs, D160): the phone's own key goes on to the
+/// router with the request and the answer streams back; a browser session, a route not on the
+/// list and a path that climbs out are refused before the router.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_phone_reaches_the_routers_media_api_with_its_own_key() {
+    use axum::http::HeaderMap;
+    let seen: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::default();
+    let s2 = seen.clone();
+    let fake = axum::Router::new().fallback(
+        move |uri: axum::http::Uri, h: HeaderMap, body: axum::body::Bytes| {
+            let s2 = s2.clone();
+            async move {
+                let auth = h
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                s2.lock().unwrap().push((uri.to_string(), auth, body.len()));
+                (
+                    [
+                        ("content-type", "application/json"),
+                        ("x-abhoth-model", "whisper-acft"),
+                    ],
+                    r#"{"text":"hello there"}"#,
+                )
+            }
+        },
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, fake).await.unwrap() });
+    let work = tempfile::tempdir().unwrap();
+    let hub = Host::start_with(common::FakeSession::new(work.path()), move |o| {
+        o.router = Some(
+            orca_webui::router_admin::RouterLink::new(
+                &router,
+                "link-token-0123456789abcdef0123456789",
+            )
+            .unwrap(),
+        );
+    })
+    .await;
+    let key = phone_key(&hub).await;
+
+    let audio = vec![7u8; 50_000];
+    let r = keyed(
+        &hub,
+        &key,
+        Method::POST,
+        "/api/router/v1/audio/transcriptions",
+    )
+    .header("content-type", "multipart/form-data; boundary=x")
+    .body(audio)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["x-abhoth-model"], "whisper-acft");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["text"], "hello there");
+    {
+        let s = seen.lock().unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, "/v1/audio/transcriptions");
+        assert_eq!(s[0].1, format!("Bearer {key}"));
+        assert_eq!(s[0].2, 50_000);
+    }
+    let (st, _) = json_of(keyed(
+        &hub,
+        &key,
+        Method::GET,
+        "/api/router/v1/audio/music/j1.mp3",
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(seen.lock().unwrap()[1].0, "/v1/audio/music/j1.mp3");
+
+    // Not on the list, climbing out, or a browser session: refused here.
+    let (st, _) = json_of(keyed(
+        &hub,
+        &key,
+        Method::POST,
+        "/api/router/v1/images/edits",
+    ))
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = json_of(keyed(
+        &hub,
+        &key,
+        Method::GET,
+        "/api/router/v1/audio/music/..%2F..%2Fadmin",
+    ))
+    .await;
+    assert_ne!(st, StatusCode::OK);
+    let (st, _) = json_of(hub.api(Method::GET, "/api/router/v1/models")).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = json_of(http().get(hub.url("/api/router/v1/models"))).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+/// A tiny WAV (half a second of quiet), for the fixture's speech and music.
+fn quiet_wav() -> Vec<u8> {
+    let n: u32 = 8000;
+    let mut w = Vec::new();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + n * 2).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&16000u32.to_le_bytes());
+    w.extend_from_slice(&32000u32.to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(n * 2).to_le_bytes());
+    w.resize(w.len() + (n * 2) as usize, 0);
+    w
+}
+
+/// The fixture router's `/v1` stand-in and, for everything else, the real router behind it.
+async fn fixture_router(
+    real: String,
+    b64: String,
+    m: axum::http::Method,
+    uri: axum::http::Uri,
+    h: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let js = |v: Value| {
+        (
+            [
+                ("content-type", "application/json"),
+                ("x-abhoth-model", "qwen3.6-27b"),
+            ],
+            v.to_string(),
+        )
+            .into_response()
+    };
+    match uri.path() {
+        "/v1/models" => js(json!({"object": "list", "data": [
+            {"id": "qwen3.6-27b", "object": "model"}, {"id": "gemma-4-31b", "object": "model"}]})),
+        "/v1/chat/completions" => js(json!({"choices": [{"message": {"role": "assistant",
+            "content": "It is 14 degrees and clear in London tonight, with a light westerly breeze. A good evening for a walk."}}]})),
+        "/v1/audio/transcriptions" => js(json!({"text": "What is the weather like tonight?"})),
+        "/v1/audio/speech" | "/v1/audio/music" => {
+            ([("content-type", "audio/wav")], quiet_wav()).into_response()
+        }
+        "/v1/images/generations" => js(json!({"data": [{"b64_json": b64}]})),
+        "/v1/video/generations" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("content-type", "application/json")],
+            json!({"error": {"type": "no_video_engine", "message": "This router has no video engine."}})
+                .to_string(),
+        )
+            .into_response(),
+        _ => {
+            let pq = uri.path_and_query().map(|x| x.as_str()).unwrap_or("/");
+            let mut rb = reqwest::Client::new().request(
+                reqwest::Method::from_bytes(m.as_str().as_bytes()).unwrap(),
+                format!("{real}{pq}"),
+            );
+            for (k, v) in &h {
+                if k != "host" && k != "content-length" {
+                    rb = rb.header(k.as_str(), v.as_bytes());
+                }
+            }
+            match rb.body(body).send().await {
+                Ok(r) => {
+                    let s = StatusCode::from_u16(r.status().as_u16()).unwrap();
+                    let ct = r
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/json")
+                        .to_string();
+                    // Streamed: the admin pages' live state is server-sent events.
+                    let body = axum::body::Body::from_stream(r.bytes_stream());
+                    (s, [("content-type", ct)], body).into_response()
+                }
+                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            }
+        }
+    }
+}
+
+/// Not a test: the phone app's screens against a hub (`cargo test --test synced -- --ignored
+/// phone_fixture --nocapture`). The hub has a synced desktop session waiting for answers, and a
+/// router link: the router's admin API is a real router with the demo control plane, its `/v1`
+/// model and media API a stand-in (chat, speech, transcription, an image, music; no video
+/// engine). Prints `PHONE_FIXTURE <hub> <key>` (an admin's device key) and waits 20 minutes.
+/// `FIXTURE_PORT` fixes the hub's port; `FIXTURE_IMAGE` is the image the stand-in makes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn phone_fixture() {
+    use orca_router::access::{Access, AccessSettings};
+    use orca_router::control_api::{ControlPlane, demo::DemoControl};
+    use orca_router::server::{self, Mode};
+    const LINK: &str = "link-token-0123456789abcdef0123456789";
+
+    let rl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let real = format!("http://{}", rl.local_addr().unwrap());
+    let snap = orca_router::config::Snapshot::build(Default::default(), None).unwrap();
+    let st = orca_router::state::AppState::new(snap, None);
+    let st2 = st.clone();
+    tokio::spawn(async move {
+        server::serve(rl, st2, Mode::Gateway, std::future::pending())
+            .await
+            .unwrap();
+    });
+    let image = std::env::var("FIXTURE_IMAGE")
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .unwrap_or_else(|| {
+            include_bytes!("../../../client/src/assets/brand/abhoth-apple-touch-icon.png").to_vec()
+        });
+    let b64 = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&image)
+    };
+    let front = axum::Router::new().fallback(
+        move |m: axum::http::Method,
+              uri: axum::http::Uri,
+              h: axum::http::HeaderMap,
+              body: axum::body::Bytes| {
+            fixture_router(real.clone(), b64.clone(), m, uri, h, body)
+        },
+    );
+    let fl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = format!("http://{}", fl.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(fl, front).await.unwrap() });
+
+    let port: u16 = std::env::var("FIXTURE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    let hub_work = tempfile::tempdir().unwrap();
+    let hub = Host::start_with(common::FakeSession::new(hub_work.path()), move |o| {
+        o.host = "0.0.0.0".into();
+        o.port = port;
+        o.router = Some(orca_webui::router_admin::RouterLink::new(&router, LINK).unwrap());
+    })
+    .await;
+    let _ = st.control.set(Arc::new(ControlPlane {
+        access: Access::new(
+            AccessSettings {
+                accounts_url: Some(hub.url("")),
+                accounts_token: Some("secret:accounts_token".into()),
+                loopback_admin: false,
+                ..Default::default()
+            },
+            Some(LINK.as_bytes().to_vec()),
+        ),
+        backend: DemoControl::new(),
+    }));
+
+    // A desktop whose session waits for an answer and an approval (the Shared screen).
+    let desk_work = tempfile::tempdir().unwrap();
+    let agent = AgentSession::new(desk_work.path());
+    let desk = Host::start_with(agent.clone(), |o| {
+        o.sync = Some(SyncOptions {
+            device_name: "Abhoth desktop on WORKSTATION".into(),
+            platform: "windows".into(),
+            version: "0.16.50".into(),
+            find_hub: None,
+        });
+    })
+    .await;
+    json_of(
+        desk.api(Method::PUT, "/api/settings/sync")
+            .json(&json!({"hubUrl": hub.url(""), "enabled": true})),
+    )
+    .await;
+    let (_, v) = json_of(desk.api(Method::POST, "/api/settings/sync/sign-in")).await;
+    let back = consent(&hub, v["url"].as_str().unwrap()).await;
+    http().get(&back).send().await.unwrap();
+    agent.bus.publish_turn_start(0, "tui");
+    agent.bus.publish(
+        types::USER,
+        json!({"text": "Add a dark mode toggle to the settings page"}),
+    );
+    agent.bus.publish_text(
+        types::ASSISTANT_DELTA,
+        "I will add a **dark mode** toggle. The preferences live in `localStorage`. Before I change it:",
+    );
+    agent.want("p1", "bash");
+    agent.ask(
+        "q1",
+        "Should the toggle follow the system theme by default?",
+        &["Yes, follow the system", "No, default to light"],
+    );
+    eventually("the session", async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced")).await;
+        (v["sessions"][0]["pendingQuestions"] == 1).then_some(())
+    })
+    .await;
+
+    let key = phone_key(&hub).await;
+    println!("PHONE_FIXTURE {} {key}", hub.url("").trim_end_matches('/'));
+    tokio::time::sleep(Duration::from_secs(1200)).await;
+}

@@ -25,6 +25,7 @@ pub mod projects;
 pub mod pty;
 pub mod push;
 pub mod router_admin;
+pub mod router_user;
 pub mod server;
 pub mod settings;
 pub mod sso;
