@@ -1050,3 +1050,21 @@ Sizes are rough (S < 1 day, M 1-3 days, L 3-7 days, XL > 1 week of agent time).
     the ComfyUI engines (recipes from `needs` by role plus `models.x.recipe`; 1 MP buckets; FIFO
     wait for an idle ComfyUI with the files; one retry per other ComfyUI; edits by upload);
     `/compat/image-api/health`; `/comfyui/prompt` checks a workflow's model files against probes.
+- **D160** (user decisions 2026-11-29) **Shared sessions and the Android app**: "the phone sees
+  the same sessions the user has in the desktop app and the web UI"; the web UI host is the
+  session hub; router only on the phone. Design in
+  [`docs/design/SESSION-SYNC.md`](docs/design/SESSION-SYNC.md).
+  - **Hub** (`orca-webui` `synced.rs`): per-user synced sessions (memory and disk), the device
+    link (`/api/synced/link`, a key only), list, pending items, one session, an SSE stream, and
+    relays (answer, approve, prompt, cancel) delivered back to the device that runs the agent;
+    same user only, audited without content.
+  - **Device sign-in:** the public SSO client `abhoth-device` (PKCE, loopback redirects only) and
+    `POST /api/oauth/device-token` → a device key (kind `device`, the owner's rights, revocable in
+    Account > API keys and, for admins, Service keys > Devices). An API key's `/api/auth/state`
+    says signed in.
+  - **Desktop** (`sync_client.rs`): Settings > Shared sessions, on by default in router mode with
+    the router's `keyUrl` as the hub; uploads every project session and delivers relayed answers.
+  - **Web UI:** the Shared sessions page (header button with a waiting badge, `#shared`).
+  - **Phone** (`mobile/`, Tauri 2, its own workspace): the hub's own client through a local proxy
+    that adds the device key; connect page, update check; APK built in `android.yml`.
+    Notifications (FCM) and a signed APK wait for the user's Firebase project and signing key.
