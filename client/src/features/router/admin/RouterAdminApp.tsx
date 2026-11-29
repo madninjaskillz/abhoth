@@ -4,12 +4,13 @@
 import mascot128 from "@/assets/brand/abhoth-mascot-128.webp";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, Boxes, Cable, Gauge, HardDrive, KeyRound, Loader2, LogIn, LogOut, Route, ServerCog, Settings2, Store } from "lucide-react";
+import { Activity, Bot, Boxes, Cable, Gauge, HardDrive, KeyRound, Loader2, LogIn, LogOut, Route, ServerCog, Settings2, Store } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { RouterActivityPane, RouterOverviewPane, RouterRoutesPane } from "../RouterPanes";
 import { setRouterTransport } from "../routerApi";
 import { AdminKeys } from "../forms/AdminKeys";
+import { AvatarsForms } from "../forms/AvatarsForms";
 import { EngineStore } from "../forms/EngineStore";
 import { BridgesForms } from "../forms/BridgesForms";
 import { GatewayForms } from "../forms/GatewayForms";
@@ -33,6 +34,7 @@ const TABS = [
   { id: "setup", label: "Servers & layouts", icon: ServerCog },
   { id: "models", label: "Model list", icon: Boxes },
   { id: "routes", label: "Routes", icon: Route },
+  { id: "avatars", label: "Avatars", icon: Bot },
   { id: "advanced", label: "Advanced", icon: Settings2 },
   { id: "activity", label: "Jobs & audit", icon: Activity },
   { id: "keys", label: "Admin keys", icon: KeyRound },
@@ -207,6 +209,7 @@ function Shell({ s, onSignedOut }: { s: RouterSession; onSignedOut: () => void }
         {tab === "setup" && <RouterSetupForms />}
         {tab === "models" && <GatewayForms />}
         {tab === "routes" && <RouterRoutesPane />}
+        {tab === "avatars" && <AvatarsForms />}
         {tab === "advanced" && (
           <Suspense fallback={<Loader2 className="m-4 size-4 animate-spin" />}>
             <ConfigEditor />

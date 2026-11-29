@@ -66,6 +66,16 @@ export class RouterApiError extends Error {
   }
 }
 
+/** The transport in force (the Avatars tab streams its test box with it). */
+export function routerTransport(): RouterTransport {
+  return transport;
+}
+
+/** A call to the admin API (JSON in and out; errors as RouterApiError). */
+export function routerCall<T>(method: string, sub: string, body?: unknown): Promise<T> {
+  return call<T>(method, `${transport.base}${sub}`, body);
+}
+
 async function call<T>(method: string, url: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
   const res = await fetch(url, {
     method,
