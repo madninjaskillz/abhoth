@@ -246,6 +246,30 @@ pub fn parse_wav(w: &[u8]) -> Option<(u32, u16, u16, &[u8])> {
     None
 }
 
+/// The same word, or (for names of 5 letters or more) one letter dropped or added, as STT
+/// does with names ("Javis" for "Jarvis"). Never a changed letter: "Travis" is someone else.
+fn near(heard: &str, name: &str) -> bool {
+    if heard == name {
+        return true;
+    }
+    let (h, n): (Vec<char>, Vec<char>) = (heard.chars().collect(), name.chars().collect());
+    if n.len() < 5 || h.len().abs_diff(n.len()) != 1 {
+        return false;
+    }
+    let (long, short) = if h.len() > n.len() {
+        (&h, &n)
+    } else {
+        (&n, &h)
+    };
+    (0..long.len()).any(|skip| {
+        long.iter()
+            .enumerate()
+            .filter(|(i, _)| *i != skip)
+            .map(|(_, c)| c)
+            .eq(short.iter())
+    })
+}
+
 /// Is the avatar addressed? `Some(text without its name)` when the name or an alias is in the
 /// sentence (anywhere), or when `open` (the follow-up window, or always-listening).
 pub fn addressed(text: &str, a: &Avatar, open: bool) -> Option<String> {
@@ -268,7 +292,10 @@ pub fn addressed(text: &str, a: &Avatar, open: bool) -> Option<String> {
         .collect();
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
     for name in &names {
-        if let Some(at) = words.windows(name.len()).position(|w| w == name.as_slice()) {
+        if let Some(at) = words
+            .windows(name.len())
+            .position(|w| w.iter().zip(name).all(|(a, b)| near(a, b)))
+        {
             let mut rest: Vec<String> = words[..at].to_vec();
             rest.extend_from_slice(&words[at + name.len()..]);
             // "hey jarvis, ..." / "ok jarvis ..."
