@@ -343,12 +343,30 @@ pub async fn handle(
                 Err(m) => err(422, &m),
             }
         }
-        // The router's own service keys (named client keys with scopes; admins only).
+        // The router's own service keys (named client keys with scopes; admins only). Revoked
+        // keys are left out unless `?revoked=1`; each key says its `state`.
         (Method::GET, ["service-keys"]) => match &cp.access.local_keys {
             None => ok(&json!({"keys": [], "local": false})),
             Some(k) => match k.list_service() {
-                Ok(keys) => ok(&json!({"keys": keys, "local": true,
-                    "scopes": orca_core::router_link::SERVICE_SCOPES})),
+                Ok(keys) => {
+                    let all = matches!(q(&qs, "revoked"), Some("1" | "true"));
+                    let revoked = keys.iter().filter(|k| k.revoked.is_some()).count();
+                    let keys: Vec<Value> = keys
+                        .iter()
+                        .filter(|k| all || k.revoked.is_none())
+                        .map(|k| {
+                            let mut v = json!(k);
+                            v["state"] = json!(if k.revoked.is_some() {
+                                "revoked"
+                            } else {
+                                "active"
+                            });
+                            v
+                        })
+                        .collect();
+                    ok(&json!({"keys": keys, "local": true, "revoked": revoked,
+                        "scopes": orca_core::router_link::SERVICE_SCOPES}))
+                }
                 Err(m) => err(500, &m),
             },
         },
