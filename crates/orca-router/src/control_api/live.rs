@@ -45,6 +45,8 @@ pub struct ConfigBackend {
     actions: Option<Arc<dyn Actions>>,
     /// Serialises saves (check + write + audit as one step).
     save_lock: tokio::sync::Mutex<()>,
+    /// This router's bridges, told of each saved config ([`Self::set_hub`]).
+    hub: std::sync::OnceLock<Arc<crate::bridges::Hub>>,
 }
 
 fn not_built() -> ApiError {
@@ -158,9 +160,16 @@ impl ConfigBackend {
             tx,
             actions: None,
             save_lock: tokio::sync::Mutex::new(()),
+            hub: Default::default(),
         });
         me.reload();
         me
+    }
+
+    /// The bridges of the router this backend belongs to: a save sets their base. Without it
+    /// the process's hub is used.
+    pub fn set_hub(&self, hub: Arc<crate::bridges::Hub>) {
+        let _ = self.hub.set(hub);
     }
 
     pub fn with_actions(
@@ -179,6 +188,7 @@ impl ConfigBackend {
             tx,
             actions: Some(actions),
             save_lock: tokio::sync::Mutex::new(()),
+            hub: Default::default(),
         });
         me.reload();
         me
@@ -201,7 +211,7 @@ impl ConfigBackend {
                 if errs.is_empty() {
                     let rev = l.rev.clone();
                     // The bridges' overlay and the media routes read the saved file too.
-                    if let Some(h) = crate::bridges::installed() {
+                    if let Some(h) = self.hub.get().cloned().or_else(crate::bridges::installed) {
                         h.set_base(Arc::new(l.config.clone()));
                     }
                     *self.loaded.lock().unwrap() = Some(l);

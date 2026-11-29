@@ -83,7 +83,16 @@ async fn call(cp: &ControlPlane, m: Method, pq: &str, h: &HeaderMap, body: Value
     } else {
         Bytes::from(body.to_string())
     };
-    let r = handle(cp, &m, pq, h, Some("192.0.2.1".parse().unwrap()), &raw).await;
+    let r = handle(
+        cp,
+        None,
+        &m,
+        pq,
+        h,
+        Some("192.0.2.1".parse().unwrap()),
+        &raw,
+    )
+    .await;
     let status = r.status().as_u16();
     let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
     (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
@@ -525,6 +534,7 @@ async fn the_event_stream_starts_with_the_state() {
     let cp = plane();
     let r = handle(
         &cp,
+        None,
         &Method::GET,
         "/admin/api/events",
         &hk(ADMIN),
@@ -641,4 +651,38 @@ async fn users_get_a_filtered_view() {
     )
     .await;
     assert_eq!(r.status().as_u16(), 401);
+}
+
+/// The Bridges page lists this router's bridges even when another router in the process (this
+/// machine's admin-only one, with its own state dir) installed its hub last: the bridges
+/// connected to Sothoth but its page showed none.
+#[tokio::test]
+async fn the_bridges_page_lists_its_own_routers_bridges() {
+    let own = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    crate::bridges::tokens::mint(own.path(), "pc", false).unwrap();
+    let base = Arc::new(crate::control::schema::ControlConfig::default());
+    let mine = crate::bridges::Hub::new(own.path(), base.clone());
+    crate::bridges::install(crate::bridges::Hub::new(other.path(), base));
+    let cp = plane();
+    let r = handle(
+        &cp,
+        Some(&mine),
+        &Method::GET,
+        "/admin/api/bridges",
+        &hk(ADMIN),
+        Some("192.0.2.1".parse().unwrap()),
+        &Bytes::new(),
+    )
+    .await;
+    assert_eq!(r.status().as_u16(), 200);
+    let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    let ids: Vec<&str> = v["bridges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["pc"]);
 }

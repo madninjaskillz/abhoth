@@ -1233,8 +1233,14 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
     let c = Arc::new(l.config);
     // Bridges (ROUTER-MEDIA-PLAN.md 13): `/bridge/ws` and `/admin/api/bridges`, with the control
     // plane on or off. Its base is the config as last loaded (saved or edited by hand).
+    // The process's hub (placement, `bridge` exec) is a control plane's; a router without one
+    // (this machine's admin pages) only fills the gap.
     let hub = crate::bridges::Hub::new(std::path::Path::new(&c.router.state_dir), c.clone());
-    crate::bridges::install(hub.clone());
+    if c.control.enabled {
+        crate::bridges::install(hub.clone());
+    } else {
+        crate::bridges::install_if_none(hub.clone());
+    }
     let _ = st.bridges.set(hub.clone());
     if !c.control.enabled {
         // The admin pages still work (D151): config forms, admin keys; nothing switches.
@@ -1370,6 +1376,7 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         st: st.clone(),
     });
     let backend = live::ConfigBackend::with_actions(main, &state_dir, store.clone(), actions);
+    backend.set_hub(hub.clone());
     // D152: inventory, Hugging Face, downloads; engine probes (static reads of idle engines).
     let inv = crate::control::downloads::install(main, &state_dir, backend.clone());
     inv.note_started(&c);

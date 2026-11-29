@@ -249,8 +249,16 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
                 && st.admin_plane().is_some() =>
         {
             let cp = st.admin_plane().expect("checked");
-            crate::control_api::handle(cp, &method, &path_q, &headers, peer.map(|p| p.ip()), &raw)
-                .await
+            crate::control_api::handle(
+                cp,
+                st.bridges.get(),
+                &method,
+                &path_q,
+                &headers,
+                peer.map(|p| p.ip()),
+                &raw,
+            )
+            .await
         }
         (_, p) if p.starts_with("/admin/") => {
             if !loopback && !admin_allowed(&snap, &headers) {

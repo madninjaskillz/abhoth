@@ -113,6 +113,11 @@ pub struct ControlPlane {
     pub backend: Arc<dyn ControlBackend>,
 }
 
+/// This router's bridges: its own hub, else the process's.
+fn hub_of(own: Option<&Arc<crate::bridges::Hub>>) -> Option<Arc<crate::bridges::Hub>> {
+    own.cloned().or_else(crate::bridges::installed)
+}
+
 fn json_resp(status: u16, v: &Value) -> Response {
     let mut r = (
         StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
@@ -267,9 +272,12 @@ pub async fn authorize(
     Ok(principal)
 }
 
-/// Handle `/admin/api/<sub>[?query]`. `peer`: the TCP peer.
+/// Handle `/admin/api/<sub>[?query]`. `peer`: the TCP peer. `bridges`: this router's hub
+/// (`AppState::bridges`), so the Bridges page lists this router's bridges even when another
+/// router in the process installed its own.
 pub async fn handle(
     cp: &ControlPlane,
+    bridges: Option<&Arc<crate::bridges::Hub>>,
     method: &Method,
     path_q: &str,
     headers: &HeaderMap,
@@ -568,7 +576,7 @@ pub async fn handle(
             }
         }
         // A bridge's own inventory, through the bridge (MACHINE.md 8).
-        (m, ["bridges", id, "machine", rest @ ..]) => match crate::bridges::installed() {
+        (m, ["bridges", id, "machine", rest @ ..]) => match hub_of(bridges) {
             Some(hub) => {
                 let audit = |action: &str, target: &str| {
                     b.record(&who, action, target, "", "", "", "");
@@ -595,7 +603,7 @@ pub async fn handle(
             None => err(503, "bridges need the router started with --control"),
         },
         // Bridges (ROUTER-MEDIA-PLAN.md 13): tokens, settings, commands, test requests.
-        (m, ["bridges", rest @ ..]) => match crate::bridges::installed() {
+        (m, ["bridges", rest @ ..]) => match hub_of(bridges) {
             Some(hub) => {
                 let audit = |action: &str, target: &str| {
                     b.record(&who, action, target, "", "", "", "");
@@ -1118,6 +1126,9 @@ pub fn install_admin_only(
         .with_local_keys(keys)
         .with_sso(&state_dir);
     let backend = live::ConfigBackend::new(main, &state_dir, store);
+    if let Some(h) = st.bridges.get() {
+        backend.set_hub(h.clone());
+    }
     crate::control::downloads::install(main, &state_dir, backend.clone());
     st.admin_only
         .set(Arc::new(ControlPlane { access, backend }))

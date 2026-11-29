@@ -74,6 +74,17 @@ pub fn install(hub: Arc<Hub>) {
     *INSTALLED.get_or_init(Default::default).lock().unwrap() = Some(hub);
 }
 
+/// Make `hub` the process's hub unless one is there already. A process can run two routers
+/// (the web host's Sothoth and "this machine"'s admin-only one, with its own state dir): the
+/// machine's must not take the place of the Sothoth's, or the Bridges page lists nothing and
+/// placement never sees a bridge while the bridges connect fine.
+pub fn install_if_none(hub: Arc<Hub>) {
+    let mut g = INSTALLED.get_or_init(Default::default).lock().unwrap();
+    if g.is_none() {
+        *g = Some(hub);
+    }
+}
+
 impl Hub {
     /// A hub keeping its files under `state_dir` (`bridges.json`, `bridges/`, `secrets/bridges/`).
     pub fn new(state_dir: &Path, base: Arc<ControlConfig>) -> Arc<Hub> {
