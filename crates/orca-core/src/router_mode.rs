@@ -32,6 +32,8 @@ use crate::config::OrcaConfig;
 pub const WELL_KNOWN_PATH: &str = "/.well-known/abhoth-router";
 /// The per-model metadata path.
 pub const MODELS_PATH: &str = "/v1/abhoth/models";
+/// The media engines a client may prefer per kind (`GET`; the router's `media/choices.rs`).
+pub const ENGINES_PATH: &str = "/v1/abhoth/engines";
 /// Asking for a key (unauthenticated; an admin approves it): `POST` [`KeyRequestStart`].
 pub const KEY_REQUESTS_PATH: &str = "/v1/abhoth/key-requests";
 /// Polling a key request: `POST` [`KeyRequestPoll`] (a POST, so the poll token is never in a URL).
@@ -284,6 +286,39 @@ pub async fn fetch_models(
     }
     let text = response.text().await.map_err(|e| short_error(&e))?;
     serde_json::from_str(&text).map_err(|e| format!("unreadable model metadata: {e}"))
+}
+
+/// `GET /v1/abhoth/engines` of the router at `base_url` (the media engines a user may prefer,
+/// per kind; see [`crate::engine_prefs`]), as `api_key` (blank: none). Never switches a layout.
+pub async fn fetch_engines(
+    base_url: &str,
+    api_key: &str,
+    http: &reqwest::Client,
+) -> Result<serde_json::Value, String> {
+    let root = root_of(base_url);
+    let mut req = http
+        .get(format!("{root}{ENGINES_PATH}"))
+        .header(NO_SWITCH_HEADER, "1")
+        .header("accept", "application/json");
+    if is_router_key(api_key) {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let response = req.send().await.map_err(|e| short_error(&e))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(format!(
+            "the router refused the API key ({})",
+            status.as_u16()
+        ));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err("this router has no engine list (it is older than engine choices)".into());
+    }
+    if !status.is_success() {
+        return Err(format!("the router answered {}", status.as_u16()));
+    }
+    let text = response.text().await.map_err(|e| short_error(&e))?;
+    serde_json::from_str(&text).map_err(|e| format!("unreadable engine list: {e}"))
 }
 
 /// LM Studio's default key (`lm-studio`): a placeholder, never sent to a router.

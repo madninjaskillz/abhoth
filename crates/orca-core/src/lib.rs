@@ -7,6 +7,7 @@ pub mod brand;
 pub mod chat;
 pub mod client;
 pub mod config;
+pub mod engine_prefs;
 pub mod engines;
 pub mod hooks;
 pub mod live;
