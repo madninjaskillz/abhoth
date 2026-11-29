@@ -37,6 +37,8 @@ orca-alerts.workspace = true
 orca-engines.workspace = true
 # Bridges (ROUTER-MEDIA-PLAN.md 13): the protocol and stream multiplexer the bridges speak.
 orca-bridge.workspace = true
+# Nyarlathotep (docs/design/AVATARS.md): the avatars, served on the gateway port.
+orca-avatars.workspace = true
 chrono-tz.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

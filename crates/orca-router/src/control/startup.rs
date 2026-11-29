@@ -1198,6 +1198,8 @@ pub struct Started {
     pub message: String,
     /// The `:8098` profiles shim (served when the router is given `--profiles-port`).
     pub shim: Option<Arc<ShimState>>,
+    /// The router's state folder (Nyarlathotep keeps its avatars in `avatars/` there).
+    pub state_dir: std::path::PathBuf,
 }
 
 fn active_of(store: &Store, c: &ControlConfig, server: &str) -> Option<String> {
@@ -1245,6 +1247,7 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         return Ok(Started {
             message,
             shim: None,
+            state_dir: std::path::PathBuf::from(&c.router.state_dir),
         });
     }
     let state_dir = std::path::PathBuf::from(&c.router.state_dir);
@@ -1496,6 +1499,7 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
             l.rev, c.control.mode
         ),
         shim: Some(shim),
+        state_dir,
     })
 }
 

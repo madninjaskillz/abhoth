@@ -194,6 +194,7 @@ async fn admin_demo(args: &[String]) -> Result<i32> {
     let (mut listen, mut token_file, mut accounts, mut calendar) =
         ("127.0.0.1:8010".to_string(), None, None, None::<String>);
     let mut loopback_admin = false;
+    let mut avatars_demo = false;
     let mut state_dir: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -205,6 +206,8 @@ async fn admin_demo(args: &[String]) -> Result<i32> {
             "--calendar" => calendar = Some(take(args, &mut i, "--calendar")?),
             // Screenshots: requests from this machine act as an admin (no sign-in).
             "--loopback-admin" => loopback_admin = true,
+            // The Avatars tab against a fake Home Assistant and a fake Sothoth (no house, no models).
+            "--avatars-demo" => avatars_demo = true,
             // The inventory and engine store keep their files here (default: a temp folder).
             "--state-dir" => state_dir = Some(take(args, &mut i, "--state-dir")?),
             a => bail!("unknown argument {a}"),
@@ -270,12 +273,51 @@ async fn admin_demo(args: &[String]) -> Result<i32> {
         access: crate::access::Access::new(settings, token),
         backend: demo,
     }));
+    if avatars_demo {
+        let n = avatars_demo_start().await.map_err(|e| anyhow!(e))?;
+        let _ = st.avatars.set(n);
+    }
     let l = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("binding {listen}"))?;
     eprintln!("abhoth router admin-demo on {listen}");
     server::serve(l, st, Mode::Gateway, shutdown_signal()).await?;
     Ok(0)
+}
+
+/// Nyarlathotep on the fake house and the fake Sothoth, with one avatar (the den).
+async fn avatars_demo_start() -> Result<Arc<orca_avatars::Nyarlathotep>, String> {
+    use orca_avatars::fake::{FakeHa, FakeSothoth, HA_TOKEN};
+    let ha = FakeHa::house();
+    let ha_url = ha.serve().await;
+    let llm = Arc::new(FakeSothoth {
+        token_delay_ms: 25,
+        ..Default::default()
+    });
+    let llm_url = llm.serve().await;
+    std::mem::forget(ha);
+    std::mem::forget(llm);
+    let n = orca_avatars::Nyarlathotep::open(None, &llm_url)?;
+    n.set_ha(orca_avatars::ha::HaClient::start(&ha_url, HA_TOKEN));
+    let mut s = n.store.settings();
+    s.ha_url = ha_url;
+    s.ha_env_file = String::new();
+    s.public_url = "http://deepthought.lan:8010".into();
+    s.frigate_url = "http://frigate.lan:5000".into();
+    n.store.set_settings(s)?;
+    let a: orca_avatars::model::Avatar = serde_json::from_value(serde_json::json!({
+        "id": "den", "name": "Den", "area": "den", "aliases": ["Jarvis"],
+        "audio": {"kind": "ha_assist", "satellite": "assist_satellite.den_voice"},
+        "stt": {"model": "whisper-small", "language": "en"},
+        "tts": {"model": "kokoro", "voice": "bm_fable"},
+        "brain": {"model": "fast", "bigModel": "big", "toolSet": "Avatar", "filler": "Let me think.", "fastPath": true},
+        "camera": {"kind": "ha", "entity": "camera.den_camera"},
+        "reply": {"kind": "source"},
+        "media": {"tv": "media_player.den_tv"}
+    }))
+    .map_err(|e| e.to_string())?;
+    n.store.create(a)?;
+    Ok(n)
 }
 
 async fn serve_cmd(args: &[String]) -> Result<i32> {
@@ -344,12 +386,14 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
     let addr = listen.unwrap_or_else(|| format!("{host}:{}", port.unwrap_or(8010)));
     let st = AppState::new(snap, Some(path));
     let mut shim = None;
+    let mut state_dir = None;
     if let Some(c) = &control {
         let started = crate::control::startup::start(&st, std::path::Path::new(c))
             .await
             .map_err(|e| anyhow!("--control {c}: {e}"))?;
         eprintln!("abhoth router: {}", started.message);
         shim = started.shim;
+        state_dir = Some(started.state_dir);
     }
     let mut tasks = Vec::new();
     let (tx, rx) = tokio::sync::watch::channel(false);
@@ -393,6 +437,13 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
         }
     }
     let _ = st.discovery.set(discovery);
+    // Nyarlathotep, the avatars (AVATARS.md): with the control plane, on the gateway port.
+    if let Some(dir) = &state_dir {
+        match crate::avatars::start(&st, dir, gw_port) {
+            Ok(m) => eprintln!("abhoth router: {m}"),
+            Err(e) => eprintln!("abhoth router: avatars off: {e}"),
+        }
+    }
     if let Some(p) = lb_port {
         bind(format!("{host}:{p}"), Mode::Lb)?;
     }

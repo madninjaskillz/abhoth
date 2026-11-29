@@ -189,6 +189,26 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
             let cp = st.control.get().expect("checked");
             crate::control_api::user_view::handle(cp, &path, &headers, peer.map(|p| p.ip())).await
         }
+        // Nyarlathotep (AVATARS.md): the avatars' own endpoints (each avatar's key) and the
+        // Avatars tab's API (admins).
+        (_, p) if orca_avatars::http::is_public_path(p) && st.avatars.get().is_some() => {
+            let n = st.avatars.get().expect("checked");
+            crate::avatars::public(n, &method, p, &headers, raw, &ctx.client).await
+        }
+        (_, p) if orca_avatars::http::is_admin_path(p) && st.avatars.get().is_some() => {
+            let n = st.avatars.get().expect("checked");
+            crate::avatars::admin(
+                &st,
+                n,
+                &method,
+                p,
+                path_q.split_once('?').map(|(_, q)| q),
+                &headers,
+                peer.map(|p| p.ip()),
+                raw,
+            )
+            .await
+        }
         // D151: the router's own admin pages (and their sign-in) on this port.
         (_, p) if crate::admin_ui::is_ui_path(p) => {
             crate::admin_ui::handle(
@@ -440,6 +460,7 @@ fn keyed_path(st: &AppState, mode: Mode, method: &Method, uri: &axum::http::Uri)
                 | "/model/info" => true,
                 p if p == orca_core::router_mode::ENGINES_PATH => true,
                 p if crate::admin_ui::is_ui_path(p)
+                    || orca_avatars::http::is_public_path(p)
                     || p.starts_with("/admin")
                     || p.starts_with("/slots")
                     || p.starts_with("/health")

@@ -55,6 +55,9 @@ pub struct AppState {
     pub engine_caps: crate::discovery::caps::CapsCache,
     /// The bridges that dial `/bridge/ws` (ROUTER-MEDIA-PLAN.md 13); unset = none accepted.
     pub bridges: std::sync::OnceLock<Arc<crate::bridges::Hub>>,
+    /// Nyarlathotep, the avatars (AVATARS.md): `/avatars/...` and `/admin/api/avatars/...`;
+    /// unset = no avatars (no `--control`).
+    pub avatars: std::sync::OnceLock<Arc<orca_avatars::Nyarlathotep>>,
 }
 
 /// Applied to each snapshot's config before it is swapped in.
@@ -90,6 +93,7 @@ impl AppState {
             wake: std::sync::OnceLock::new(),
             overlay: std::sync::OnceLock::new(),
             bridges: std::sync::OnceLock::new(),
+            avatars: std::sync::OnceLock::new(),
         })
     }
 
