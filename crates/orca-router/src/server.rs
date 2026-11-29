@@ -92,7 +92,14 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
     if keyed_path(&st, cx.mode, req.method(), req.uri()) {
         match caller(&st, req.headers(), ctx.peer, req.method(), req.uri().path()).await {
             Ok(who) => ctx.who = who,
-            Err(r) => return refused(&st, &ctx, req.method(), req.uri().path(), r),
+            Err(r) => {
+                let agent = req
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                return refused(&st, &ctx, agent, req.method(), req.uri().path(), r);
+            }
         }
     }
     // D153: media routes, before the body is read (each has its own limit; answers stream).
@@ -532,6 +539,7 @@ async fn caller(
 fn refused(
     st: &AppState,
     ctx: &RequestCtx,
+    agent: &str,
     method: &Method,
     path: &str,
     (status, msg): (u16, &'static str),
@@ -544,6 +552,8 @@ fn refused(
     rec.insert("id".into(), json!(ctx.id));
     rec.insert("client".into(), json!(ctx.client));
     rec.insert("path".into(), json!(path));
+    rec.insert("peer".into(), json!(ctx.peer.map(|p| p.to_string())));
+    rec.insert("agent".into(), json!(agent));
     rec.insert("kind".into(), json!("refused"));
     rec.insert("status".into(), json!(status));
     rec.insert("error".into(), json!(msg));
@@ -561,9 +571,13 @@ fn refused(
             msg,
         );
     }
+    // the peer and user agent too, so a keyless caller can be found (a forwarded `client`
+    // hides the hop that sent it)
+    let agent: String = agent.chars().take(80).collect();
     tracing::info!(
-        "refused {method} {path} from {}: {status} {msg}",
-        ctx.client
+        "refused {method} {path} from {} (peer {}, agent {agent:?}): {status} {msg}",
+        ctx.client,
+        ctx.peer.map(|p| p.to_string()).unwrap_or_default()
     );
     proxy::error(
         status,
