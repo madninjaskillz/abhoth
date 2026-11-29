@@ -161,14 +161,34 @@ beside the existing ones, so a version without Local Engines still reads the fol
    - the connection becomes `local` unless it was `router`.
    The old keys stay in config.json, kept as a copy of the default LLM engine (and image
    engine), so an older version still works. Tested against real-shaped placeholder configs.
+   Shipped (3): `local_engines::migrate`, in steps that each run once (`endpoints.json`'s
+   `migrated` list; a folder from 0.16.37/38 already ran `llm-server`). A provider key moves to
+   `secrets/`; one in `apiKeyEnv` stays in the environment (the endpoint then has no key). An
+   image server still on its default URL and off is not migrated. config.json is not written.
+   The connection keeps its stored value: the non-router mode already is "not router" (blank),
+   so an older version reads it unchanged; it is labelled Local Engines when the local Sothoth
+   (6) routes it.
 4. **Tools.** `generate_image`, `speak`, `transcribe`, `make_music`, one per kind, each sent to
    its kind's default engine, or to the engine serving the `model` named in the call. In
    router mode they go to the Sothoth Router's media routes; in Local Engines mode to the
    machine (`/api/machine/v1/images|audio/*`).
+   Shipped (4): `orca_core::media_route` picks the target: router mode, the router's OpenAI
+   base with the connection's key and 🟩B's preference (`engine_prefs::prefer`, no tool
+   parameter); otherwise the host's `LocalMedia` (orca-cli `MachineMedia` over the machine
+   folder: exposed engines, the kind's default, a `local:<id>` preference, the engine listing
+   the `model` named). The tools call the engine directly (`openai-speech`, `openai-stt`,
+   `sa3`, `openai-images`); Wyoming, synth and ComfyUI engines are refused with a reason until
+   the local Sothoth (6). Offered when an engine of the kind is exposed, or, in router mode,
+   when the router's `/v1/abhoth/engines` lists one (asked at session start, kept 5 minutes).
+   The answer ends with `Served by: …` (the router's, or `<id> (Local Engines)`). 🟨C's Tools
+   tab lists them from the registry (`tool_sets::media_kind`), with Send to as their setting.
 5. **Images tab removed.** `imageGen.enabled` → Expose as tool on the image engine;
    `imageGen.timeoutSeconds` → the engine's timeout; `agent.uncensored.imageModel` → the image
    engine's "model while /uncensored is on"; `imageGen.outputDirectory` → Agent & tools,
    *Image tool*. `#settings/images` opens Local Engines.
+   Shipped (5): the image tools resolve like the others; router mode keeps an `imageGen` server
+   of its own (on, at another address). Without Local Engines (the CLI) `imageGen` is used as
+   before; its keys are under Agent & tools, *Image server without Local Engines* (Advanced).
 6. **A local Sothoth.** See 4.
 
 ## 4. The local Sothoth (phase 6)

@@ -3591,6 +3591,7 @@ name = "orca-tools-image"
 version = "0.16.41"
 dependencies = [
  "async-trait",
+ "axum 0.8.9",
  "base64 0.23.1",
  "image",
  "orca-abstractions",

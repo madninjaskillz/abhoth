@@ -12,6 +12,7 @@ pub mod engines;
 pub mod hooks;
 pub mod live;
 pub mod logging;
+pub mod media_route;
 pub mod names;
 pub mod orchestration;
 pub mod profiles;

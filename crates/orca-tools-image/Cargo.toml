@@ -21,6 +21,7 @@ tokio.workspace = true
 [dev-dependencies]
 orca-testkit.workspace = true
 tempfile.workspace = true
+axum.workspace = true
 
 [lints]
 workspace = true

@@ -92,7 +92,12 @@ pub fn is_advertised_by_lists(name: &str, config: &OrcaConfig) -> bool {
         name,
         "generate_image" | "edit_image" | "resize_image" | "crop_image"
     ) {
-        return config.image_gen.enabled;
+        // D156: or an image engine to send to (the router's, or one exposed in Local Engines)
+        return config.image_gen.enabled
+            || crate::media_route::available(&config.lm_studio, crate::engine_prefs::kinds::IMAGE);
+    }
+    if let Some(kind) = crate::media_route::kind_of_tool(name) {
+        return crate::media_route::available(&config.lm_studio, kind);
     }
     false
 }

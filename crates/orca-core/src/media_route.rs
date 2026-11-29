@@ -1,0 +1,227 @@
+//! Where the media tools (`speak`, `transcribe`, `make_music`, D156 section 3.4) send their
+//! work, and whether they are offered.
+//!
+//! * **Router mode** (`lmStudio.connection = "router"`): the Sothoth Router's media routes under
+//!   its OpenAI base URL (`/audio/speech`, `/audio/transcriptions`, `/audio/music`), with the
+//!   connection's key and the user's engine preference as `x-abhoth-prefer`
+//!   ([`crate::engine_prefs`]): the router places, fails over and says who served it.
+//! * **Local Engines**: the kind's engine on this PC, from the host's [`LocalMedia`] (the
+//!   machine folder's endpoints and managed engines, `tools.json`'s Expose as tool and default
+//!   per kind, or the user's `local:<id>` preference). The tool calls the engine directly.
+//!
+//! The host registers its [`LocalMedia`] once at start ([`set_local`]); without one (a test, a
+//! host without a machine folder) Local Engines mode offers no media tools.
+
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use crate::config::LmStudioConfig;
+
+/// The media tools, by kind (the kinds are [`crate::engine_prefs::kinds`]).
+pub const TOOLS: [(&str, &str); 3] = [
+    ("speak", crate::engine_prefs::kinds::TTS),
+    ("transcribe", crate::engine_prefs::kinds::STT),
+    ("make_music", crate::engine_prefs::kinds::MUSIC),
+];
+
+/// The kind a media tool works with.
+pub fn kind_of_tool(name: &str) -> Option<&'static str> {
+    TOOLS.iter().find(|(n, _)| *n == name).map(|(_, k)| *k)
+}
+
+/// A Local Engine that does a kind of work, as the host resolved it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalEngine {
+    /// The engine or endpoint id (said in the tool's answer).
+    pub id: String,
+    /// Its base URL: an OpenAI-style one (`…/v1`) for `openai-*` APIs, the root for `sa3`.
+    pub url: String,
+    /// The API style (`openai-speech`, `openai-stt`, `sa3`, `wyoming`, `synth`…).
+    pub api: String,
+    pub key: Option<String>,
+    /// The model to ask for (`None`: the engine's default).
+    pub model: Option<String>,
+    pub timeout_seconds: Option<u64>,
+    /// Image engines: the model used while /uncensored is on.
+    pub uncensored_model: Option<String>,
+}
+
+/// The host's Local Engines, for the media tools.
+pub trait LocalMedia: Send + Sync {
+    /// Whether an engine of `kind` is exposed as a tool (so the tool is offered).
+    fn available(&self, kind: &str) -> bool;
+    /// The engine for `kind` (the one serving `model` when named, else the user's choice,
+    /// else the kind's default); `Err` says why there is none.
+    fn resolve(&self, kind: &str, model: Option<&str>) -> Result<LocalEngine, String>;
+}
+
+fn slot() -> &'static RwLock<Option<Arc<dyn LocalMedia>>> {
+    static S: OnceLock<RwLock<Option<Arc<dyn LocalMedia>>>> = OnceLock::new();
+    S.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the host's Local Engines (replaces an earlier one).
+pub fn set_local(l: Arc<dyn LocalMedia>) {
+    *slot().write().unwrap() = Some(l);
+}
+
+pub fn local() -> Option<Arc<dyn LocalMedia>> {
+    slot().read().unwrap().clone()
+}
+
+/// The kinds a router listed engines for (`GET /v1/abhoth/engines`), by its base URL, and when.
+type RouterKinds = RwLock<std::collections::HashMap<String, (Vec<String>, Instant)>>;
+
+fn router_kinds() -> &'static RouterKinds {
+    static S: OnceLock<RouterKinds> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// How long a router's kinds are trusted before [`refresh_router_kinds`] asks again.
+const ROUTER_KINDS_TTL: Duration = Duration::from_secs(300);
+
+fn base_key(base: &str) -> String {
+    crate::router_mode::root_of(base)
+}
+
+/// Remember the kinds a router has engines for (from its `/v1/abhoth/engines` document).
+pub fn note_router_kinds(base: &str, engines: &serde_json::Value) {
+    let kinds = engines["kinds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|k| k["choices"].as_array().is_some_and(|c| !c.is_empty()))
+        .filter_map(|k| k["kind"].as_str().map(String::from))
+        .collect();
+    router_kinds()
+        .write()
+        .unwrap()
+        .insert(base_key(base), (kinds, Instant::now()));
+}
+
+/// Ask the router which media kinds it serves, unless asked in the last five minutes. A router
+/// that does not answer offers none (the media tools are then not offered).
+pub async fn refresh_router_kinds(base: &str, key: &str, http: &reqwest::Client) {
+    let fresh = router_kinds()
+        .read()
+        .unwrap()
+        .get(&base_key(base))
+        .is_some_and(|(_, at)| at.elapsed() < ROUTER_KINDS_TTL);
+    if fresh {
+        return;
+    }
+    let doc = crate::router_mode::fetch_engines(base, key, http)
+        .await
+        .unwrap_or_default();
+    note_router_kinds(base, &doc);
+}
+
+/// Whether the media tool for `kind` is offered: through a router when it listed an engine of
+/// that kind, else when a Local Engine of that kind is exposed as a tool.
+pub fn available(lm: &LmStudioConfig, kind: &str) -> bool {
+    if lm.is_router() {
+        return router_kinds()
+            .read()
+            .unwrap()
+            .get(&base_key(&lm.base_url))
+            .is_some_and(|(k, _)| k.iter().any(|x| x == kind));
+    }
+    local().is_some_and(|l| l.available(kind))
+}
+
+/// Where a call goes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    /// The Sothoth Router: its OpenAI base URL (`…/v1`) and key; send the preference.
+    Router {
+        base: String,
+        key: String,
+    },
+    Local(LocalEngine),
+}
+
+/// The target for `kind` under this connection.
+pub fn target(lm: &LmStudioConfig, kind: &str, model: Option<&str>) -> Result<Target, String> {
+    if lm.is_router() {
+        return Ok(Target::Router {
+            base: lm.base_url.trim().trim_end_matches('/').to_string(),
+            key: lm.resolve_api_key(),
+        });
+    }
+    match local() {
+        Some(l) => l.resolve(kind, model).map(Target::Local),
+        None => Err(format!(
+            "No {kind} engine: add one in Settings, Local Engines, and turn on Expose as tool."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+    impl LocalMedia for Fake {
+        fn available(&self, kind: &str) -> bool {
+            kind == "tts"
+        }
+        fn resolve(&self, kind: &str, model: Option<&str>) -> Result<LocalEngine, String> {
+            if kind != "tts" {
+                return Err("none".into());
+            }
+            Ok(LocalEngine {
+                id: "kokoro".into(),
+                url: "http://127.0.0.1:8880/v1".into(),
+                api: "openai-speech".into(),
+                key: None,
+                model: model.map(String::from),
+                timeout_seconds: None,
+                uncensored_model: None,
+            })
+        }
+    }
+
+    #[test]
+    fn router_mode_goes_to_the_router_and_local_mode_to_the_hosts_engine() {
+        let router = LmStudioConfig {
+            base_url: "http://router.example:8080/v1/".into(),
+            api_key: "placeholder".into(),
+            connection: Some("router".into()),
+            ..Default::default()
+        };
+        assert!(
+            !available(&router, "music"),
+            "not before the router listed it"
+        );
+        note_router_kinds(
+            "http://router.example:8080",
+            &serde_json::json!({"kinds": [
+                {"kind": "music", "choices": [{"id": "s/c/sa3"}]},
+                {"kind": "tts", "choices": []}
+            ]}),
+        );
+        assert!(available(&router, "music"));
+        assert!(!available(&router, "tts"), "a kind with no engines");
+        assert_eq!(
+            target(&router, "tts", None).unwrap(),
+            Target::Router {
+                base: "http://router.example:8080/v1".into(),
+                key: "placeholder".into()
+            }
+        );
+        let local_cfg = LmStudioConfig::default();
+        set_local(Arc::new(Fake));
+        assert!(available(&local_cfg, "tts"));
+        assert!(!available(&local_cfg, "music"));
+        match target(&local_cfg, "tts", Some("voice-model")).unwrap() {
+            Target::Local(e) => {
+                assert_eq!(e.id, "kokoro");
+                assert_eq!(e.model.as_deref(), Some("voice-model"));
+            }
+            t => panic!("{t:?}"),
+        }
+        assert!(target(&local_cfg, "music", None).is_err());
+        assert_eq!(kind_of_tool("transcribe"), Some("stt"));
+        assert_eq!(kind_of_tool("generate_image"), None);
+    }
+}

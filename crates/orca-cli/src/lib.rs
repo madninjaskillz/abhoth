@@ -146,7 +146,11 @@ pub fn build_registry_scoped(
         Some(Arc::new(std::sync::Mutex::new(
             config.agent.uncensored.clone(),
         ))),
+        &config.lm_studio,
     ));
+    // speak, transcribe, make_music (D156): the router's media routes or the Local Engines
+    #[cfg(feature = "image")]
+    r.register_all(orca_tools_image::media::tools(&config.lm_studio));
     r.register_all(orca_tools_utility::interactive_tools(Some(asker)));
     #[cfg(feature = "lsp")]
     {

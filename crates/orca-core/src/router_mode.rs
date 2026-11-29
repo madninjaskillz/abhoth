@@ -686,6 +686,8 @@ pub async fn apply(
     let base = manager.config.lm_studio.base_url.clone();
     let key = manager.config.lm_studio.resolve_api_key();
     let fetched = models_cached(&base, &key, http).await;
+    // which media kinds it serves, so speak / transcribe / make_music are offered only then
+    crate::media_route::refresh_router_kinds(&base, &key, http).await;
     let mut notices = Vec::new();
     let models = match fetched {
         Ok(m) => Some(m),

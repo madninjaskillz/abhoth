@@ -834,6 +834,8 @@ impl Machine {
         read: fn(&Path) -> DesktopConfig,
     ) -> Result<Arc<Machine>, String> {
         let paths = Paths::of(home);
+        // speak / transcribe / make_music reach this PC's engines through it (Local Engines)
+        orca_core::media_route::set_local(Arc::new(MachineMedia::new(home)));
         let d = read(home);
         ensure(&paths, home, &d.bridge_config).await?;
         let snap = orca_router::config::Snapshot::load(&paths.json)?;
@@ -2459,6 +2461,146 @@ pub fn spawn(home: PathBuf, read: fn(&Path) -> DesktopConfig) -> orca_webui::ser
             }
         })
     })
+}
+
+// ── The media tools' Local Engines (D156 section 3.4) ───────────────────────────────────────
+
+/// `orca_core::media_route::LocalMedia` over the machine folder: the engines exposed as tools
+/// (`tools.json`), the kind's default, the user's `local:<id>` choice, and the engine serving a
+/// named model. Files are read on each call (they are small, and edits apply at once).
+pub struct MachineMedia {
+    paths: Paths,
+}
+
+impl MachineMedia {
+    pub fn new(home: &Path) -> MachineMedia {
+        MachineMedia {
+            paths: Paths::of(home),
+        }
+    }
+
+    fn config(&self) -> Option<ControlConfig> {
+        orca_router::control::load::load(&self.paths.main)
+            .ok()
+            .map(|l| l.config)
+    }
+
+    /// Exposed engines and endpoints of `kind`, in the default's order (the default first).
+    fn exposed(&self, kind: &str) -> (Vec<String>, le::Endpoints, Option<ControlConfig>) {
+        let eps = le::Endpoints::load(&self.paths.endpoints).unwrap_or_default();
+        let tools = le::Tools::load(&self.paths.tools);
+        let c = self.config();
+        let mut kinds = c.as_ref().map(le::managed_kinds).unwrap_or_default();
+        for (id, e) in &eps.endpoints {
+            kinds.insert(id.clone(), BTreeSet::from([e.kind.clone()]));
+        }
+        let mut ids: Vec<String> = kinds
+            .iter()
+            .filter(|(id, ks)| {
+                ks.contains(kind) && tools.exposed.get(*id).copied().unwrap_or(false)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if let Some(d) = tools.defaults.get(kind)
+            && let Some(i) = ids.iter().position(|x| x == d)
+        {
+            let d = ids.remove(i);
+            ids.insert(0, d);
+        }
+        (ids, eps, c)
+    }
+
+    fn engine(
+        &self,
+        id: &str,
+        eps: &le::Endpoints,
+        c: Option<&ControlConfig>,
+        model: Option<&str>,
+    ) -> Result<orca_core::media_route::LocalEngine, String> {
+        if let Some(e) = eps.endpoints.get(id) {
+            let url = if e.api.starts_with("openai") {
+                le::openai_base(e)
+            } else {
+                e.url.clone()
+            };
+            return Ok(orca_core::media_route::LocalEngine {
+                id: id.to_string(),
+                url,
+                api: e.api.clone(),
+                key: le::read_key(&self.paths.dir, e),
+                model: model
+                    .map(String::from)
+                    .or_else(|| e.models.first().cloned()),
+                timeout_seconds: e.timeout_seconds,
+                uncensored_model: e.uncensored_model.clone(),
+            });
+        }
+        let Some(e) = c.and_then(|c| c.engines.get(id)) else {
+            return Err(format!(
+                "The engine `{id}` is not in Local Engines any more."
+            ));
+        };
+        let port = match &e.port {
+            PerCard::All(p) => *p,
+            PerCard::Each(m) => *m
+                .values()
+                .next()
+                .ok_or_else(|| format!("`{id}` has no port"))?,
+        };
+        let api = e
+            .media_api
+            .map(|a| a.as_str().to_string())
+            .unwrap_or_default();
+        let root = format!("http://127.0.0.1:{port}");
+        Ok(orca_core::media_route::LocalEngine {
+            id: id.to_string(),
+            url: if api.starts_with("openai") {
+                format!("{root}/v1")
+            } else {
+                root
+            },
+            api,
+            key: None,
+            model: model.map(String::from),
+            timeout_seconds: None,
+            uncensored_model: None,
+        })
+    }
+}
+
+impl orca_core::media_route::LocalMedia for MachineMedia {
+    fn available(&self, kind: &str) -> bool {
+        !self.exposed(kind).0.is_empty()
+    }
+
+    fn resolve(
+        &self,
+        kind: &str,
+        model: Option<&str>,
+    ) -> Result<orca_core::media_route::LocalEngine, String> {
+        let (ids, eps, c) = self.exposed(kind);
+        if let Some(m) = model {
+            let serving = ids.iter().find(|id| {
+                eps.endpoints
+                    .get(*id)
+                    .is_some_and(|e| e.models.iter().any(|x| x == m))
+            });
+            if let Some(id) = serving {
+                return self.engine(id, &eps, c.as_ref(), Some(m));
+            }
+        }
+        if let Some(id) = orca_core::engine_prefs::local_engine(kind)
+            && ids.contains(&id)
+        {
+            return self.engine(&id, &eps, c.as_ref(), model);
+        }
+        match ids.first() {
+            Some(id) => self.engine(id, &eps, c.as_ref(), model),
+            None => Err(format!(
+                "No {kind} engine is exposed as a tool: add one in Settings, Local Engines, and turn on Expose as tool."
+            )),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -101,12 +101,12 @@ test("settings go where their group says; unknown keys follow their section; unk
 });
 
 test("admins see the app's tabs; desktop-only tabs only in the desktop app; Advanced only when a section needs it", () => {
-  assert.deepEqual(ids(visibleTabs(admin, schema)), ["general", "connection", "models", "agent", "tools", "images", "account", "users", "about"]);
-  assert.deepEqual(ids(visibleTabs(desk, schema)), ["general", "connection", "models", "agent", "tools", "images", "desktop", "updates", "migo", "local-engines", "machine", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(admin, schema)), ["general", "connection", "models", "agent", "tools", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(desk, schema)), ["general", "connection", "models", "agent", "tools", "desktop", "updates", "migo", "local-engines", "machine", "account", "users", "about"]);
   const more = [...schema, { name: "Something New", settings: [s("x.y")] }];
   assert.ok(ids(visibleTabs(admin, more)).includes("advanced"));
   // Before the schema loads the tabs are there already (no jump when it arrives).
-  assert.deepEqual(ids(visibleTabs(admin)), ["general", "connection", "models", "agent", "tools", "images", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(admin)), ["general", "connection", "models", "agent", "tools", "account", "users", "about"]);
 });
 
 test("tabs come in their groups' order, so the list's headings never repeat", () => {
@@ -125,8 +125,6 @@ test("other users see only their Account and About (server settings and users ar
 });
 
 test("a config tab with no settings is left out, but one with a panel of its own stays", () => {
-  const noImages = schema.filter((x) => x.name !== "Image Generation");
-  assert.ok(!ids(visibleTabs(admin, noImages)).includes("images"));
   const bare = schema.filter((x) => x.name !== "LLM Server" && x.name !== "Desktop");
   assert.ok(ids(visibleTabs(desk, bare)).includes("connection"));
   assert.ok(ids(visibleTabs(desk, bare)).includes("migo"));
@@ -144,7 +142,7 @@ test("a tab's groups come in the tab's order, advanced ones flagged", () => {
 test("search covers all tabs and says which tab each match is on", () => {
   const tabs = visibleTabs(admin, schema);
   const hits = searchTabs(tabs, schema, "base url");
-  assert.deepEqual(ids(hits.map((h) => h.tab)), ["connection", "images"]);
+  assert.deepEqual(ids(hits.map((h) => h.tab)), ["connection", "agent"]);
   assert.deepEqual(hits[0].sections[0].settings.map((x) => x.key), ["lmStudio.baseUrl"]);
   // By key, by description, by the server's section name, by the group's heading.
   assert.deepEqual(ids(searchTabs(visibleTabs(desk, schema), schema, "closeToTray").map((h) => h.tab)), ["desktop"]);
@@ -190,7 +188,7 @@ test("a tab the user can't see opens the first one they can", () => {
 });
 
 test("old links keep working: every earlier tab id still opens, and old names map to the new tabs", () => {
-  const before = ["general", "models", "agent", "images", "desktop", "advanced", "account", "users", "machine", "inference", "routes", "router-config", "router-activity", "calendar", "service-keys"];
+  const before = ["general", "models", "agent", "desktop", "advanced", "account", "users", "machine", "inference", "routes", "router-config", "router-activity", "calendar", "service-keys"];
   for (const id of before) assert.ok(tabById(id), id);
   const tabs = visibleTabs({ ...desk, router: true }, schema);
   assert.equal(pickTab("bridge", tabs), "migo");
@@ -198,6 +196,8 @@ test("old links keep working: every earlier tab id still opens, and old names ma
   assert.equal(pickTab("this-machine", tabs), "machine");
   assert.equal(pickTab("engines", tabs), "local-engines");
   assert.equal(pickTab("cloud", tabs), "local-engines");
+  // D156: the Images tab is gone; its link opens Local Engines, where the image engine is
+  assert.equal(pickTab("images", tabs), "local-engines");
   assert.equal(tabById("sothoth")?.id, "connection");
   for (const to of Object.values(TAB_ALIASES)) assert.ok(tabById(to), to);
 });

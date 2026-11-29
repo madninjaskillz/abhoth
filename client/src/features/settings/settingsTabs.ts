@@ -152,6 +152,16 @@ export const SETTINGS_TABS: TabDef[] = [
         section: "Permissions",
       },
       { title: "Tool lists", blurb: "Tools that never ask, and tools that are turned off.", keys: ["permissions.alwaysApprove", "permissions.disabledTools"] },
+      // D156: the image server is an engine in Local Engines now (Expose as tool, its timeout and
+      // /uncensored model); only where images are saved stays a setting of the tool.
+      { title: "Image tool", blurb: "Where generate_image saves images when the call names no path. Its engine is picked in Local Engines.", keys: ["imageGen.outputDirectory"] },
+      {
+        title: "Image server without Local Engines",
+        blurb: "The older setting: used only where no image engine is exposed as a tool (the CLI, a host with Local Engines off). Local Engines took a copy of it.",
+        keys: ["imageGen.enabled", "imageGen.baseUrl", "imageGen.apiKey", "imageGen.model", "imageGen.timeoutSeconds", "agent.uncensored.imageModel"],
+        section: "Image Generation",
+        advanced: true,
+      },
     ],
     visible: admins,
   },
@@ -162,18 +172,6 @@ export const SETTINGS_TABS: TabDef[] = [
     group: "app",
     blurb: "Tool sets (Off, Ask or Always allow for each tool), which models use each set, tool settings, and Add tool (MCP server, Python script, HTTP / OpenAPI).",
     keywords: ["tools", "tool sets", "tool set", "off", "ask", "always allow", "approve", "permissions", "mcp", "mcp server", "script", "python", "openapi", "http", "add tool", "custom tool", "pi", "chat only"],
-    visible: admins,
-  },
-  {
-    id: "images",
-    label: "Images",
-    kind: "config",
-    group: "app",
-    blurb: "Image generation: the server the agent's image tool uses.",
-    groups: [
-      { title: "Image server", blurb: "Turn the image tool on and point it at a server.", keys: ["imageGen.enabled", "imageGen.baseUrl", "imageGen.apiKey", "imageGen.model"], section: "Image Generation" },
-      { title: "More image settings", blurb: "Timeouts, where images are saved, and the /uncensored model.", keys: ["imageGen.timeoutSeconds", "imageGen.outputDirectory", "agent.uncensored.imageModel"], advanced: true },
-    ],
     visible: admins,
   },
   {
@@ -340,6 +338,9 @@ export const TAB_ALIASES: Record<string, string> = {
   approvals: "migo",
   "remote-config": "migo",
   "this-machine": "machine",
+  // D156: the Images tab is gone; its server is an image engine in Local Engines
+  images: "local-engines",
+  "image-generation": "local-engines",
   update: "updates",
   "check-for-updates": "updates",
   engines: "local-engines",

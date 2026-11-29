@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use orca_abstractions::{Tool, ToolContext, ToolRenderHints, ToolResult, ToolRiskLevel};
-use orca_core::config::{AgentUncensoredConfig, ImageGenerationConfig};
+use orca_core::config::{AgentUncensoredConfig, ImageGenerationConfig, LmStudioConfig};
+use orca_core::media_route;
 use orca_tools_common::required_str;
 use serde_json::{Value, json};
 
-const DISABLED: &str =
-    "Image generation is disabled. Enable it in /config \u{2192} Image Generation.";
+const DISABLED: &str = "Image generation is disabled. Expose an image engine as a tool in Settings \u{2192} Local Engines (or turn on imageGen.enabled in /config).";
 
 /// The `/uncensored` switch, shared with the host so a flip applies to the next call.
 pub type SharedUncensored = Arc<Mutex<AgentUncensoredConfig>>;
@@ -243,17 +243,115 @@ fn save(output: &str, full: &Path, bytes: &[u8]) -> Result<(), String> {
     result.map_err(|e| format!("Failed to save image to '{output}': {e}"))
 }
 
+// ── Where the image tools send their work (D156 section 3.5) ──
+
+/// The image API to call: `imageGen.*` with the base URL, key, model and timeout of the
+/// engine the call goes to.
+pub struct Resolved {
+    pub config: ImageGenerationConfig,
+    /// A Local Engine's id (said in the answer when no router names who served it).
+    pub local: Option<String>,
+    /// The engine's model while /uncensored is on (Local Engines), replacing
+    /// `agent.uncensored.imageModel`.
+    pub uncensored_model: Option<String>,
+}
+
+/// Whether `imageGen` names a server of its own (on, and not the router's address): kept in
+/// router mode, so a separate image server set up before Local Engines still works.
+fn own_server(config: &ImageGenerationConfig, lm: &LmStudioConfig) -> bool {
+    config.enabled
+        && orca_core::router_mode::root_of(&config.base_url)
+            != orca_core::router_mode::root_of(&lm.base_url)
+}
+
+/// The image tools' target: through a Sothoth Router (router mode), else the image engine
+/// exposed in Local Engines, else the older `imageGen` setting as it is.
+pub fn resolve(
+    config: &ImageGenerationConfig,
+    lm: Option<&LmStudioConfig>,
+) -> Result<Resolved, String> {
+    let legacy = || Resolved {
+        config: config.clone(),
+        local: None,
+        uncensored_model: None,
+    };
+    let Some(lm) = lm else {
+        return Ok(legacy());
+    };
+    let kind = orca_core::engine_prefs::kinds::IMAGE;
+    if lm.is_router() {
+        if own_server(config, lm) {
+            return Ok(legacy());
+        }
+        return Ok(Resolved {
+            config: ImageGenerationConfig {
+                enabled: true,
+                base_url: lm.base_url.trim().trim_end_matches('/').to_string(),
+                api_key: lm.resolve_api_key(),
+                ..config.clone()
+            },
+            local: None,
+            uncensored_model: None,
+        });
+    }
+    match media_route::local() {
+        Some(l) if l.available(kind) => {
+            let e = l.resolve(kind, None)?;
+            if e.api != "openai-images" {
+                return Err(format!(
+                    "The image engine `{}` speaks {}, which the image tools can't call directly yet (they need openai-images). Use it through a Sothoth Router, or pick another image engine in Local Engines.",
+                    e.id, e.api
+                ));
+            }
+            Ok(Resolved {
+                config: ImageGenerationConfig {
+                    enabled: true,
+                    base_url: e.url.trim_end_matches('/').to_string(),
+                    api_key: e.key.clone().unwrap_or_else(|| "none".into()),
+                    model: e.model.clone(),
+                    timeout_seconds: e
+                        .timeout_seconds
+                        .map(|t| t.min(i32::MAX as u64) as i32)
+                        .unwrap_or(config.timeout_seconds),
+                    output_directory: config.output_directory.clone(),
+                },
+                local: Some(e.id),
+                uncensored_model: e.uncensored_model,
+            })
+        }
+        _ => Ok(legacy()),
+    }
+}
+
 // ── generate_image ──
 
 pub struct GenerateImageTool {
     pub config: ImageGenerationConfig,
     /// The `/uncensored` switch (`None`: a tool built without the app's config).
     pub uncensored: Option<SharedUncensored>,
+    /// The connection: router mode sends to the router, else the Local Engines image engine
+    /// (`None`: `imageGen` as it is).
+    pub lm: Option<LmStudioConfig>,
 }
 
 impl GenerateImageTool {
     pub fn new(config: ImageGenerationConfig, uncensored: Option<SharedUncensored>) -> Self {
-        Self { config, uncensored }
+        Self {
+            config,
+            uncensored,
+            lm: None,
+        }
+    }
+
+    pub fn with_connection(mut self, lm: &LmStudioConfig) -> Self {
+        self.lm = Some(lm.clone());
+        self
+    }
+
+    fn uncensored_on(&self) -> bool {
+        self.uncensored
+            .as_ref()
+            .is_some_and(|u| u.lock().unwrap().is_on())
     }
 
     fn uncensored_model(&self) -> Option<String> {
@@ -309,7 +407,12 @@ impl Tool for GenerateImageTool {
     }
 
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
-        if !self.config.enabled {
+        let r = match resolve(&self.config, self.lm.as_ref()) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e),
+        };
+        let config = &r.config;
+        if !config.enabled {
             return ToolResult::error(DISABLED);
         }
         let prompt = match required_str(args, "prompt") {
@@ -320,18 +423,22 @@ impl Tool for GenerateImageTool {
         let save_path = opt_str(args, "save_path");
         // /uncensored on: its image model is the default, and replaces an argument that only
         // names imageGen.model.
-        let uncensored_model = self.uncensored_model();
+        // the engine's own /uncensored model (Local Engines) beats agent.uncensored.imageModel
+        let uncensored_model = match &r.uncensored_model {
+            Some(m) if self.uncensored_on() => Some(m.clone()),
+            _ => self.uncensored_model(),
+        };
         let model = resolve_image_model(
             opt_str(args, "model"),
-            self.config.model.as_deref(),
+            config.model.as_deref(),
             uncensored_model.as_deref(),
         );
 
         let url = format!(
             "{}/images/generations",
-            self.config.base_url.trim_end_matches('/')
+            config.base_url.trim_end_matches('/')
         );
-        let http = match client(&self.config) {
+        let http = match client(config) {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("HTTP request failed: {e}")),
         };
@@ -339,15 +446,14 @@ impl Tool for GenerateImageTool {
             .post(url)
             .header("Content-Type", "application/json; charset=utf-8")
             .body(generation_body(prompt, size, model.as_deref()));
-        let Decoded { bytes, served } =
-            match send_and_decode(&self.config, request, "generation").await {
-                Ok(b) => b,
-                Err(e) => return ToolResult::error(e),
-            };
+        let Decoded { bytes, served } = match send_and_decode(config, request, "generation").await {
+            Ok(b) => b,
+            Err(e) => return ToolResult::error(e),
+        };
 
         let output = match save_path.filter(|p| !p.trim().is_empty()) {
             Some(p) => p.to_string(),
-            None => resolve_output_directory(&self.config)
+            None => resolve_output_directory(config)
                 .join(format!("{}_{}.png", timestamp(), make_slug(prompt, 30)))
                 .display()
                 .to_string(),
@@ -364,22 +470,41 @@ impl Tool for GenerateImageTool {
         {
             text.push_str(&format!("\nModel: {m}"));
         }
-        if let Some(line) = served {
+        if let Some(line) = served_or_local(served, &r) {
             text.push_str(&format!("\n{line}"));
         }
         ToolResult::success(text)
     }
 }
 
+/// The router's "Served by" line, else the Local Engine's.
+fn served_or_local(served: Option<String>, r: &Resolved) -> Option<String> {
+    served.or_else(|| {
+        r.local.as_ref().map(|id| {
+            format!(
+                "{}{id} (Local Engines)",
+                orca_core::engine_prefs::SERVED_PREFIX
+            )
+        })
+    })
+}
+
 // ── edit_image ──
 
 pub struct EditImageTool {
     pub config: ImageGenerationConfig,
+    /// As [`GenerateImageTool::lm`].
+    pub lm: Option<LmStudioConfig>,
 }
 
 impl EditImageTool {
     pub fn new(config: ImageGenerationConfig) -> Self {
-        Self { config }
+        Self { config, lm: None }
+    }
+
+    pub fn with_connection(mut self, lm: &LmStudioConfig) -> Self {
+        self.lm = Some(lm.clone());
+        self
     }
 }
 
@@ -424,7 +549,12 @@ impl Tool for EditImageTool {
     }
 
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
-        if !self.config.enabled {
+        let r = match resolve(&self.config, self.lm.as_ref()) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::error(e),
+        };
+        let config = &r.config;
+        if !config.enabled {
             return ToolResult::error(DISABLED);
         }
         let (image_path, prompt) = match (
@@ -438,7 +568,7 @@ impl Tool for EditImageTool {
         let size = opt_str(args, "size");
         let model = opt_str(args, "model")
             .map(str::to_string)
-            .or_else(|| self.config.model.clone());
+            .or_else(|| config.model.clone());
         let save_path = opt_str(args, "save_path");
 
         let image_full = ctx.full_path(image_path);
@@ -484,16 +614,13 @@ impl Tool for EditImageTool {
             }
         }
 
-        let url = format!(
-            "{}/images/edits",
-            self.config.base_url.trim_end_matches('/')
-        );
-        let http = match client(&self.config) {
+        let url = format!("{}/images/edits", config.base_url.trim_end_matches('/'));
+        let http = match client(config) {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("HTTP request failed: {e}")),
         };
         let Decoded { bytes, served } =
-            match send_and_decode(&self.config, http.post(url).multipart(form), "edit").await {
+            match send_and_decode(config, http.post(url).multipart(form), "edit").await {
                 Ok(b) => b,
                 Err(e) => return ToolResult::error(e),
             };
@@ -505,7 +632,7 @@ impl Tool for EditImageTool {
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                resolve_output_directory(&self.config)
+                resolve_output_directory(config)
                     .join(format!("{}_{stem}_edited.png", timestamp()))
                     .display()
                     .to_string()
@@ -516,7 +643,7 @@ impl Tool for EditImageTool {
         }
         let mut text =
             format!("Edited image saved: {output}\nSource: {image_path}\nPrompt: {prompt}");
-        if let Some(line) = served {
+        if let Some(line) = served_or_local(served, &r) {
             text.push_str(&format!("\n{line}"));
         }
         ToolResult::success(text)

@@ -66,6 +66,10 @@ fn registry_order_matches_csharp_plugin_order() {
         "edit_image",
         "generate_image",
         "resize_image",
+        // D156: the media tools, after the image ones
+        "speak",
+        "transcribe",
+        "make_music",
         "ask_user",
         "lsp_call_hierarchy",
         "lsp_diagnostics",
