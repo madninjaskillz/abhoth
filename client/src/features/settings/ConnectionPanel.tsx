@@ -5,14 +5,16 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { connectionApi, settingsApi, type DiscoveredRouter, type KeyRequestPollResult, type RouterInfo, type RouterModel, type Setting } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { localEnginesApi, sothothLine } from "@/features/machine/localEngines";
 import { CONNECTION_KEY, capabilityBadges, formatTokens, hiddenInMode, howToGetKey, keyHint, normalizeUrl, pickerOrder, routerAdminEntry, routerPick, savedNote, statusLine, waitLeft, type ConnectionMode, type KeyKind } from "./connection";
 
 const field = "h-8 w-full rounded-md border bg-background px-2 text-sm outline-none focus:border-primary disabled:opacity-60";
 
 /**
  * The connection (D149): an Abhoth router, which supplies the models and their context window,
- * vision and tools and owns failover, slots and layouts; or an OpenAI-compatible server set up
- * here. Router mode is only ever offered (a URL that identifies as a router), never switched to
+ * vision and tools and owns failover, slots and layouts; or Local Engines (saved blank, as the
+ * old "server" mode was): this PC's engines, unmanaged URLs and Cloud, routed by the local Sothoth
+ * the app runs (D156 phase 6). Router mode is only ever offered (a URL that identifies as a router), never switched to
  * by itself. `pid`: the settings page's Project scope (that project's running session, changed as
  * /config in its terminal would); null: the server's config.json, which new sessions use.
  */
@@ -64,7 +66,14 @@ export function ConnectionPanel({ pid, mode, sections }: { pid: string | null; m
       <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Connection</h3>
       <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Connection type">
         <ModeButton on={mode === "router"} onClick={() => pick("router")} icon={<RouterIcon className="size-4" />} title="Sothoth Router" sub="Models, context, vision and tools come from your Sothoth Router" testid="connection-router" />
-        <ModeButton on={mode === "server"} onClick={() => pick("server")} icon={<Server className="size-4" />} title="OpenAI-compatible server" sub="LM Studio, llama.cpp, vLLM… set up here" testid="connection-server" />
+        <ModeButton
+          on={mode === "server"}
+          onClick={() => pick("server")}
+          icon={<Server className="size-4" />}
+          title="Local Engines"
+          sub="This PC's engines, unmanaged URLs (LM Studio, llama.cpp…) and Cloud, routed by the built-in Sothoth Router in this app"
+          testid="connection-server"
+        />
       </div>
       {line.text && (
         <div className={cn("flex flex-wrap items-center gap-2 text-xs", line.offer ? "text-foreground" : "text-muted-foreground")} data-testid="connection-status">
@@ -94,6 +103,7 @@ export function ConnectionPanel({ pid, mode, sections }: { pid: string | null; m
           }}
         />
       )}
+      {mode === "server" && !pid && <LocalSothothSummary />}
       {mode === "router" && (
         <>
           {status.data?.router && <RouterSummary info={status.data.router} baseUrl={status.data.baseUrl} />}
@@ -103,13 +113,29 @@ export function ConnectionPanel({ pid, mode, sections }: { pid: string | null; m
           {hidden.length > 0 && (
             <p className="text-xs text-muted-foreground" data-testid="connection-hidden">
               The router takes care of {hidden.length} settings here ({hidden.map((h) => h.label).join(", ")}), and of inference profiles, slots and GPU layouts.
-              Switch to <i>OpenAI-compatible server</i> to set them yourself.
+              Switch to <i>Local Engines</i> to set them yourself.
             </p>
           )}
         </>
       )}
       <p className="text-[11px] text-muted-foreground">{savedNote(!!pid)}</p>
     </section>
+  );
+}
+
+/** Local Engines mode: what the local Sothoth routes, and where its engines are set up. */
+function LocalSothothSummary() {
+  const q = useQuery({ queryKey: ["local-sothoth"], queryFn: localEnginesApi.sothoth, staleTime: 5000, retry: false });
+  const line = sothothLine(q.data);
+  if (!line.text) return null;
+  return (
+    <div className={cn("flex flex-wrap items-center gap-2 text-xs", line.tone === "warn" ? "text-warning" : "text-muted-foreground")} data-testid="connection-local-sothoth">
+      {q.data?.running && <CheckCircle2 className="size-3.5 text-success" />}
+      <span>{line.text}</span>
+      <a className="underline" href="#settings/local-engines">
+        Local Engines
+      </a>
+    </div>
   );
 }
 
@@ -182,7 +208,7 @@ function FindRouter({ busy, prompt, error, onUse }: { busy: boolean; prompt: boo
               </Button>
             </span>
           ) : (
-            <span className="text-muted-foreground">{check.data.error ? `No answer: ${check.data.error}.` : "That is not a Sothoth Router (an OpenAI-compatible server is set up with the other option)."}</span>
+            <span className="text-muted-foreground">{check.data.error ? `No answer: ${check.data.error}.` : "That is not a Sothoth Router (an OpenAI-compatible server is set up under Local Engines)."}</span>
           )}
         </div>
       )}

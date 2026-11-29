@@ -1,3 +1,13 @@
+/** One line on the local Sothoth for the Local Engines page and the connection panel. */
+export function sothothLine(s: { running: boolean; models?: string[]; bridge?: { connected: boolean } | null } | undefined): { tone: "ok" | "muted" | "warn"; text: string } {
+  if (!s) return { tone: "muted", text: "" };
+  if (!s.running) return { tone: "muted", text: "The built-in Sothoth Router is off: the connection is a Sothoth Router, which routes instead." };
+  const n = s.models?.length ?? 0;
+  const models = n === 0 ? "no LLM models yet" : n === 1 ? "1 model" : `${n} models`;
+  const pc = s.bridge ? (s.bridge.connected ? "this PC's engines connected" : "this PC's engines connecting") : "no managed engines";
+  return { tone: s.bridge && !s.bridge.connected ? "warn" : "ok", text: `The built-in Sothoth Router routes ${models}, unmanaged URLs and Cloud, with failover (${pc}).` };
+}
+
 // Local Engines' model (plain TS, no DOM; docs/design/LOCAL-ENGINES.md, D156): the engines this machine uses. Managed
 // engines come from This Machine's inventory; unmanaged engines and Cloud providers are
 // endpoints (a kind, a name and a URL). Served at /api/machine/local-engines (admins).

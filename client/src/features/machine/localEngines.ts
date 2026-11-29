@@ -35,4 +35,15 @@ export const localEnginesApi = {
   detect: () => call<{ found: Found[]; checked: number[] }>("POST", "endpoints/detect"),
   tools: (t: { exposed?: Record<string, boolean>; defaults?: Record<string, string> }) => call<unknown>("PUT", "tools", t),
   share: (s: { engines?: Record<string, boolean>; endpoints?: Record<string, boolean> }) => call<unknown>("PUT", "share", s),
+  /** The local Sothoth (LOCAL-ENGINES.md 4): whether it routes, and what. */
+  sothoth: () => call<LocalSothoth>("GET", "local-sothoth"),
 };
+
+/** `GET /api/machine/local-sothoth`. */
+export interface LocalSothoth {
+  running: boolean;
+  models?: string[];
+  cards?: number;
+  bridge?: { connected: boolean; lastError?: string | null } | null;
+  notes?: string[];
+}

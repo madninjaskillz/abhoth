@@ -6,6 +6,7 @@ import { Cloud, Cpu, Pencil, Plus, Radar, Server, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/misc";
+import { cn } from "@/lib/utils";
 import { openMachine } from "./machineNav";
 import { addEngineKind } from "@/features/settings/settingsTabs";
 import { useSettingsNav } from "@/features/settings/settingsNav";
@@ -16,6 +17,7 @@ import {
   KIND_LABELS,
   isLocalUrl,
   localEnginesApi,
+  sothothLine,
   toolChoices,
   type EndpointGroup,
   type EndpointView,
@@ -45,6 +47,7 @@ export function LocalEnginesPane() {
         Every engine this machine uses. <b>Managed</b> engines are installed and run by Abhoth (This Machine). <b>Unmanaged</b> engines already run, here or elsewhere: a kind, a name and a URL is
         enough. <b>Cloud</b> providers take a key.
       </p>
+      <SothothStatus />
       <div className="flex flex-wrap gap-2">
         <Button size="sm" onClick={() => setAdding("choose")} data-testid="le-add-engine">
           <Plus /> Add engine
@@ -237,6 +240,29 @@ function EndpointRow({ e, le, onEdit }: { e: EndpointView; le: LocalEngines; onE
   );
 }
 
+/** Whether the local Sothoth routes these engines now (Local Engines connection). */
+function SothothStatus() {
+  const q = useQuery({ queryKey: ["local-sothoth"], queryFn: localEnginesApi.sothoth, refetchInterval: 5000, retry: false });
+  const line = sothothLine(q.data);
+  if (!line.text) return null;
+  return (
+    <div
+      className={cn("rounded-md border p-2 text-xs", line.tone === "ok" ? "border-success/40 bg-success/10" : line.tone === "warn" ? "border-warning/40 bg-warning/10" : "text-muted-foreground")}
+      data-testid="local-sothoth-status"
+      data-running={q.data?.running ? "yes" : "no"}
+    >
+      {line.text}
+      {(q.data?.notes ?? []).length > 0 && (
+        <ul className="mt-1 list-disc pl-4 text-muted-foreground">
+          {q.data!.notes!.slice(0, 6).map((n) => (
+            <li key={n}>{n}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function ToolDefaults({ le }: { le: LocalEngines }) {
   const t = useToggle();
   const kinds = (Object.keys(le.tools) as EngineKind[]).filter((k) => le.tools[k]);
@@ -245,8 +271,8 @@ function ToolDefaults({ le }: { le: LocalEngines }) {
       <div>
         <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Agent tools</h3>
         <p className="text-xs text-muted-foreground">
-          One tool per kind. A call goes to the kind's default engine, or to the engine serving the model it names. The agent uses these from the tools release; until then images
-          still come from Settings → Images.
+          One tool per kind, through the built-in Sothoth Router: a call prefers the kind's default engine (or your pick in the composer's Engines menu), fails over to another
+          exposed engine of the kind, and a model the kind doesn't have is placed as <i>auto</i>. ComfyUI, Wyoming, synth and Stable Audio engines work as well as OpenAI-style ones.
         </p>
       </div>
       <div className="grid gap-2 sm:grid-cols-2">

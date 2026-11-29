@@ -1,7 +1,7 @@
 // Local Engines' model (LOCAL-ENGINES.md, D156): ids, models, local URLs and tool choices.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CLOUD_PRESETS, KIND_LABELS, idFrom, isLocalUrl, parseModels, toolChoices, type LocalEngines } from "../src/features/machine/localEnginesModel.ts";
+import { CLOUD_PRESETS, KIND_LABELS, idFrom, isLocalUrl, parseModels, sothothLine, toolChoices, type LocalEngines } from "../src/features/machine/localEnginesModel.ts";
 
 test("ids are made from names as the server makes them", () => {
   assert.equal(idFrom("LM Studio", new Set()), "lm-studio");
@@ -40,4 +40,14 @@ test("a tool's choices are the exposed engines of its kind, managed first", () =
 test("every kind has a label and the Cloud presets are https", () => {
   for (const k of ["llm", "tts", "stt", "image", "music", "embedding", "video"]) assert.ok(KIND_LABELS[k as keyof typeof KIND_LABELS], k);
   for (const p of CLOUD_PRESETS) assert.match(p.url, /^https:\/\//);
+});
+
+test("the local Sothoth's line says what it routes, and that it is off in router mode", () => {
+  assert.equal(sothothLine(undefined).text, "");
+  assert.match(sothothLine({ running: false }).text, /off/);
+  const on = sothothLine({ running: true, models: ["a", "b"], bridge: { connected: true } });
+  assert.equal(on.tone, "ok");
+  assert.match(on.text, /2 models.*connected/);
+  assert.equal(sothothLine({ running: true, models: ["a"], bridge: { connected: false } }).tone, "warn");
+  assert.match(sothothLine({ running: true, models: [], bridge: null }).text, /no LLM models yet.*no managed engines/);
 });

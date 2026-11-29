@@ -93,7 +93,7 @@ export const SETTINGS_TABS: TabDef[] = [
     kind: "config",
     group: "app",
     panel: "connection",
-    blurb: "Sothoth Router: where this app's models come from. Connect to your Sothoth Router, or set up an OpenAI-compatible server instead.",
+    blurb: "Sothoth Router: where this app's models come from. Connect to your Sothoth Router, or use Local Engines: this PC's engines, unmanaged URLs and Cloud, routed by the built-in Sothoth Router in this app.",
     keywords: ["sothoth", "router", "connection", "connect", "key", "abhoth key", "sign in with abhoth", "key request", "openai", "lm studio", "default model", "find router"],
     groups: [
       {
