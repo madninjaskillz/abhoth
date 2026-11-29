@@ -30,8 +30,8 @@ impl Target {
         format!("{}/{}@{}", self.engine, self.card, self.server)
     }
 
-    /// What cooling and in-flight counts are kept under.
-    fn slot(&self) -> String {
+    /// What cooling, in-flight counts and a render's claim are kept under.
+    pub(crate) fn slot(&self) -> String {
         format!("{}:{}", self.key(), self.port)
     }
 }

@@ -373,7 +373,7 @@ pub(super) async fn acquire(
         };
         let mut reachable = 0;
         for t in pool {
-            let k = t.key();
+            let k = t.slot();
             if claimed().lock().unwrap().contains(&k) {
                 reachable += 1;
                 continue;
@@ -918,7 +918,7 @@ pub async fn health(cx: &super::Cx<'_>) -> Value {
     );
     for t in &all {
         let q = queue_len(cx, t).await;
-        let busy = claimed().lock().unwrap().contains(&t.key());
+        let busy = claimed().lock().unwrap().contains(&t.slot());
         backends.push(json!({"name": t.server, "card": t.card, "engine": t.engine,
                              "healthy": q.is_ok(), "inflight": u8::from(busy),
                              "queue": q.as_ref().ok(), "error": q.err()}));
