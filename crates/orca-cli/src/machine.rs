@@ -799,6 +799,9 @@ pub struct Machine {
     last_error: Mutex<String>,
     /// Serialises saves (local and remote) so a revision check and the write are one step.
     save: tokio::sync::Mutex<()>,
+    /// The local Sothoth (LOCAL-ENGINES.md 4): routes this PC's inventory while the
+    /// connection is Local Engines.
+    sothoth: Mutex<Option<Arc<crate::local_sothoth::LocalSothoth>>>,
 }
 
 fn now() -> i64 {
@@ -859,6 +862,7 @@ impl Machine {
             gpus,
             last_error: Mutex::new(String::new()),
             save: tokio::sync::Mutex::new(()),
+            sothoth: Mutex::new(None),
         });
         m.tick().await;
         Ok(m)
@@ -962,6 +966,7 @@ impl Machine {
         if let Some(o) = old {
             o.stop_all().await;
         }
+        self.sothoth_tick(&c, &bc).await;
         self.bridge_tick(&d, &bc).await;
         self.write_status(&d);
     }
@@ -1045,6 +1050,81 @@ impl Machine {
                     client::spawn_with(c, env!("CARGO_PKG_VERSION"), log, Timing::default(), opts);
                 *g = Some(BridgeRun { sig, handle, seen });
             }
+        }
+    }
+
+    /// The local Sothoth: running while the connection is not a Sothoth Router (and
+    /// `ABHOTH_NO_LOCAL_SOTHOTH` is not set), its config made again when an input changed, and
+    /// this PC's supervisor connected to it as a bridge.
+    async fn sothoth_tick(&self, c: &ControlConfig, bc: &BridgeConfig) {
+        let cj = self.config_json();
+        let router = cj
+            .pointer("/lmStudio/connection")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("router"));
+        let want = !router && std::env::var_os("ABHOTH_NO_LOCAL_SOTHOTH").is_none();
+        let cur = self.sothoth.lock().unwrap().clone();
+        let s = match (want, cur) {
+            (false, None) => return,
+            (false, Some(s)) => {
+                tracing::info!("local sothoth: the connection is a Sothoth Router; stopping");
+                s.stop();
+                *self.sothoth.lock().unwrap() = None;
+                if orca_core::local_sothoth::get() == Some(s.embedded()) {
+                    orca_core::local_sothoth::clear();
+                }
+                return;
+            }
+            (true, Some(s)) => s,
+            (true, None) => {
+                match crate::local_sothoth::LocalSothoth::start(&self.paths.dir).await {
+                    Ok(s) => {
+                        *self.sothoth.lock().unwrap() = Some(s.clone());
+                        s
+                    }
+                    Err(e) => {
+                        tracing::warn!("local sothoth: {e}");
+                        return;
+                    }
+                }
+            }
+        };
+        s.update(c, &config_models(&cj)).await;
+        s.bridge(self.sup().map(|sup| (bc, sup)));
+        let e = s.embedded();
+        if orca_core::local_sothoth::get().as_ref() != Some(&e) {
+            orca_core::local_sothoth::set(e);
+        }
+    }
+
+    /// The local Sothoth while it runs.
+    pub fn local_sothoth(&self) -> Option<Arc<crate::local_sothoth::LocalSothoth>> {
+        self.sothoth.lock().unwrap().clone()
+    }
+
+    /// The local Sothoth again, at once (Local Engines changed).
+    async fn sothoth_refresh(&self) {
+        let s = self.sothoth.lock().unwrap().clone();
+        if let (Some(s), Ok(c)) = (s, self.config()) {
+            s.update(&c, &config_models(&self.config_json())).await;
+        }
+    }
+
+    /// Mirror a Local Engines edit into config.json's old keys (`lmStudio.*`, `imageGen.*`), so
+    /// an older version sees it (D156 section 3).
+    fn write_back(&self, f: impl FnOnce(&mut orca_core::config::OrcaConfig) -> bool) {
+        if !self.home.join("config.json").is_file() {
+            return;
+        }
+        let mut m = orca_core::config::ConfigManager::new(Some(&self.home));
+        if let Err(e) = m.load() {
+            tracing::warn!("local engines: config.json not read, so not updated: {e}");
+            return;
+        }
+        if f(&mut m.config)
+            && let Err(e) = m.save()
+        {
+            tracing::warn!("local engines: config.json not updated: {e}");
         }
     }
 
@@ -1965,6 +2045,13 @@ impl Machine {
             }
         }
         let old_key = eps.endpoints.get(id).and_then(|o| o.key.clone());
+        let key_change = match b.get("key") {
+            None => le::KeyChange::Kept,
+            Some(k) => match k.as_str().map(str::trim).filter(|k| !k.is_empty()) {
+                Some(k) => le::KeyChange::Set(k.to_string()),
+                None => le::KeyChange::Removed,
+            },
+        };
         e.key = match b.get("key") {
             None => old_key,
             Some(k) => match le::store_key(&self.paths.dir, id, k.as_str()) {
@@ -1980,6 +2067,9 @@ impl Machine {
             return (500, json!({"error": err}));
         }
         self.settle_tools(&next);
+        let tools = le::Tools::load(&self.paths.tools);
+        let saved = next.endpoints.get(id).cloned();
+        self.write_back(|cfg| le::write_back(cfg, &next, &tools, id, saved.as_ref(), &key_change));
         (200, json!({"ok": true, "rev": next.rev()}))
     }
 
@@ -1990,6 +2080,7 @@ impl Machine {
             Ok(e) => e,
             Err(err) => return (500, json!({"error": err})),
         };
+        let was_image = le::image_mirror(&eps, &le::Tools::load(&self.paths.tools)) == Some(id);
         if eps.endpoints.remove(id).is_none() {
             return (404, json!({"error": format!("no endpoint `{id}`")}));
         }
@@ -2009,6 +2100,13 @@ impl Machine {
             self.view.write().unwrap().share = share;
         }
         self.settle_tools(&eps);
+        if was_image {
+            self.write_back(|cfg| {
+                let changed = cfg.image_gen.enabled;
+                cfg.image_gen.enabled = false;
+                changed
+            });
+        }
         (200, json!({"ok": true, "rev": eps.rev()}))
     }
 
@@ -2043,7 +2141,10 @@ impl Machine {
             &self.paths.tools,
             &serde_json::to_string_pretty(&t).unwrap_or_default(),
         ) {
-            Ok(()) => (200, json!(t)),
+            Ok(()) => {
+                self.write_back(|cfg| le::write_back_tools(cfg, &eps, &t));
+                (200, json!(t))
+            }
             Err(e) => (500, json!({"error": e})),
         }
     }
@@ -2071,6 +2172,60 @@ impl Machine {
                 .and_then(|old| le::read_key(&self.paths.dir, &old)),
         };
         (200, le::probe(&self.http, &e, key.as_deref()).await)
+    }
+
+    /// `/api/machine/v1/<rest>` through the local Sothoth (its key, its answer as it streams).
+    async fn v1_sothoth(
+        &self,
+        s: &crate::local_sothoth::LocalSothoth,
+        method: Method,
+        rest: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let e = s.embedded();
+        let url = format!("{}/{}", e.base, rest.trim_start_matches('/'));
+        let mut rb = self
+            .http
+            .request(method, &url)
+            .timeout(Duration::from_secs(3600))
+            .bearer_auth(&e.key)
+            .body(body);
+        for k in [header::CONTENT_TYPE, header::ACCEPT] {
+            if let Some(v) = headers.get(&k) {
+                rb = rb.header(k, v);
+            }
+        }
+        if let Some(v) = headers.get(orca_core::engine_prefs::PREFER_HEADER) {
+            rb = rb.header(orca_core::engine_prefs::PREFER_HEADER, v);
+        }
+        match rb.send().await {
+            Ok(r) => {
+                let status = r.status().as_u16();
+                let keep: Vec<(header::HeaderName, header::HeaderValue)> = r
+                    .headers()
+                    .iter()
+                    .filter(|(k, _)| {
+                        *k == header::CONTENT_TYPE || k.as_str().starts_with("x-abhoth-")
+                    })
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let stream = futures_util::StreamExt::map(r.bytes_stream(), |c| {
+                    c.map_err(std::io::Error::other)
+                });
+                let mut resp = Response::new(Body::from_stream(stream));
+                *resp.status_mut() =
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                for (k, v) in keep {
+                    resp.headers_mut().insert(k, v);
+                }
+                resp
+            }
+            Err(err) => json_response(
+                502,
+                &json!({"error": {"message": format!("the local Sothoth: {}", err.without_url())}}),
+            ),
+        }
     }
 
     /// Where a request for `model` goes: the router's placement over this one machine.
@@ -2120,6 +2275,11 @@ impl Machine {
     ) -> Response {
         if method == Method::GET && (rest == "models" || rest.is_empty()) {
             return json_response(200, &self.models());
+        }
+        // a thin pass-through to the local Sothoth when it runs (LOCAL-ENGINES.md 4)
+        let s = self.sothoth.lock().unwrap().clone();
+        if let Some(s) = s {
+            return self.v1_sothoth(&s, method, rest, headers, body).await;
         }
         let model = serde_json::from_slice::<Value>(&body)
             .ok()
@@ -2247,6 +2407,14 @@ impl Machine {
                 json_response(s, &v)
             }
             (Method::GET, "local-engines") => json_response(200, &self.local_engines()),
+            (Method::GET, "local-sothoth") => {
+                let s = self.sothoth.lock().unwrap().clone();
+                json_response(
+                    200,
+                    &s.map(|s| s.status())
+                        .unwrap_or_else(|| json!({"running": false})),
+                )
+            }
             (Method::POST, "endpoints/detect") => json_response(200, &self.detect().await),
             (Method::POST, "endpoints/check") => {
                 let (s, v) = self.check_endpoint(&jbody()).await;
@@ -2256,16 +2424,19 @@ impl Machine {
                 let (s, v) = self
                     .save_endpoint(p.trim_start_matches("endpoints/"), &jbody())
                     .await;
+                self.sothoth_refresh().await;
                 json_response(s, &v)
             }
             (Method::DELETE, p) if p.starts_with("endpoints/") => {
                 let (s, v) = self
                     .remove_endpoint(p.trim_start_matches("endpoints/"))
                     .await;
+                self.sothoth_refresh().await;
                 json_response(s, &v)
             }
             (Method::PUT, "tools") => {
                 let (s, v) = self.save_tools(&jbody());
+                self.tick().await;
                 json_response(s, &v)
             }
             (Method::PUT, "share") => {
@@ -2315,6 +2486,16 @@ impl Machine {
             _ => json_response(404, &json!({"error": "no such machine call"})),
         }
     }
+}
+
+/// The models config.json names for its LLM server (`lmStudio.models`).
+fn config_models(cj: &Value) -> Vec<String> {
+    cj.pointer("/lmStudio/models")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(String::from))
+        .collect()
 }
 
 /// `desktop` from `<home>/config.json` (defaults when missing or unreadable; never written):
@@ -2571,6 +2752,12 @@ impl MachineMedia {
 impl orca_core::media_route::LocalMedia for MachineMedia {
     fn available(&self, kind: &str) -> bool {
         !self.exposed(kind).0.is_empty()
+    }
+
+    fn hint(&self, kind: &str, id: Option<&str>) -> Option<String> {
+        let eps = le::Endpoints::load(&self.paths.endpoints).unwrap_or_default();
+        let tools = le::Tools::load(&self.paths.tools);
+        crate::local_sothoth::hint_for(self.config().as_ref(), &eps, &tools, kind, id)
     }
 
     fn resolve(

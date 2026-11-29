@@ -99,6 +99,18 @@ async fn config_for(
             tracing::info!("{n}");
         }
     }
+    // Local Engines (D156 phase 6): through the local Sothoth this host runs (never saved).
+    if !router_mode && !base.demo_mode {
+        for n in orca_core::local_sothoth::apply(
+            &mut manager,
+            &orca_core::router_mode::probe_client(),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        {
+            tracing::info!("{n}");
+        }
+    }
     let overlay = ProfileOverlay::of(&manager);
     let mut config = manager.config.clone();
     config.demo_mode = base.demo_mode;
@@ -237,6 +249,33 @@ pub struct DesktopLink {
 }
 
 static DESKTOP_LINK: Mutex<Option<DesktopLink>> = Mutex::new(None);
+
+/// The machine a web host started before its primary session's config was made (so the local
+/// Sothoth can route that session too); [`run_with`] gives it to the web server.
+static EARLY_MACHINE: Mutex<Option<orca_webui::server::MachineFn>> = Mutex::new(None);
+
+/// Whether this web host runs the machine (and so the local Sothoth): every host but the
+/// desktop window's own (the app spawns it) and `--hostui-no-machine`.
+pub fn hosts_machine() -> bool {
+    cfg!(all(feature = "bridge", feature = "router"))
+        && DESKTOP_LINK.lock().unwrap().is_none()
+        && !std::env::args().any(|a| a == "--hostui-no-machine")
+}
+
+/// Start this web host's machine now (before the primary session's config is made), when it
+/// runs one; [`run_with`] then uses it.
+pub fn spawn_machine_early() {
+    #[cfg(all(feature = "bridge", feature = "router"))]
+    if hosts_machine() {
+        let mut g = EARLY_MACHINE.lock().unwrap();
+        if g.is_none() {
+            *g = Some(crate::machine::spawn(
+                orca_core::config::default_config_dir(),
+                crate::machine::desktop_config,
+            ));
+        }
+    }
+}
 
 /// Set by the desktop app before it runs the host: the next [`run`] serves its window.
 pub fn set_desktop_link(link: DesktopLink) {
@@ -440,10 +479,12 @@ pub async fn run_with(
     // --hostui-machine flag is still accepted (it is the default now).
     #[cfg(all(feature = "bridge", feature = "router"))]
     if options.desktop.is_none() && !std::env::args().any(|a| a == "--hostui-no-machine") {
-        options.machine = Some(crate::machine::spawn(
-            orca_core::config::default_config_dir(),
-            crate::machine::desktop_config,
-        ));
+        options.machine = Some(EARLY_MACHINE.lock().unwrap().take().unwrap_or_else(|| {
+            crate::machine::spawn(
+                orca_core::config::default_config_dir(),
+                crate::machine::desktop_config,
+            )
+        }));
     }
     let mut server = match WebUiServer::start(options, primary.clone()).await {
         Ok(s) => s,

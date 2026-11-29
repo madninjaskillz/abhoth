@@ -956,6 +956,118 @@ fn image_endpoint(config_json: &Value) -> Option<(Endpoint, Option<String>, bool
     Some((e, key, enabled))
 }
 
+// ── edits written back to the old keys (D156 section 3) ─────────────────────────────────────
+
+/// What a save did to an endpoint's key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyChange {
+    Kept,
+    Set(String),
+    Removed,
+}
+
+/// The endpoint config.json's LLM server setting is a copy of (the one migrated from it).
+pub fn llm_mirror(eps: &Endpoints) -> Option<&str> {
+    ["llm-server", "anthropic"]
+        .into_iter()
+        .find(|id| eps.endpoints.get(*id).is_some_and(|e| e.kind == "llm"))
+}
+
+/// The endpoint config.json's `imageGen` is a copy of: the default image engine when it speaks
+/// OpenAI's images API, else `image-server` (the one migrated from it).
+pub fn image_mirror<'a>(eps: &'a Endpoints, tools: &'a Tools) -> Option<&'a str> {
+    let ok = |id: &str| {
+        eps.endpoints
+            .get(id)
+            .is_some_and(|e| e.kind == "image" && e.api == "openai-images")
+    };
+    tools
+        .defaults
+        .get("image")
+        .map(String::as_str)
+        .filter(|id| ok(id))
+        .or_else(|| ok("image-server").then_some("image-server"))
+}
+
+/// Mirror an edit of the LLM server or image engine into config.json's old keys
+/// (`lmStudio.*`, `imageGen.*`), so an older version sees the change (D156 section 3: "the old
+/// keys stay, kept as a copy"). `id` was saved as `e` (`None`: removed). In router mode the LLM
+/// server is the one kept for switching back (`lmStudio.serverMode`). Returns whether anything
+/// changed. Keys are written only when typed (a stored key is never read back into it).
+pub fn write_back(
+    cfg: &mut orca_core::config::OrcaConfig,
+    eps: &Endpoints,
+    tools: &Tools,
+    id: &str,
+    e: Option<&Endpoint>,
+    key: &KeyChange,
+) -> bool {
+    let before = serde_json::to_value(&*cfg).ok();
+    if let Some(e) = e.filter(|_| llm_mirror(eps) == Some(id)) {
+        let lm = &mut cfg.lm_studio;
+        let url = openai_base(e);
+        let router = lm.is_router();
+        let key_now = |old: &str| match key {
+            KeyChange::Kept => old.to_string(),
+            KeyChange::Set(k) => k.clone(),
+            KeyChange::Removed => String::new(),
+        };
+        if router {
+            let s = lm.server_mode.get_or_insert_with(Default::default);
+            s.base_url = url;
+            s.api_key = key_now(&s.api_key);
+            if !e.models.is_empty() {
+                s.models = e.models.clone();
+            }
+        } else {
+            lm.base_url = url;
+            lm.api_key = key_now(&lm.api_key);
+            if !e.models.is_empty() {
+                lm.models = e.models.clone();
+            }
+        }
+    }
+    let image = image_mirror(eps, tools) == Some(id) || (e.is_none() && id == "image-server");
+    if image {
+        let ig = &mut cfg.image_gen;
+        match e {
+            Some(e) => {
+                ig.base_url = e.url.trim_end_matches('/').to_string();
+                ig.model = e.models.first().cloned();
+                if let Some(t) = e.timeout_seconds {
+                    ig.timeout_seconds = t.min(i32::MAX as u64) as i32;
+                }
+                match key {
+                    KeyChange::Kept => {}
+                    KeyChange::Set(k) => ig.api_key = k.clone(),
+                    KeyChange::Removed => ig.api_key = "none".into(),
+                }
+                ig.enabled = tools.exposed.get(id).copied().unwrap_or(false);
+                if e.uncensored_model.is_some() {
+                    cfg.agent.uncensored.image_model = e.uncensored_model.clone();
+                }
+            }
+            None => ig.enabled = false,
+        }
+    }
+    serde_json::to_value(&*cfg).ok() != before
+}
+
+/// After a Tools change: `imageGen.enabled` follows Expose as tool on its engine.
+pub fn write_back_tools(
+    cfg: &mut orca_core::config::OrcaConfig,
+    eps: &Endpoints,
+    tools: &Tools,
+) -> bool {
+    let Some(id) = image_mirror(eps, tools) else {
+        return false;
+    };
+    let on = tools.exposed.get(id).copied().unwrap_or(false);
+    let changed = cfg.image_gen.enabled != on;
+    cfg.image_gen.enabled = on;
+    changed
+}
+
 #[cfg(test)]
 #[path = "local_engines_tests.rs"]
 mod tests;

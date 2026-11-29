@@ -659,3 +659,115 @@ fn a_folder_from_before_runs_only_the_new_steps_and_a_default_image_server_is_sk
     c2["imageGen"] = json!(null);
     assert!(migrate(&c2, &mut eps2, &mut Tools::default(), |_, _| None).is_empty());
 }
+
+/// The real-shaped 0.16 config.json through the migration, then edits on Local Engines: the
+/// old keys follow (D156 section 3), so an older version reading config.json sees the change,
+/// and a key is written only when typed.
+#[test]
+fn local_engines_edits_are_mirrored_into_the_old_config_keys() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("config.json"), old_config().to_string()).unwrap();
+    let mut m = orca_core::config::ConfigManager::new(Some(d.path()));
+    m.load().unwrap();
+    let mut eps = Endpoints::default();
+    let mut tools = Tools::default();
+    migrate(&old_config(), &mut eps, &mut tools, |id, k| {
+        k.map(|_| format!("secret:{id}"))
+    });
+
+    // the LLM server moves and gets a key
+    let mut e = eps.endpoints["llm-server"].clone();
+    e.url = "http://gpu-host.lan:8000/v1".into();
+    e.models = vec!["model-b".into()];
+    eps.endpoints.insert("llm-server".into(), e.clone());
+    let key = KeyChange::Set("placeholder-new-key".into());
+    assert!(write_back(
+        &mut m.config,
+        &eps,
+        &tools,
+        "llm-server",
+        Some(&e),
+        &key
+    ));
+    // the image engine gets a new URL, model and timeout
+    let mut img = eps.endpoints["image-server"].clone();
+    img.url = "http://image-host.lan:7861/v1/".into();
+    img.models = vec!["image-model-2".into()];
+    img.timeout_seconds = Some(120);
+    eps.endpoints.insert("image-server".into(), img.clone());
+    assert!(write_back(
+        &mut m.config,
+        &eps,
+        &tools,
+        "image-server",
+        Some(&img),
+        &KeyChange::Kept
+    ));
+    // an engine that is neither: nothing changes
+    let or = eps.endpoints["openrouter"].clone();
+    assert!(!write_back(
+        &mut m.config,
+        &eps,
+        &tools,
+        "openrouter",
+        Some(&or),
+        &KeyChange::Kept
+    ));
+    m.save().unwrap();
+
+    // what an older version reads
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(v["lmStudio"]["baseUrl"], "http://gpu-host.lan:8000/v1");
+    assert_eq!(v["lmStudio"]["apiKey"], "placeholder-new-key");
+    assert_eq!(v["lmStudio"]["models"], json!(["model-b"]));
+    assert!(
+        v["lmStudio"].get("connection").is_none_or(Value::is_null),
+        "Local Engines is saved blank: {v}"
+    );
+    assert_eq!(v["imageGen"]["baseUrl"], "http://image-host.lan:7861/v1");
+    assert_eq!(v["imageGen"]["model"], "image-model-2");
+    assert_eq!(v["imageGen"]["timeoutSeconds"], 120);
+    assert_eq!(v["imageGen"]["apiKey"], "none", "kept");
+    assert_eq!(v["imageGen"]["enabled"], true);
+    // the rest is untouched
+    assert_eq!(v["providers"]["OpenRouter"]["apiKey"], "placeholder-or-key");
+
+    // Expose as tool off: imageGen follows; the engine removed: off too
+    tools.exposed.insert("image-server".into(), false);
+    assert!(write_back_tools(&mut m.config, &eps, &tools));
+    assert!(!m.config.image_gen.enabled);
+    m.config.image_gen.enabled = true;
+    eps.endpoints.remove("image-server");
+    assert!(write_back(
+        &mut m.config,
+        &eps,
+        &tools,
+        "image-server",
+        None,
+        &KeyChange::Kept
+    ));
+    assert!(!m.config.image_gen.enabled);
+
+    // in router mode the LLM server is the one kept for switching back
+    m.config.lm_studio.connection = Some("router".into());
+    m.config.lm_studio.base_url = "http://router.example:8010/v1".into();
+    let mut e2 = e.clone();
+    e2.url = "http://gpu-host.lan:9000/v1".into();
+    eps.endpoints.insert("llm-server".into(), e2.clone());
+    assert!(write_back(
+        &mut m.config,
+        &eps,
+        &tools,
+        "llm-server",
+        Some(&e2),
+        &KeyChange::Removed
+    ));
+    assert_eq!(m.config.lm_studio.base_url, "http://router.example:8010/v1");
+    let s = m.config.lm_studio.server_mode.as_ref().unwrap();
+    assert_eq!(
+        (s.base_url.as_str(), s.api_key.as_str()),
+        ("http://gpu-host.lan:9000/v1", "")
+    );
+}

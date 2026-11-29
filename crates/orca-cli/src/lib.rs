@@ -19,6 +19,8 @@ pub mod input_preprocessor;
 #[cfg(all(feature = "bridge", feature = "router"))]
 pub mod local_engines;
 #[cfg(all(feature = "bridge", feature = "router"))]
+pub mod local_sothoth;
+#[cfg(all(feature = "bridge", feature = "router"))]
 pub mod machine;
 pub mod model_discovery;
 pub mod openapi_tools;
@@ -823,6 +825,30 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
         let notices =
             orca_core::router_mode::apply(&mut manager, &orca_core::router_mode::probe_client())
                 .await;
+        profile_notices.extend(notices);
+    }
+    // Local Engines on a web host or the desktop app (D156 phase 6): the local Sothoth routes
+    // this PC's inventory, as router mode on its loopback URL (never saved). The host's
+    // machine starts it; a web host starts its machine now so the first session gets it.
+    #[cfg(all(feature = "bridge", feature = "router"))]
+    if hostui_args.is_some() && !router_mode && !args.demo_mode {
+        hostui::spawn_machine_early();
+        let wait = if std::env::args().any(|a| a == "--hostui-no-machine") {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_secs(15)
+        };
+        let notices = orca_core::local_sothoth::apply(
+            &mut manager,
+            &orca_core::router_mode::probe_client(),
+            wait,
+        )
+        .await;
+        if orca_core::local_sothoth::get().is_none() && !wait.is_zero() {
+            tracing::warn!(
+                "local sothoth: not running yet; this session talks to the LLM server directly"
+            );
+        }
         profile_notices.extend(notices);
     }
     let mut config = manager.config.clone();
