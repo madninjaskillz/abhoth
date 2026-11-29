@@ -735,41 +735,6 @@ pub(crate) fn open_browser(url: &str) -> bool {
     cmd.spawn().is_ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn ev(kind: &str, data: serde_json::Value) -> LiveEvent {
-        LiveEvent {
-            seq: 1,
-            kind: kind.into(),
-            at: String::new(),
-            data,
-        }
-    }
-
-    #[test]
-    fn activity_lines() {
-        let l = activity_line(&ev(
-            types::USER,
-            json!({"text": "fix\nit", "source": "web"}),
-        ))
-        .unwrap();
-        assert!(l.ends_with("prompt (web): fix it"), "{l}");
-        let l = activity_line(&ev(
-            types::TURN_END,
-            json!({"elapsedMs": 1500, "tokens": 1234, "outcome": "done"}),
-        ))
-        .unwrap();
-        assert!(l.ends_with("turn done in 1.5s · 1,234 tokens"), "{l}");
-        assert!(
-            activity_line(&ev(types::NOTICE, json!({"level": "warning", "text": "x"}))).is_none()
-        );
-        assert!(activity_line(&ev(types::ASSISTANT_DELTA, json!({"text": "x"}))).is_none());
-    }
-}
-
 /// How the desktop app syncs its sessions (D160): named after this machine; the hub is found
 /// from the router the app is connected to (its `keyUrl`, the web UI that issues its keys).
 fn sync_options(
@@ -812,5 +777,40 @@ fn sync_options(
                 }
             })
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(kind: &str, data: serde_json::Value) -> LiveEvent {
+        LiveEvent {
+            seq: 1,
+            kind: kind.into(),
+            at: String::new(),
+            data,
+        }
+    }
+
+    #[test]
+    fn activity_lines() {
+        let l = activity_line(&ev(
+            types::USER,
+            json!({"text": "fix\nit", "source": "web"}),
+        ))
+        .unwrap();
+        assert!(l.ends_with("prompt (web): fix it"), "{l}");
+        let l = activity_line(&ev(
+            types::TURN_END,
+            json!({"elapsedMs": 1500, "tokens": 1234, "outcome": "done"}),
+        ))
+        .unwrap();
+        assert!(l.ends_with("turn done in 1.5s · 1,234 tokens"), "{l}");
+        assert!(
+            activity_line(&ev(types::NOTICE, json!({"level": "warning", "text": "x"}))).is_none()
+        );
+        assert!(activity_line(&ev(types::ASSISTANT_DELTA, json!({"text": "x"}))).is_none());
     }
 }

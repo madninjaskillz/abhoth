@@ -354,6 +354,7 @@ impl SyncClient {
             hub.replacen("https://", "wss://", 1)
                 .replacen("http://", "ws://", 1)
         );
+        let tls = ws_url.starts_with("wss://");
         let mut req = ws_url
             .into_client_request()
             .map_err(|e| LinkError::Other(e.to_string()))?;
@@ -365,7 +366,7 @@ impl SyncClient {
         );
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(crate::synced::MAX_LINK_MESSAGE));
-        let connector = if ws_url.starts_with("wss://") {
+        let connector = if tls {
             Some(tokio_tungstenite::Connector::Rustls(
                 tls_config().map_err(LinkError::Other)?,
             ))

@@ -922,8 +922,14 @@ mod tests {
         );
         let p = s.pending(1);
         assert_eq!(p.len(), 2);
-        assert!(p.iter().any(|i| i.kind == "question" && i.title == "openorca asks a question"));
-        assert!(p.iter().any(|i| i.kind == "permission" && i.title == "openorca wants to run bash"));
+        assert!(
+            p.iter()
+                .any(|i| i.kind == "question" && i.title == "openorca asks a question")
+        );
+        assert!(
+            p.iter()
+                .any(|i| i.kind == "permission" && i.title == "openorca wants to run bash")
+        );
         assert!(
             !p.iter().any(|i| i.title.contains("Which")),
             "no session content"

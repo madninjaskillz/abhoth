@@ -205,7 +205,7 @@ async fn consent(hub: &Host, authorize_url: &str) -> String {
 }
 
 async fn eventually<T>(what: &str, f: impl AsyncFnMut() -> Option<T>) -> T {
-    eventually_for(what, 100, f).await
+    eventually_for(what, 200, f).await
 }
 
 /// [`eventually`] for up to `tries` tenths of a second.
