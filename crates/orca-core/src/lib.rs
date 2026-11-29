@@ -11,6 +11,7 @@ pub mod engine_prefs;
 pub mod engines;
 pub mod hooks;
 pub mod live;
+pub mod local_sothoth;
 pub mod logging;
 pub mod media_route;
 pub mod names;

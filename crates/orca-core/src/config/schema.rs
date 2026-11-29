@@ -563,19 +563,19 @@ static ALL: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             CONNECTION_KEY,
             "Connection",
             T::Text,
-            "What the Base URL is: \"router\" (an Abhoth router: it supplies the models and their context window, vision and tools) or \"server\" (an OpenAI-compatible server set up here: LM Studio, llama.cpp, vLLM…).",
+            "\"router\": a Sothoth Router (the Base URL) supplies the models and their context window, vision and tools. \"local\" (Local Engines; stored blank, so older versions read it as their OpenAI-compatible server): this PC's engines, Cloud providers and unmanaged URLs, routed by the local Sothoth inside the app (the LLM server below is one of them). \"server\" is the older name for \"local\".",
             |c| V::text(&c.lm_studio.connection),
             |c, v| {
                 c.lm_studio.set_connection(
                     blank_to_none(v)
                         .map(|s| s.to_ascii_lowercase())
-                        .filter(|s| s != "server"),
+                        .filter(|s| s != "server" && s != "local"),
                 );
             },
         )
         .not_live()
-        .choices(&["server", "router"])
-        .blank("server", None),
+        .choices(&["local", "server", "router"])
+        .blank("local", None),
         SettingDef::new(
             LLM_SERVER,
             "lmStudio.baseUrl",
@@ -1696,8 +1696,8 @@ mod tests {
         let models = all.iter().find(|s| s["key"] == "lmStudio.models").unwrap();
         assert_eq!(models["routerMode"], json!("router"));
         let conn = all.iter().find(|s| s["key"] == CONNECTION_KEY).unwrap();
-        assert_eq!(conn["choices"], json!(["server", "router"]));
-        assert_eq!(conn["display"], json!("(server)"));
+        assert_eq!(conn["choices"], json!(["local", "server", "router"]));
+        assert_eq!(conn["display"], json!("(local)"));
     }
 
     #[test]
@@ -1724,8 +1724,14 @@ mod tests {
             None,
         );
         assert!(!bad.ok);
-        assert!(bad.error.unwrap().contains("server, router"));
-        // "server" (or blank) is the default and is not written to config.json.
+        assert!(bad.error.unwrap().contains("local, server, router"));
+        // "local" (Local Engines), "server" (its older name) or blank is the default, and is
+        // not written to config.json: older versions read the blank as their server mode.
+        for v in ["local", "Local"] {
+            let mut c = config.clone();
+            assert!(apply(&mut c, CONNECTION_KEY, Some(&json!(v)), false, None).ok);
+            assert_eq!(c.lm_studio.connection, None);
+        }
         assert!(
             apply(
                 &mut config,

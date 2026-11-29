@@ -11,6 +11,12 @@
 //!
 //! The host registers its [`LocalMedia`] once at start ([`set_local`]); without one (a test, a
 //! host without a machine folder) Local Engines mode offers no media tools.
+//!
+//! When the host runs the **local Sothoth** ([`crate::local_sothoth`], D156 phase 6), Local
+//! Engines mode goes through it like router mode does: its media routes speak every API the
+//! engines do (ComfyUI workflows, Wyoming, synth, Stable Audio, OpenAI's), fail over and say who
+//! served. The user's `local:<id>` choice, or else the kind's default engine, is sent as its
+//! `x-abhoth-prefer` ([`LocalMedia::hint`]).
 
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -53,6 +59,11 @@ pub trait LocalMedia: Send + Sync {
     /// The engine for `kind` (the one serving `model` when named, else the user's choice,
     /// else the kind's default); `Err` says why there is none.
     fn resolve(&self, kind: &str, model: Option<&str>) -> Result<LocalEngine, String>;
+    /// The local Sothoth's `x-abhoth-prefer` for a Local Engine: `id` (a `local:<id>` choice),
+    /// or with `None` the kind's default engine. `None` when there is nothing to prefer.
+    fn hint(&self, _kind: &str, _id: Option<&str>) -> Option<String> {
+        None
+    }
 }
 
 fn slot() -> &'static RwLock<Option<Arc<dyn LocalMedia>>> {
@@ -119,23 +130,40 @@ pub async fn refresh_router_kinds(base: &str, key: &str, http: &reqwest::Client)
 /// Whether the media tool for `kind` is offered: through a router when it listed an engine of
 /// that kind, else when a Local Engine of that kind is exposed as a tool.
 pub fn available(lm: &LmStudioConfig, kind: &str) -> bool {
+    let exposed = || local().is_some_and(|l| l.available(kind));
     if lm.is_router() {
-        return router_kinds()
+        let listed = router_kinds()
             .read()
             .unwrap()
             .get(&base_key(&lm.base_url))
             .is_some_and(|(k, _)| k.iter().any(|x| x == kind));
+        // the local Sothoth routes what Local Engines expose (its list may not be asked yet)
+        return listed || (crate::local_sothoth::is_local_base(&lm.base_url) && exposed());
     }
-    local().is_some_and(|l| l.available(kind))
+    exposed()
+}
+
+/// The local Sothoth's preference for `kind`: the user's router-style hint as it is, a
+/// `local:<id>` choice as the local Sothoth names that engine, else the kind's default engine.
+pub fn prefer_for(kind: &str) -> Option<String> {
+    match crate::engine_prefs::raw(kind) {
+        Some(v) => match v.strip_prefix(crate::engine_prefs::LOCAL_PREFIX) {
+            Some(id) => local()?.hint(kind, Some(id)),
+            None => Some(v),
+        },
+        None => local()?.hint(kind, None),
+    }
 }
 
 /// Where a call goes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
-    /// The Sothoth Router: its OpenAI base URL (`…/v1`) and key; send the preference.
+    /// The Sothoth Router: its OpenAI base URL (`…/v1`) and key; send the preference
+    /// (`prefer`, worked out for the local Sothoth; else the user's own, as it is stored).
     Router {
         base: String,
         key: String,
+        prefer: Option<String>,
     },
     Local(LocalEngine),
 }
@@ -143,9 +171,24 @@ pub enum Target {
 /// The target for `kind` under this connection.
 pub fn target(lm: &LmStudioConfig, kind: &str, model: Option<&str>) -> Result<Target, String> {
     if lm.is_router() {
+        let base = lm.base_url.trim().trim_end_matches('/').to_string();
+        let prefer = if crate::local_sothoth::is_local_base(&base) {
+            prefer_for(kind)
+        } else {
+            None
+        };
         return Ok(Target::Router {
-            base: lm.base_url.trim().trim_end_matches('/').to_string(),
+            base,
             key: lm.resolve_api_key(),
+            prefer,
+        });
+    }
+    // Local Engines through the local Sothoth, when the host runs one
+    if let Some(e) = crate::local_sothoth::get() {
+        return Ok(Target::Router {
+            base: e.base.trim_end_matches('/').to_string(),
+            key: e.key,
+            prefer: prefer_for(kind),
         });
     }
     match local() {
@@ -206,7 +249,8 @@ mod tests {
             target(&router, "tts", None).unwrap(),
             Target::Router {
                 base: "http://router.example:8080/v1".into(),
-                key: "placeholder".into()
+                key: "placeholder".into(),
+                prefer: None,
             }
         );
         let local_cfg = LmStudioConfig::default();
