@@ -24,10 +24,11 @@ use std::time::{Duration, Instant};
 use crate::config::LmStudioConfig;
 
 /// The media tools, by kind (the kinds are [`crate::engine_prefs::kinds`]).
-pub const TOOLS: [(&str, &str); 3] = [
+pub const TOOLS: [(&str, &str); 4] = [
     ("speak", crate::engine_prefs::kinds::TTS),
     ("transcribe", crate::engine_prefs::kinds::STT),
     ("make_music", crate::engine_prefs::kinds::MUSIC),
+    ("make_video", crate::engine_prefs::kinds::VIDEO),
 ];
 
 /// The kind a media tool works with.

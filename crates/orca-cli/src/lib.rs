@@ -150,7 +150,7 @@ pub fn build_registry_scoped(
         ))),
         &config.lm_studio,
     ));
-    // speak, transcribe, make_music (D156): the router's media routes or the Local Engines
+    // speak, transcribe, make_music, make_video (D156): the router's media routes or the Local Engines
     #[cfg(feature = "image")]
     r.register_all(orca_tools_image::media::tools(&config.lm_studio));
     r.register_all(orca_tools_utility::interactive_tools(Some(asker)));

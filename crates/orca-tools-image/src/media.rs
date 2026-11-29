@@ -1,4 +1,4 @@
-//! `speak`, `transcribe` and `make_music` (D156 section 3.4): one tool per kind, sent through
+//! `speak`, `transcribe`, `make_music` and `make_video` (D156 section 3.4): one tool per kind, sent through
 //! the Sothoth Router's media routes (with the user's engine preference, `engine_prefs`) or to
 //! the kind's Local Engine (`orca_core::media_route`). No tool parameter picks the engine: the
 //! user's preference does, and `model` picks the engine serving that model.
@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 /// How long a call may take when the engine does not say (music runs for minutes).
 const SPEECH_TIMEOUT: u64 = 300;
 const MUSIC_TIMEOUT: u64 = 3600;
+/// A video waits for a free ComfyUI and renders for minutes.
+const VIDEO_TIMEOUT: u64 = 5400;
 
 fn opt_str<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
     args.get(name)
@@ -49,6 +51,13 @@ pub fn default_audio_dir() -> PathBuf {
     orca_core::config::manager::user_profile()
         .join(".openorca")
         .join("audio")
+}
+
+/// Where videos go when the call names no path: `<home>/.openorca/video`.
+pub fn default_video_dir() -> PathBuf {
+    orca_core::config::manager::user_profile()
+        .join(".openorca")
+        .join("video")
 }
 
 fn save(shown: &str, full: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -495,11 +504,130 @@ impl Tool for MakeMusicTool {
     }
 }
 
+// ── make_video ──
+
+pub struct MakeVideoTool {
+    pub lm: LmStudioConfig,
+}
+
+/// The MP4 out of a `/video/generations` answer (`data[0].b64_json`).
+pub fn video_bytes(body: &[u8]) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| format!("The video engine did not answer with JSON: {e}"))?;
+    let b64 = v
+        .pointer("/data/0/b64_json")
+        .and_then(Value::as_str)
+        .ok_or("The video engine's answer has no video in it.")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("The video engine's answer is not valid base64: {e}"))
+}
+
+#[async_trait::async_trait]
+impl Tool for MakeVideoTool {
+    fn name(&self) -> &str {
+        "make_video"
+    }
+    fn description(&self) -> &str {
+        "Generate a short video clip (no sound) from a text description with the user's video engine. Saves an MP4 and returns its path. It can take several minutes."
+    }
+    fn risk_level(&self) -> ToolRiskLevel {
+        ToolRiskLevel::Moderate
+    }
+    fn parameter_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "What happens in the clip: subject, action, camera and style, e.g. 'a red fox running through snow, slow motion, cinematic'"},
+                "seconds": {"type": "integer", "description": "Length in seconds (1 to 10). Omit for 5."},
+                "size": {"type": "string", "description": "Shape as WIDTHxHEIGHT (e.g. 1280x720 for landscape, 720x1280 for portrait). The engine picks its nearest size. Omit for landscape."},
+                "negative": {"type": "string", "description": "What to avoid (e.g. 'text, watermark')."},
+                "model": {"type": "string", "description": MODEL},
+                "save_path": {"type": "string", "description": "Full absolute file path to save to (e.g. C:/projects/site/assets/intro.mp4). Omit to save in a default folder unrelated to your project."}
+            },
+            "required": ["prompt"]
+        })
+    }
+    fn render_hints(&self) -> Option<ToolRenderHints> {
+        Some(ToolRenderHints {
+            emoji: "\u{1f3ac}",
+            short_description: "Make video",
+            summary_arg_keys: &["prompt"],
+            aliases: &[],
+        })
+    }
+    async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let prompt = match required_str(args, "prompt") {
+            Ok(p) => p,
+            Err(e) => return ToolResult::error(e),
+        };
+        let kind = engine_prefs::kinds::VIDEO;
+        let target = match media_route::target(&self.lm, kind, opt_str(args, "model")) {
+            Ok(t) => t,
+            Err(e) => return ToolResult::error(e),
+        };
+        if let Target::Local(e) = &target {
+            return ToolResult::error(format!(
+                "The video engine `{}` speaks {}, which goes through the local Sothoth (it builds the video workflow), and the local Sothoth is not running here. It runs with the app and the web UI in Local Engines mode; or use a Sothoth Router.",
+                e.id, e.api
+            ));
+        }
+        let mut body = json!({"prompt": prompt});
+        if let Some(n) = args.get("seconds").and_then(Value::as_u64) {
+            body["seconds"] = json!(n.clamp(1, 10));
+        }
+        for k in ["size", "negative", "model"] {
+            if let Some(v) = opt_str(args, k) {
+                body[k] = json!(v);
+            }
+        }
+        let c = match call(
+            &target,
+            kind,
+            "/video/generations",
+            "/video/generations",
+            VIDEO_TIMEOUT,
+        ) {
+            Ok(c) => c,
+            Err(e) => return ToolResult::error(e),
+        };
+        let (bytes, _, served) = match send(
+            Call {
+                rb: c.rb.json(&body),
+                local: c.local,
+            },
+            "video",
+        )
+        .await
+        {
+            Ok(x) => x,
+            Err(e) => return ToolResult::error(e),
+        };
+        let mp4 = match video_bytes(&bytes) {
+            Ok(b) => b,
+            Err(e) => return ToolResult::error(e),
+        };
+        let out = match opt_str(args, "save_path") {
+            Some(p) => p.to_string(),
+            None => default_video_dir()
+                .join(format!("{}_{}.mp4", stamp(), slug(prompt)))
+                .display()
+                .to_string(),
+        };
+        if let Err(e) = save(&out, &ctx.full_path(&out), &mp4) {
+            return ToolResult::error(e.replace("save audio", "save the video"));
+        }
+        finish(format!("Video saved: {out}\nPrompt: {prompt}"), served)
+    }
+}
+
 /// The media tools for a connection.
 pub fn tools(lm: &LmStudioConfig) -> Vec<std::sync::Arc<dyn Tool>> {
     vec![
         std::sync::Arc::new(SpeakTool { lm: lm.clone() }),
         std::sync::Arc::new(TranscribeTool { lm: lm.clone() }),
         std::sync::Arc::new(MakeMusicTool { lm: lm.clone() }),
+        std::sync::Arc::new(MakeVideoTool { lm: lm.clone() }),
     ]
 }

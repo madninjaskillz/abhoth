@@ -270,6 +270,7 @@ pub fn media_kind(tool: &str) -> Option<&'static str> {
         "speak" => Some("tts"),
         "transcribe" => Some("stt"),
         "make_music" => Some("music"),
+        "make_video" => Some("video"),
         _ => None,
     }
 }

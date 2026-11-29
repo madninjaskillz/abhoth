@@ -16,7 +16,7 @@ pub use edit_local::{CropImageTool, ResizeImageTool};
 pub use generate::{
     EditImageTool, GenerateImageTool, SharedUncensored, active_image_model, resolve_image_model,
 };
-pub use media::{MakeMusicTool, SpeakTool, TranscribeTool};
+pub use media::{MakeMusicTool, MakeVideoTool, SpeakTool, TranscribeTool};
 
 /// The image tools, in the C# registration order.
 /// `lm`: the connection (router mode: the router's images route; else the Local Engines

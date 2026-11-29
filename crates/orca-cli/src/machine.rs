@@ -2751,7 +2751,13 @@ impl MachineMedia {
 
 impl orca_core::media_route::LocalMedia for MachineMedia {
     fn available(&self, kind: &str) -> bool {
-        !self.exposed(kind).0.is_empty()
+        let (ids, _, c) = self.exposed(kind);
+        if kind == orca_core::engine_prefs::kinds::VIDEO {
+            // a ComfyUI is not enough: the local Sothoth needs a video recipe to build
+            return !ids.is_empty()
+                && c.is_some_and(|c| orca_router::media::video::default_recipe(&c).is_some());
+        }
+        !ids.is_empty()
     }
 
     fn hint(&self, kind: &str, id: Option<&str>) -> Option<String> {

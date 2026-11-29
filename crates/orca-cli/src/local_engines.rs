@@ -42,6 +42,7 @@ pub fn tool_of(kind: &str) -> Option<&'static str> {
         "tts" => Some("speak"),
         "stt" => Some("transcribe"),
         "music" => Some("make_music"),
+        "video" => Some("make_video"),
         _ => None,
     }
 }
