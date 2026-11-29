@@ -92,6 +92,8 @@ pub struct WebUiOptions {
     /// `--hostui-no-machine`, D156): its page at
     /// /machine.html for the host's admins. The desktop app passes its handler in [`DesktopHooks`].
     pub machine: Option<MachineFn>,
+    /// The Tools tab's catalog, MCP tests and custom tool runs (`None`: an empty catalog).
+    pub tools: Option<Arc<dyn crate::tools::ToolHost>>,
 }
 
 /// Picks a folder with the system dialog, starting in the given one; `None` when cancelled.
@@ -160,6 +162,7 @@ impl WebUiOptions {
             glance: None,
             desktop: None,
             machine: None,
+            tools: None,
         }
     }
 }
@@ -531,6 +534,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(crate::git::github_user_endpoints::routes())
         .merge(crate::settings::routes())
         .merge(crate::overrides_api::routes())
+        .merge(crate::tools::routes())
         .merge(crate::connection::routes())
         .merge(crate::engine_choices::routes())
         .merge(crate::files::attachments::routes())

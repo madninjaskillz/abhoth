@@ -150,7 +150,7 @@ pub struct ProjectManager {
     pub profiles: EngineChoiceStore,
     /// Each project's agent mode; none = its profile's own.
     pub modes: EngineChoiceStore,
-    /// Each project's overridden settings (D157).
+    /// Each project's overridden settings (D157), and registered values such as its tool set.
     pub overrides: OverrideStore,
     /// The GitHub sign-in (the "Clone from GitHub" wizard), whose access token projects linked
     /// to it use (unset: not set up).
@@ -424,6 +424,9 @@ impl ProjectManager {
             let applied = self.overrides.get(&info.id).applied();
             if !applied.is_empty() {
                 session.set_overrides(applied);
+            }
+            if let Some(set) = crate::tools::project_tool_set(&self.overrides, &info.id) {
+                session.set_project_tool_set(Some(&set));
             }
         }
         let bus = session.bus();

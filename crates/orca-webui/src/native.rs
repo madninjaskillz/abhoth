@@ -258,6 +258,10 @@ pub type RebuildFn = Arc<
 /// without a model gets a new one once the settings page sets a model (D116).
 pub type ClientFactory = Arc<dyn Fn(&OrcaConfig) -> OpenAiClient + Send + Sync>;
 
+/// Puts the custom tools of a config into a session's registry again (TOOLS.md 3.4), after the
+/// Tools tab changed them.
+pub type ToolSyncFn = Arc<dyn Fn(&mut orca_core::agent::ToolRegistry, &OrcaConfig) + Send + Sync>;
+
 /// What a turn says when no model is configured (D116).
 pub const NO_MODEL_NOTICE: &str = "No model is configured yet. Open Settings, LLM Server: set the Base URL of your model server and its Models, then send the prompt again.";
 
@@ -278,6 +282,8 @@ pub struct NativeOptions {
     pub engines: Option<EngineHost>,
     /// Makes the client again when the session has no model and the settings now name one.
     pub client_factory: Option<ClientFactory>,
+    /// Re-registers custom tools when the Tools tab changes them.
+    pub tool_sync: Option<ToolSyncFn>,
 }
 
 #[derive(Default)]
@@ -373,6 +379,10 @@ struct Shared {
     questions: Option<Arc<QuestionBroker>>,
     rebuild: Option<RebuildFn>,
     client_factory: Option<ClientFactory>,
+    /// The Tools tab changed tool sets or custom tools: read them from config.json before the
+    /// next turn.
+    tools_dirty: AtomicBool,
+    tool_sync: Option<ToolSyncFn>,
     choice: Mutex<Choice>,
     /// The bridge engines (`AttachEngines`): switched from the browser, held while a bridge
     /// turn runs.
@@ -381,6 +391,44 @@ struct Shared {
     /// The conversation's bridge engine and its CLI session (resumed on the next bridge turn).
     engine_ref: Mutex<EngineRef>,
     agents: Option<Arc<dyn AgentHost>>,
+}
+
+/// The Tools tab's settings (tool sets, model assignments, custom tools, the old lists) from
+/// config.json into the session, its custom tools registered again (TOOLS.md).
+fn reload_tools(session: &mut AgentSession, shared: &Shared) {
+    let mut file = ConfigManager::new(shared.config_home.as_deref());
+    if file.load().is_err() {
+        return;
+    }
+    let f = &file.config;
+    let copy = |c: &mut OrcaConfig| {
+        c.tools.sets = f.tools.sets.clone();
+        c.tools.default_set = f.tools.default_set.clone();
+        c.tools.model_sets = f.tools.model_sets.clone();
+        c.tools.custom = f.tools.custom.clone();
+        c.permissions.disabled_tools = f.permissions.disabled_tools.clone();
+        c.permissions.always_approve = f.permissions.always_approve.clone();
+    };
+    copy(&mut session.config);
+    copy(&mut shared.config.lock().unwrap());
+    if let Some(sync) = &shared.tool_sync {
+        sync(&mut session.registry, &session.config);
+    }
+    // A system prompt this session built lists the tools: build it again (a custom one stays).
+    let built = session
+        .messages
+        .first()
+        .filter(|m| m.role == orca_core::client::Role::System)
+        .and_then(|m| {
+            session
+                .prompt_builder
+                .get_prompt_tool_mode(m.content.as_deref())
+        })
+        .is_some();
+    if built {
+        let prompt = session.default_system_prompt();
+        session.set_system_prompt(prompt);
+    }
 }
 
 impl Shared {
@@ -536,6 +584,8 @@ impl AgentLiveSession {
             questions: options.questions,
             rebuild: options.rebuild,
             client_factory: options.client_factory,
+            tools_dirty: AtomicBool::new(false),
+            tool_sync: options.tool_sync,
             choice: Mutex::new(Choice::default()),
             engines: tokio::sync::Mutex::new(engines),
             engine_view,
@@ -610,9 +660,10 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
                     next.prompter = session.prompter.take();
                     next.shared_prompter = session.shared_prompter.take();
                     session = next;
-                    // The engine is the project's, not the profile's.
+                    // The engine is the project's, not the profile's; so is its tool set.
                     session.config.agent.engine = shared.engine_id().to_string();
                     apply_overrides(&mut session.config, &shared.overrides.lock().unwrap());
+                    session.config.project = shared.config.lock().unwrap().project.clone();
                     *shared.config.lock().unwrap() = session.config.clone();
                     *shared.overlay.lock().unwrap() = r.overlay;
                     shared.config_dirty.store(false, Ordering::SeqCst);
@@ -625,6 +676,9 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
         }
         if shared.config_dirty.swap(false, Ordering::SeqCst) {
             session.config = shared.config.lock().unwrap().clone();
+        }
+        if shared.tools_dirty.swap(false, Ordering::SeqCst) {
+            reload_tools(&mut session, &shared);
         }
         // Started without a model (D116): the LLM Server settings apply once a model is set,
         // on this session's settings or in config.json (the settings page without a project).
@@ -1045,6 +1099,16 @@ impl LiveSession for AgentLiveSession {
         c.mode = mode.map(str::to_string);
         c.pending = true;
         engine_result(true, mode.unwrap_or(""), None)
+    }
+
+    fn reload_tools(&self) {
+        self.shared.tools_dirty.store(true, Ordering::SeqCst);
+    }
+
+    fn set_project_tool_set(&self, set: Option<&str>) {
+        self.shared.config.lock().unwrap().project.tool_set =
+            set.filter(|s| !s.is_empty()).map(str::to_string);
+        self.shared.config_dirty.store(true, Ordering::SeqCst);
     }
 
     fn set_preferred_mode(&self, mode: Option<&str>) {

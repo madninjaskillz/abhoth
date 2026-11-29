@@ -188,6 +188,13 @@ pub trait LiveSession: Send + Sync {
     /// set, so a key left out goes back to config.json's value. Never saved to config.json.
     fn set_overrides(&self, _overrides: std::collections::BTreeMap<String, Value>) {}
 
+    /// The Tools tab changed tool sets or custom tools in config.json: take them before the
+    /// next turn (TOOLS.md).
+    fn reload_tools(&self) {}
+
+    /// The project's tool set override (`project.toolSet`; `None`: by the model, TOOLS.md 3.1).
+    fn set_project_tool_set(&self, _set: Option<&str>) {}
+
     async fn get_agent_transcript(&self, _agent_id: &str) -> Option<LiveAgentTranscript> {
         None
     }

@@ -162,6 +162,10 @@ async fn list(State(state): State<Arc<AppState>>, Path(pid): Path<String>) -> Re
 fn apply_to_session(state: &AppState, rt: &ProjectRuntime, pid: &str) {
     let applied: BTreeMap<String, Value> = state.projects.overrides.get(pid).applied();
     rt.session.set_overrides(applied);
+    // A registered value the session needs: the project's tool set (TOOLS.md 3.1).
+    rt.session.set_project_tool_set(
+        crate::tools::project_tool_set(&state.projects.overrides, pid).as_deref(),
+    );
 }
 
 fn audit(state: &AppState, addr: SocketAddr, event: &str, pid: &str, key: &str, ok: bool) {
