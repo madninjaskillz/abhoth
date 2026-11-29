@@ -205,6 +205,47 @@ async fn trigger(n: &Arc<Nyarlathotep>, a: Avatar, body: Value, who: &str) -> Re
     }
     let speak = body["speak"].as_bool().unwrap_or(true);
     let wait = body["wait"].as_bool().unwrap_or(true);
+    let dry = body["dryRun"].as_bool().unwrap_or(false);
+    // `room`: "occupied" (where people are, presence.rs), "own", or an area; or a dry run
+    if let Some(room) = body["room"]
+        .as_str()
+        .map(str::to_string)
+        .or(dry.then(|| "own".to_string()))
+    {
+        n.store.audit(
+            who,
+            &a.id,
+            "trigger",
+            json!({"room": room, "dryRun": dry, "prompt": prompt.chars().take(200).collect::<String>()}),
+        );
+        let n2 = n.clone();
+        let ctx = body.get("context").cloned().unwrap_or(Value::Null);
+        let id = a.id.clone();
+        let who = who.to_string();
+        let job = async move {
+            let room = if speak { room } else { "nowhere".into() };
+            match crate::presence::speak_proactively(
+                &n2,
+                &id,
+                &prompt,
+                ctx,
+                &room,
+                dry || !speak,
+                &format!("trigger: {who}"),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => json!({"error": e}),
+            }
+        };
+        return if wait {
+            json_resp(200, &job.await)
+        } else {
+            tokio::spawn(job);
+            json_resp(202, &json!({"accepted": true}))
+        };
+    }
     n.store.audit(
         who,
         &a.id,
@@ -562,6 +603,25 @@ pub async fn admin(
             }
         }
         (&Method::GET, ["ha"]) => json_resp(200, &ha_pickers(n)),
+        (&Method::GET, ["presence"]) => {
+            let view = n.ha().view();
+            let s = n.store.settings();
+            let all = n.store.list();
+            let rooms = crate::presence::rooms(&view, &s, &all);
+            let occupied: Vec<String> = all
+                .first()
+                .map(|a| {
+                    crate::presence::targets(&view, &s, &all, a, "occupied")
+                        .into_iter()
+                        .map(|r| r.area)
+                        .collect()
+                })
+                .unwrap_or_default();
+            json_resp(
+                200,
+                &json!({"rooms": rooms, "speakNow": occupied, "multiple": s.presence_multiple}),
+            )
+        }
         (&Method::GET, ["engines"]) => json_resp(200, &n.sothoth().models().await),
         (&Method::GET, ["settings"]) => json_resp(200, &json!(n.store.settings())),
         (&Method::PUT, ["settings"]) => {

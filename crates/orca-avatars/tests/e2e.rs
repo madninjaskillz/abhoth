@@ -630,3 +630,204 @@ async fn keep_warm_sends_a_silent_clip_to_named_stt_models() {
         "not again within 5 minutes"
     );
 }
+
+/// The device stream (AVATARS.md 10): speech the avatar is not named in is dropped (no turn, no
+/// audit, no reply); the name anywhere makes a turn whose reply streams back as PCM; the
+/// follow-up window takes the next sentence without the name; while muted nothing is heard.
+#[tokio::test]
+async fn device_stream_name_anywhere_follow_up_and_mute() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as M;
+    let w = world().await;
+    let n = w.n.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let n = n.clone();
+        async move { orca_avatars::listen::upgrade(n, req).await }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    // no key: refused
+    let bad = tokio_tungstenite::connect_async(format!("ws://{addr}/avatars/den/stream")).await;
+    assert!(bad.is_err(), "the avatar's key is needed");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/avatars/den/stream?key={}", w.key))
+            .await
+            .unwrap();
+    ws.send(M::Text(
+        json!({"type": "hello", "rate": 16000, "muted": false})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let speech = |ms: u32, amp: f32| -> Vec<u8> {
+        (0..16 * ms)
+            .flat_map(|i| ((amp * (i as f32 * 0.1178).sin()) as i16).to_le_bytes())
+            .collect()
+    };
+    // read until a turn or `quiet` of nothing; returns (texts, audio bytes, saw turn)
+    async fn read(
+        ws: &mut (impl StreamExt<Item = Result<M, tokio_tungstenite::tungstenite::Error>> + Unpin),
+        quiet: Duration,
+    ) -> (Vec<Value>, usize, bool) {
+        let (mut texts, mut audio) = (Vec::new(), 0);
+        loop {
+            match tokio::time::timeout(quiet, ws.next()).await {
+                Ok(Some(Ok(M::Text(t)))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    let turn = v["type"] == "turn";
+                    texts.push(v);
+                    if turn {
+                        return (texts, audio, true);
+                    }
+                }
+                Ok(Some(Ok(M::Binary(b)))) => audio += b.len(),
+                Ok(Some(Ok(_))) => {}
+                _ => return (texts, audio, false),
+            }
+        }
+    }
+    macro_rules! say {
+        ($text:expr) => {{
+            w.llm.stt_said.lock().unwrap().push_back($text.to_string());
+            ws.send(M::Binary(speech(300, 20.0).into())).await.unwrap();
+            ws.send(M::Binary(speech(1000, 8000.0).into()))
+                .await
+                .unwrap();
+            ws.send(M::Binary(speech(900, 20.0).into())).await.unwrap();
+        }};
+    }
+    // 1. not addressed: dropped
+    say!("I told him about the film");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_millis(1500)).await;
+    assert!(!turn && audio == 0, "{texts:?}");
+    assert_eq!(w.llm.stt_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let audit =
+        w.n.store
+            .audit_rows(Some("den"), 50)
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<String>();
+    assert!(
+        !audit.contains("film") && !audit.contains("stream.turn"),
+        "unaddressed speech is never logged"
+    );
+    // 2. the name anywhere: a turn, the reply streamed back
+    say!("turn on the lights please Den");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_secs(5)).await;
+    assert!(turn, "{texts:?}");
+    assert!(audio > 0, "the reply's PCM");
+    assert!(texts.iter().any(|v| v["type"] == "audio-start"));
+    assert!(texts.iter().any(|v| v["state"] == "thinking"));
+    // 3. the follow-up window: no name needed
+    let (texts, _, _) = read(&mut ws, Duration::from_millis(300)).await;
+    assert!(texts.iter().any(|v| v["state"] == "followup"), "{texts:?}");
+    say!("and the kitchen too");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_secs(5)).await;
+    assert!(turn && audio > 0, "{texts:?}");
+    // 4. muted: nothing reaches the STT
+    let before = w.llm.stt_calls.load(std::sync::atomic::Ordering::SeqCst);
+    ws.send(M::Text(
+        json!({"type": "mute", "muted": true}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    say!("Den are you there");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_millis(1500)).await;
+    assert!(!turn && audio == 0);
+    assert!(texts.iter().any(|v| v["state"] == "muted"), "{texts:?}");
+    assert_eq!(
+        w.llm.stt_calls.load(std::sync::atomic::Ordering::SeqCst),
+        before
+    );
+    w.llm.stt_said.lock().unwrap().clear();
+}
+
+/// Proactive speech (presence.rs): `room: "occupied"` speaks where people are (the kitchen's
+/// person sensor, not its dog sensor) on that room's speaker; a dry run works it all out and
+/// says nothing; with nobody about it is the avatar's own room.
+#[tokio::test]
+async fn trigger_speaks_where_people_are_and_dry_runs_say_nothing() {
+    let w = world().await;
+    let trig = |b: Value| {
+        let n = w.n.clone();
+        let key = w.key.clone();
+        async move {
+            let (s, b) = body(
+                http::public(
+                    &n,
+                    &Method::POST,
+                    "/avatars/den/trigger",
+                    &auth(&key),
+                    Bytes::from(b.to_string()),
+                    "ha",
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(s, 200, "{b}");
+            serde_json::from_str::<Value>(&b).unwrap()
+        }
+    };
+    // nobody about (the dog does not count): the den
+    let v = trig(
+        json!({"prompt": "The washing machine has finished.", "room": "occupied", "dryRun": true}),
+    )
+    .await;
+    assert_eq!(v["rooms"][0]["area"], "den", "{v}");
+    assert_eq!(v["rooms"][0]["dryRun"], true);
+    assert!(
+        w.ha.calls()
+            .iter()
+            .all(|c| c["service"] != "announce" && c["service"] != "play_media"),
+        "a dry run says nothing"
+    );
+    // someone in the kitchen
+    w.ha.set_state("binary_sensor.kitchen_person_occupancy", "on");
+    for _ in 0..50 {
+        if w.n.ha().view().entities["binary_sensor.kitchen_person_occupancy"].state == "on" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let v = trig(
+        json!({"prompt": "The washing machine has finished.", "room": "occupied", "dryRun": true}),
+    )
+    .await;
+    assert_eq!(v["rooms"][0]["area"], "kitchen", "{v}");
+    assert_eq!(v["rooms"][0]["speaker"], "media_player.kitchen");
+    assert!(!v["text"].as_str().unwrap_or("").is_empty());
+    let audit = w.n.store.audit_rows(Some("den"), 50);
+    assert!(audit.iter().any(|r| r["action"] == "proactive.dry"));
+    // for real: played on the kitchen speaker as an announcement
+    let v = trig(json!({"prompt": "The washing machine has finished.", "room": "occupied"})).await;
+    assert_eq!(v["rooms"][0]["ok"], true, "{v}");
+    let calls = w.ha.calls();
+    let play = calls
+        .iter()
+        .find(|c| c["service"] == "play_media")
+        .expect("played");
+    assert_eq!(play["target"]["entity_id"], "media_player.kitchen");
+    assert_eq!(play["service_data"]["announce"], true);
+    // the presence view
+    let (s, b) = body(
+        http::admin(
+            &w.n,
+            &Method::GET,
+            "/admin/api/avatars/presence",
+            None,
+            Bytes::new(),
+            "admin",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert!(
+        b.contains("kitchen_person_occupancy") && !b.contains("dog_occupancy\""),
+        "{b}"
+    );
+}

@@ -326,6 +326,96 @@ pub struct Settings {
     /// Keep each avatar's named STT model loaded: a 0.1 s silent clip through Sothoth this
     /// often (minutes; 0 = off), so the first turn after a quiet spell is not a cold start.
     pub keep_warm_minutes: u32,
+    /// Where people are, for proactive speech (presence.rs): per-room overrides of the
+    /// sensors and speaker found from HA.
+    pub presence: Vec<PresenceRoom>,
+    /// When there are people in more than one room: "all" of them, or the "latest" one.
+    pub presence_multiple: String,
+    /// Speak when HA entities change (doorbell, washing done, a door left open).
+    pub proactive: Vec<ProactiveRule>,
+    /// The morning briefing, the first time someone walks into a room in the morning.
+    pub briefing: Briefing,
+    /// The house's time zone (the briefing window, "this morning").
+    pub time_zone: String,
+}
+
+/// One room's presence sensors and speaker; empty fields are found from HA.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresenceRoom {
+    pub area: String,
+    /// `binary_sensor.*` that are on when someone is there.
+    pub sensors: Vec<String>,
+    /// `media_player.*` to speak on; "none" = never speak here.
+    pub speaker: String,
+}
+
+/// When `entity` changes to `to` (from `from`, when given), or stays `to` for `forSeconds`,
+/// the avatar answers `prompt` and says it where `room` says ("occupied", or an area id).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProactiveRule {
+    pub name: String,
+    pub enabled: bool,
+    /// Work it all out and audit what would be said, where; say nothing.
+    pub dry_run: bool,
+    pub avatar: String,
+    pub entity: String,
+    pub to: String,
+    pub from: String,
+    pub for_seconds: u32,
+    pub prompt: String,
+    pub room: String,
+    /// Look at this camera first (the doorbell: "who's at the door").
+    pub look: String,
+    pub cooldown_seconds: u32,
+}
+
+impl Default for ProactiveRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            enabled: false,
+            dry_run: true,
+            avatar: String::new(),
+            entity: String::new(),
+            to: "on".into(),
+            from: String::new(),
+            for_seconds: 0,
+            prompt: String::new(),
+            room: "occupied".into(),
+            look: String::new(),
+            cooldown_seconds: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Briefing {
+    pub enabled: bool,
+    pub dry_run: bool,
+    pub avatar: String,
+    /// Local "HH:MM".
+    pub start: String,
+    pub end: String,
+    pub prompt: String,
+    /// Areas it may happen in (empty: any with a speaker).
+    pub areas: Vec<String>,
+}
+
+impl Default for Briefing {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: true,
+            avatar: String::new(),
+            start: "06:00".into(),
+            end: "11:00".into(),
+            prompt: "Good morning. Give a short spoken morning briefing: today's weather, what is on the calendar today, and two or three news headlines. Under 40 seconds.".into(),
+            areas: Vec::new(),
+        }
+    }
 }
 
 impl Default for Settings {
@@ -343,6 +433,11 @@ impl Default for Settings {
             tool_sets: BTreeMap::new(),
             app_config_file: String::new(),
             keep_warm_minutes: 0,
+            presence: Vec::new(),
+            presence_multiple: "all".into(),
+            proactive: Vec::new(),
+            briefing: Briefing::default(),
+            time_zone: "Europe/London".into(),
         }
     }
 }

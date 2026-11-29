@@ -30,6 +30,8 @@ interface Settings {
   haUrl: string; haTokenFile: string; haEnvFile: string; frigateUrl: string; sothothUrl: string;
   sothothKeyFile: string; publicUrl: string; visionModel: string; logTranscripts: boolean;
   appConfigFile?: string; keepWarmMinutes?: number;
+  presence?: { area: string; sensors: string[]; speaker: string }[]; presenceMultiple?: string;
+  proactive?: Record<string, unknown>[]; briefing?: Record<string, unknown>; timeZone?: string;
   toolSets: Record<string, { modes: Record<string, string>; unlisted?: string }>;
 }
 interface Summary {
@@ -57,7 +59,10 @@ const api = {
   rotate: (id: string) => routerCall<{ key: string }>("POST", `/avatars/${encodeURIComponent(id)}/key`),
   audit: (id: string) => routerCall<{ rows: AuditRow[] }>("GET", `/avatars/${encodeURIComponent(id)}/audit?limit=40`),
   saveSettings: (s: Settings) => routerCall<Settings>("PUT", "/avatars/settings", s),
+  presence: () => routerCall<{ rooms: PresenceRoom[]; speakNow: string[]; multiple: string }>("GET", "/avatars/presence"),
 };
+
+interface PresenceRoom { area: string; name: string; sensors: string[]; on: string[]; since: string; speaker: string; source: string }
 
 interface AuditRow { at: string; who: string; avatar: string; action: string; detail: unknown }
 interface Timings {
@@ -152,6 +157,7 @@ export function AvatarsForms() {
       </aside>
       <section className="min-w-0 flex-1 space-y-4 lg:overflow-y-auto lg:pr-1">
         {showSettings && <SettingsBox s={s.settings} engines={engines.data} onSaved={refresh} />}
+        {showSettings && <ProactiveBox s={s.settings} onSaved={refresh} />}
         {key && (
           <div className="space-y-1 rounded-md border border-warning/50 p-2 text-xs" data-testid="avatar-key">
             <div className="font-medium">The key for avatar {key.id}: copy it now, it is not shown again. Home Assistant uses it in the conversation agent's URL and the trigger's Authorization header.</div>
@@ -550,6 +556,59 @@ function SettingsBox({ s, engines, onSaved }: { s: Settings; engines?: Engines; 
       </Grid>
       {error && <div className="text-xs text-destructive">{error}</div>}
       <Button size="sm" onClick={() => save.mutate(d)} disabled={save.isPending}>{save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Save settings</Button>
+    </Section>
+  );
+}
+
+/** Where people are (presence.rs) and the proactive rules and briefing (all dry runs until changed). */
+function ProactiveBox({ s, onSaved }: { s: Settings; onSaved: () => void }) {
+  const pres = useQuery({ queryKey: ["avatars-presence"], queryFn: api.presence, refetchInterval: 10000 });
+  const [rules, setRules] = useState(JSON.stringify(s.proactive ?? [], null, 2));
+  const [brief, setBrief] = useState(JSON.stringify(s.briefing ?? {}, null, 2));
+  const [rooms, setRooms] = useState(JSON.stringify(s.presence ?? [], null, 2));
+  const [multiple, setMultiple] = useState(s.presenceMultiple ?? "all");
+  const [tz, setTz] = useState(s.timeZone ?? "Europe/London");
+  const [error, setError] = useState<string | null>(null);
+  const save = useMutation({ mutationFn: api.saveSettings, onSuccess: () => { setError(null); onSaved(); pres.refetch(); }, onError: (e) => setError(errText(e)) });
+  const submit = () => {
+    try {
+      save.mutate({ ...s, proactive: JSON.parse(rules), briefing: JSON.parse(brief), presence: JSON.parse(rooms), presenceMultiple: multiple, timeZone: tz });
+    } catch (e) { setError(`Not valid JSON: ${String(e)}`); }
+  };
+  return (
+    <Section title="Where people are, and proactive speech" blurb="Rooms with presence sensors or a speaker. Rules and the morning briefing speak in the occupied rooms; each is a dry run (audited, nothing said) until its dryRun is false.">
+      <div className="overflow-x-auto" data-testid="avatar-presence">
+        <table className="w-full text-xs">
+          <thead><tr className="text-left text-muted-foreground"><th className="pr-2">Room</th><th className="pr-2">Sensors (on)</th><th className="pr-2">Speaker</th><th>From</th></tr></thead>
+          <tbody>
+            {(pres.data?.rooms ?? []).map((r) => (
+              <tr key={r.area} className={pres.data?.speakNow.includes(r.area) ? "font-medium" : ""}>
+                <td className="pr-2 align-top">{r.name}{pres.data?.speakNow.includes(r.area) ? " (speaks now)" : ""}</td>
+                <td className="pr-2 align-top font-mono">{r.sensors.map((x) => (r.on.includes(x) ? `${x} (on)` : x)).join(", ") || "-"}</td>
+                <td className="pr-2 align-top font-mono">{r.speaker || "-"}</td>
+                <td className="align-top">{r.source}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <Grid>
+        <Field label="More than one room occupied" hint="Speak in all of them, or only the latest">
+          <Select value={multiple} onChange={setMultiple} options={[["all", "All occupied rooms"], ["latest", "The latest one"]]} />
+        </Field>
+        <Field label="Time zone"><Text value={tz} onChange={setTz} mono /></Field>
+      </Grid>
+      <Field label="Room overrides (JSON)" hint='[{"area": "kitchen", "sensors": [], "speaker": "media_player.kitchen_sonos"}]; speaker "none" never speaks there'>
+        <textarea className="h-24 w-full rounded border bg-background p-2 font-mono text-xs" value={rooms} onChange={(e) => setRooms(e.target.value)} data-testid="avatar-presence-json" />
+      </Field>
+      <Field label="Rules (JSON)" hint='[{"name", "enabled", "dryRun", "avatar", "entity", "to" ("*" any change), "from", "forSeconds", "prompt", "room" ("occupied"), "look" (camera), "cooldownSeconds"}]'>
+        <textarea className="h-40 w-full rounded border bg-background p-2 font-mono text-xs" value={rules} onChange={(e) => setRules(e.target.value)} data-testid="avatar-rules-json" />
+      </Field>
+      <Field label="Morning briefing (JSON)" hint='{"enabled", "dryRun", "avatar", "start": "06:00", "end": "11:00", "prompt", "areas": []}'>
+        <textarea className="h-28 w-full rounded border bg-background p-2 font-mono text-xs" value={brief} onChange={(e) => setBrief(e.target.value)} data-testid="avatar-briefing-json" />
+      </Field>
+      {error && <div className="text-xs text-destructive">{error}</div>}
+      <Button size="sm" onClick={submit} disabled={save.isPending}>{save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Save</Button>
     </Section>
   );
 }

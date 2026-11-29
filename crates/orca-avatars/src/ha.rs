@@ -26,6 +26,8 @@ pub struct Entity {
     pub auxiliary: bool,
     pub device_model: String,
     pub device_id: String,
+    /// When the state last changed (HA's ISO time).
+    pub last_changed: String,
 }
 
 impl Entity {
@@ -146,6 +148,7 @@ impl HaView {
                     auxiliary,
                     device_model: d.map(|d| d.1.to_string()).unwrap_or_default(),
                     device_id: r["device_id"].as_str().unwrap_or("").to_string(),
+                    last_changed: s["last_changed"].as_str().unwrap_or("").to_string(),
                 },
             );
         }
@@ -167,6 +170,9 @@ impl HaView {
         match self.entities.get_mut(entity_id) {
             Some(e) => {
                 e.state = new_state["state"].as_str().unwrap_or("").into();
+                if let Some(t) = new_state["last_changed"].as_str() {
+                    e.last_changed = t.to_string();
+                }
                 e.attributes = attrs;
             }
             None => {
@@ -188,6 +194,7 @@ impl HaView {
                         auxiliary: false,
                         device_model: String::new(),
                         device_id: String::new(),
+                        last_changed: new_state["last_changed"].as_str().unwrap_or("").to_string(),
                     },
                 );
             }

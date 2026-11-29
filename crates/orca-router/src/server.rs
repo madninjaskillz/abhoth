@@ -87,6 +87,13 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
     {
         return crate::bridges::ws::upgrade(st.bridges.get().cloned(), req).await;
     }
+    // An avatar's device stream (AVATARS.md 10): a WebSocket with the avatar's own key.
+    if cx.mode == Mode::Gateway
+        && orca_avatars::listen::stream_id(req.method(), req.uri().path()).is_some()
+        && let Some(n) = st.avatars.get()
+    {
+        return orca_avatars::listen::upgrade(n.clone(), req).await;
+    }
     // Who is calling the HTTP API (logged on every request), and with `access.require_keys` a
     // keyless caller from off this machine is refused here (before any body is read).
     if keyed_path(&st, cx.mode, req.method(), req.uri()) {

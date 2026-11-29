@@ -59,6 +59,8 @@ impl FakeHa {
                 {"entity_id": "light.kitchen", "area_id": "kitchen"},
                 {"entity_id": "assist_satellite.office_voice", "device_id": "pe2"},
                 {"entity_id": "media_player.office_voice", "device_id": "pe2"},
+                {"entity_id": "binary_sensor.kitchen_person_occupancy", "area_id": "kitchen"},
+                {"entity_id": "binary_sensor.kitchen_dog_occupancy", "area_id": "kitchen"},
             ]),
             states: Mutex::new(vec![
                 json!({"entity_id": "assist_satellite.den_voice", "state": "idle", "attributes": {"friendly_name": "Den Voice", "supported_features": 3}}),
@@ -74,6 +76,8 @@ impl FakeHa {
                 json!({"entity_id": "light.kitchen", "state": "on", "attributes": {"friendly_name": "Kitchen light"}}),
                 json!({"entity_id": "assist_satellite.office_voice", "state": "idle", "attributes": {"friendly_name": "Office Voice"}}),
                 json!({"entity_id": "media_player.office_voice", "state": "idle", "attributes": {"friendly_name": "Office Voice speaker", "device_class": "speaker", "supported_features": 1200653}}),
+                json!({"entity_id": "binary_sensor.kitchen_person_occupancy", "state": "off", "last_changed": "2026-11-29T08:00:00Z", "attributes": {"friendly_name": "Kitchen person", "device_class": "occupancy"}}),
+                json!({"entity_id": "binary_sensor.kitchen_dog_occupancy", "state": "on", "attributes": {"friendly_name": "Kitchen dog", "device_class": "occupancy"}}),
             ]),
             calls: Mutex::new(Vec::new()),
             events,
@@ -98,6 +102,7 @@ impl FakeHa {
         let mut g = self.states.lock().unwrap();
         if let Some(s) = g.iter_mut().find(|s| s["entity_id"] == id) {
             s["state"] = json!(state);
+            s["last_changed"] = json!(chrono::Utc::now().to_rfc3339());
             let ev = json!({"event_type": "state_changed", "data": {"entity_id": id, "new_state": s.clone()}});
             let _ = self.events.send(ev);
         }
@@ -245,6 +250,9 @@ pub struct FakeSothoth {
     pub keys: Mutex<Vec<Option<String>>>,
     /// Delay before each streamed piece (a slow model).
     pub token_delay_ms: u64,
+    /// What the fake STT hears next (a queue; empty: "turn on the lights"). Each call is counted.
+    pub stt_said: Mutex<std::collections::VecDeque<String>>,
+    pub stt_calls: std::sync::atomic::AtomicUsize,
 }
 
 /// A tiny WAV (16 kHz mono, 0.1 s of silence).
@@ -312,9 +320,16 @@ async fn fake_speech(body: Bytes) -> Response {
     ([("content-type", "audio/wav")], wav()).into_response()
 }
 
-async fn fake_stt(body: Bytes) -> Response {
+async fn fake_stt(State(me): State<Arc<FakeSothoth>>, body: Bytes) -> Response {
+    me.stt_calls
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let ok = body.windows(4).any(|w| w == b"RIFF");
-    let text = if ok { "turn on the lights" } else { "" };
+    let next = me.stt_said.lock().unwrap().pop_front();
+    let text = if ok {
+        next.unwrap_or_else(|| "turn on the lights".into())
+    } else {
+        String::new()
+    };
     axum::Json(json!({"text": text})).into_response()
 }
 

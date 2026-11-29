@@ -18,9 +18,11 @@ pub mod fake;
 pub mod fastpath;
 pub mod ha;
 pub mod http;
+pub mod listen;
 pub mod media;
 pub mod model;
 pub mod policy;
+pub mod presence;
 pub mod sothoth;
 pub mod store;
 pub mod tools;
@@ -149,6 +151,7 @@ impl Nyarlathotep {
 
     /// Start the background work (keep-warm). Call once, inside a Tokio runtime.
     pub fn start_background(self: &Arc<Self>) {
+        presence::start(self);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut last: HashMap<String, Instant> = HashMap::new();
