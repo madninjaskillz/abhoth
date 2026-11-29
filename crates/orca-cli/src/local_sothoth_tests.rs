@@ -37,7 +37,7 @@ fn endpoints() -> le::Endpoints {
         "llm-server": {"title": "LLM server", "group": "unmanaged", "kind": "llm",
                        "url": "http://127.0.0.1:1234/v1", "api": "openai", "models": []},
         "lm-b": {"title": "B", "group": "unmanaged", "kind": "llm",
-                 "url": "http://192.168.0.9:1234/v1", "api": "openai", "models": ["m"]},
+                 "url": "http://gpu-host.lan:1234/v1", "api": "openai", "models": ["m"]},
         "anthropic": {"title": "Anthropic", "group": "cloud", "kind": "llm",
                       "url": "https://api.anthropic.com/v1", "api": "anthropic",
                       "models": ["m", "claude-x"]},
