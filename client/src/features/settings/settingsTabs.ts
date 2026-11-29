@@ -21,6 +21,8 @@ export interface TabContext {
   router?: boolean;
   /** This server runs This Machine and Local Engines (every host unless turned off; D156). */
   machine?: boolean;
+  /** A project is open that can be driven (its "This project" overrides; D157). */
+  project?: boolean;
 }
 
 /** The headings of the tab list, in order. */
@@ -67,6 +69,15 @@ const routerAdmins = (c: TabContext) => c.admin && !!c.router;
 const machineAdmins = (c: TabContext) => c.admin && (c.desktop || !!c.machine);
 
 export const SETTINGS_TABS: TabDef[] = [
+  {
+    id: "this-project",
+    label: "This project",
+    kind: "pane",
+    group: "app",
+    blurb: "Every setting is global; this lists the few the open project overrides (model, agent mode, engine, approvals).",
+    keywords: ["this project", "project", "override", "overrides", "reset to global", "per project", "make global", "used to override"],
+    visible: (c) => !!c.project,
+  },
   {
     id: "general",
     label: "General",
@@ -328,6 +339,8 @@ export const TAB_ALIASES: Record<string, string> = {
   window: "desktop",
   context: "models",
   permissions: "agent",
+  project: "this-project",
+  overrides: "this-project",
   "sothoth-config": "router-config",
 };
 

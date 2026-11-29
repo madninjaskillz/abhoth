@@ -13,6 +13,7 @@ use crate::git::tokens::{APP_LINK, GitTokenStore};
 use crate::git::worktrees::{self, WorktreeInfo};
 use crate::live::{LiveSession, SessionFactory};
 use crate::paths;
+use crate::projects::overrides::OverrideStore;
 use crate::projects::store::{EngineChoiceStore, ProjectInfo, ProjectStore};
 
 /// Something that changed, for the hub to tell the browsers.
@@ -149,6 +150,8 @@ pub struct ProjectManager {
     pub profiles: EngineChoiceStore,
     /// Each project's agent mode; none = its profile's own.
     pub modes: EngineChoiceStore,
+    /// Each project's overridden settings (D157).
+    pub overrides: OverrideStore,
     /// The GitHub sign-in (the "Clone from GitHub" wizard), whose access token projects linked
     /// to it use (unset: not set up).
     pub github_app: OnceLock<Arc<GitHubAppService>>,
@@ -169,6 +172,7 @@ impl ProjectManager {
             engines: EngineChoiceStore::engines(&dir),
             profiles: EngineChoiceStore::new(&dir, "project-profiles.json", ""),
             modes: EngineChoiceStore::new(&dir, "project-modes.json", ""),
+            overrides: OverrideStore::new(&dir),
             store,
             factory,
             runtimes: Mutex::new(HashMap::new()),
@@ -377,6 +381,7 @@ impl ProjectManager {
         self.engines.remove(id);
         self.profiles.remove(id);
         self.modes.remove(id);
+        self.overrides.remove(id);
         if removed || rt.is_some() {
             self.listeners.emit(ProjectEvent::ListChanged);
         }
@@ -415,6 +420,10 @@ impl ProjectManager {
             }
             if let Some(mode) = self.modes.get(&info.id).filter(|m| !m.is_empty()) {
                 session.set_preferred_mode(Some(&mode));
+            }
+            let applied = self.overrides.get(&info.id).applied();
+            if !applied.is_empty() {
+                session.set_overrides(applied);
             }
         }
         let bus = session.bus();

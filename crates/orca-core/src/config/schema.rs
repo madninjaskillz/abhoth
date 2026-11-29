@@ -1073,6 +1073,20 @@ pub fn apply(
     }
 }
 
+/// A setting's value as JSON, as `describe` shows it (`None`: unknown, or a secret, whose value
+/// is never handed out).
+pub fn value_of(config: &OrcaConfig, key: &str) -> Option<Value> {
+    let def = find(key).filter(|d| d.kind != SettingType::Secret)?;
+    Some(to_json(&def.get(config)))
+}
+
+/// A setting's value as it is shown (masked for a secret), for `key`'s JSON `value`.
+pub fn display_json(key: &str, value: &Value) -> Option<String> {
+    let def = find(key)?;
+    let v = def.try_read(Some(value)).ok()?;
+    Some(def.display_value(&v))
+}
+
 /// A JSON number as System.Text.Json writes a `double` (whole numbers without ".0").
 fn number(d: f64) -> Value {
     if d.fract() == 0.0 && d.abs() < 1e15 {

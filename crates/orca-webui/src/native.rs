@@ -365,6 +365,9 @@ struct Shared {
     config: Mutex<OrcaConfig>,
     config_dirty: AtomicBool,
     overlay: Mutex<Option<ProfileOverlay>>,
+    /// The project's overridden settings (D157), applied over the global config and kept out
+    /// of config.json.
+    overrides: Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
     config_home: Option<PathBuf>,
     settings_gate: tokio::sync::Mutex<()>,
     questions: Option<Arc<QuestionBroker>>,
@@ -527,6 +530,7 @@ impl AgentLiveSession {
             config: Mutex::new(session.config.clone()),
             config_dirty: AtomicBool::new(false),
             overlay: Mutex::new(options.overlay),
+            overrides: Mutex::new(Default::default()),
             config_home: options.config_home,
             settings_gate: tokio::sync::Mutex::new(()),
             questions: options.questions,
@@ -608,6 +612,7 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
                     session = next;
                     // The engine is the project's, not the profile's.
                     session.config.agent.engine = shared.engine_id().to_string();
+                    apply_overrides(&mut session.config, &shared.overrides.lock().unwrap());
                     *shared.config.lock().unwrap() = session.config.clone();
                     *shared.overlay.lock().unwrap() = r.overlay;
                     shared.config_dirty.store(false, Ordering::SeqCst);
@@ -644,6 +649,20 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
             prepared = true;
         }
         rt.block_on(run_one(&mut session, &shared, &text, &source));
+    }
+}
+
+/// A project's overridden settings (D157) over a session's config; a value the schema refuses
+/// is skipped (the page shows the stored value and the error when it is set).
+fn apply_overrides(
+    config: &mut OrcaConfig,
+    overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    for (k, v) in overrides {
+        let c = schema::apply(config, k, Some(v), false, None);
+        if !c.ok {
+            tracing::warn!("project override {k}: {}", c.error.unwrap_or_default());
+        }
     }
 }
 
@@ -966,7 +985,9 @@ impl LiveSession for AgentLiveSession {
             let mut manager = ConfigManager::new(self.shared.config_home.as_deref());
             // The file as it is (what the overridden paths are restored from).
             let _ = manager.load();
-            manager.adopt(config, overlay.map(|o| o.paths).unwrap_or_default());
+            let mut keep = overlay.map(|o| o.paths).unwrap_or_default();
+            keep.extend(self.shared.overrides.lock().unwrap().keys().cloned());
+            manager.adopt(config, keep);
             if let Err(e) = manager.save() {
                 change = SettingChange::failed(key, &e.to_string());
             }
@@ -1032,6 +1053,31 @@ impl LiveSession for AgentLiveSession {
             c.mode = mode.map(str::to_string);
             c.pending = self.shared.rebuild.is_some();
         }
+    }
+
+    fn set_overrides(&self, next: std::collections::BTreeMap<String, serde_json::Value>) {
+        let prev = std::mem::replace(&mut *self.shared.overrides.lock().unwrap(), next.clone());
+        let mut file = ConfigManager::new(self.shared.config_home.as_deref());
+        let _ = file.load();
+        let overlay = self.shared.overlay.lock().unwrap().clone();
+        let mut rebuild = false;
+        {
+            let mut config = self.shared.config.lock().unwrap();
+            for k in prev.keys().filter(|k| !next.contains_key(*k)) {
+                // A key the profile sets gets the profile's value back when the session is
+                // made again; the rest take config.json's.
+                if overlay.as_ref().is_some_and(|o| o.covers(k)) {
+                    rebuild = true;
+                } else if let Some(v) = schema::value_of(&file.config, k) {
+                    let _ = schema::apply(&mut config, k, Some(&v), false, None);
+                }
+            }
+            apply_overrides(&mut config, &next);
+        }
+        if rebuild && self.shared.rebuild.is_some() {
+            self.shared.choice.lock().unwrap().pending = true;
+        }
+        self.shared.config_dirty.store(true, Ordering::SeqCst);
     }
 
     async fn get_agent_transcript(&self, agent_id: &str) -> Option<LiveAgentTranscript> {

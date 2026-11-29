@@ -4,4 +4,5 @@ pub mod browser;
 pub mod clone;
 pub mod endpoints;
 pub mod manager;
+pub mod overrides;
 pub mod store;

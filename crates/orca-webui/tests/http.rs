@@ -1130,3 +1130,98 @@ async fn the_desktop_folder_dialog_is_only_there_for_the_desktop_window() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
 }
+
+/// D157: a project overrides only the overridable settings, the session gets them, a reset
+/// takes them away, and nothing reaches config.json.
+#[tokio::test(flavor = "multi_thread")]
+async fn project_overrides_list_set_reset_and_refuse_global_settings() {
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"lmStudio": {"baseUrl": "http://127.0.0.1:1234/v1", "models": ["general-8b"]}, "permissions": {"autoApproveAll": false}}"#,
+    )
+    .unwrap();
+    let session = FakeSession::new(work.path());
+    let home_path = home.path().to_path_buf();
+    let host = Host::start_with(session.clone(), move |o| {
+        o.config_home = Some(home_path);
+    })
+    .await;
+    let pid = host.primary();
+    let path = format!("/api/projects/{pid}/overrides");
+    let get = || async {
+        host.api(Method::GET, &path)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let doc = get().await;
+    assert!(doc["overrides"].as_array().unwrap().is_empty(), "{doc}");
+    let keys: Vec<&str> = doc["overridable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["key"].as_str().unwrap())
+        .collect();
+    assert!(keys.contains(&"lmStudio.models") && keys.contains(&"mode"));
+
+    // a global-only setting is refused
+    let r = host
+        .api(Method::PUT, &format!("{path}/lmStudio.baseUrl"))
+        .json(&json!({"value": "http://127.0.0.1:9/v1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    // a bad value is refused as the settings page refuses it
+    let r = host
+        .api(Method::PUT, &format!("{path}/permissions.autoApproveAll"))
+        .json(&json!({"value": "maybe"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    // the footer's choices are not set here
+    let r = host
+        .api(Method::PUT, &format!("{path}/mode"))
+        .json(&json!({"value": "plan"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = host
+        .api(Method::PUT, &format!("{path}/lmStudio.models"))
+        .json(&json!({"value": ["coder-32b"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let doc: Value = r.json().await.unwrap();
+    let o = &doc["overrides"][0];
+    assert_eq!(o["key"], "lmStudio.models");
+    assert_eq!(o["value"], json!(["coder-32b"]));
+    assert_eq!(o["globalDisplay"], "general-8b");
+    assert_eq!(
+        session.overrides.lock().unwrap().get("lmStudio.models"),
+        Some(&json!(["coder-32b"]))
+    );
+    let config = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+    assert!(
+        !config.contains("coder-32b"),
+        "config.json is never written"
+    );
+
+    let r = host
+        .api(Method::DELETE, &format!("{path}/lmStudio.models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(session.overrides.lock().unwrap().is_empty());
+    assert!(get().await["overrides"].as_array().unwrap().is_empty());
+}

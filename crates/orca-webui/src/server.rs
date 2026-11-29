@@ -530,6 +530,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(crate::git::github_app_endpoints::routes())
         .merge(crate::git::github_user_endpoints::routes())
         .merge(crate::settings::routes())
+        .merge(crate::overrides_api::routes())
         .merge(crate::connection::routes())
         .merge(crate::engine_choices::routes())
         .merge(crate::files::attachments::routes())

@@ -184,6 +184,10 @@ pub trait LiveSession: Send + Sync {
 
     fn set_preferred_mode(&self, _mode: Option<&str>) {}
 
+    /// The project's overridden config settings (D157), on top of the global config: the whole
+    /// set, so a key left out goes back to config.json's value. Never saved to config.json.
+    fn set_overrides(&self, _overrides: std::collections::BTreeMap<String, Value>) {}
+
     async fn get_agent_transcript(&self, _agent_id: &str) -> Option<LiveAgentTranscript> {
         None
     }

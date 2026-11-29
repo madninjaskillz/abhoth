@@ -2,6 +2,7 @@
 // state-changing requests.
 import { csrfHeaders, sessionEnded } from "@/lib/auth";
 import { connectionPath, type RouterAdminDoc } from "@/features/settings/connection";
+import type { OverridesDoc } from "@/features/settings/overridesModel";
 import type { LauncherDoc } from "./parts";
 
 export class ApiError extends Error {
@@ -290,6 +291,14 @@ export const settingsApi = {
   get: (pid: string | null) => request<SettingsDoc>("GET", pid ? `/api/projects/${pid}/settings` : "/api/settings"),
   set: (pid: string | null, key: string, value: unknown, reset = false) =>
     settingOp(pid ? `/api/projects/${pid}/settings` : "/api/settings", { key, value, reset }),
+};
+
+/** A project's overrides of the global settings (D157): the "This project" list. */
+export const overridesApi = {
+  get: (pid: string) => request<OverridesDoc>("GET", `/api/projects/${encodeURIComponent(pid)}/overrides`),
+  set: (pid: string, key: string, value: unknown) =>
+    request<OverridesDoc>("PUT", `/api/projects/${encodeURIComponent(pid)}/overrides/${encodeURIComponent(key)}`, { value }),
+  reset: (pid: string, key: string) => request<OverridesDoc>("DELETE", `/api/projects/${encodeURIComponent(pid)}/overrides/${encodeURIComponent(key)}`),
 };
 
 export interface GitOpResult {

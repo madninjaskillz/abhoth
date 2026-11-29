@@ -99,6 +99,40 @@ beside the existing ones, so a version without Local Engines still reads the fol
    stopped. The LLM server setting is migrated to the `llm-server` endpoint the first time Local
    Engines are read (its key moved to `secrets/`; config.json keeps its copy), and Detect offers
    it again if it was removed.
+1c. **Settings scope: global, with a short list of project overrides (D157).** The settings
+   page edits only the global settings (config.json); its old Project / Server defaults switch
+   is gone (the project side saved to the same config.json anyway, and edited a running
+   session). A project overrides only what belongs to a project, and the **This project** tab
+   lists those overrides, each with **Reset to global**. Overridable, and why:
+   - *Agent engine* (built-in, Claude Code, Codex) and *Agent mode*: already picked per project
+     in the chat footer; the work in a repo decides them, not the machine.
+   - *Model*: the inference profile (footer), or `lmStudio.models` without profiles. Projects
+     need different models (a big coder for one repo, a fast model for notes).
+   - *Approvals* (`permissions.autoApproveReadOnly|Moderate|All`, `alwaysApprove`): how much
+     runs without asking depends on the folder (a scratch folder vs a production repo).
+   - Registered by features: *Tool set* (tool sets per model; a project may pick another set).
+   Everything else (servers, keys, timeouts, context, the desktop, Migo Bridge...) is global.
+   Overridable rows get **Override for this project**; an overridden row shows the project's
+   value under the global one, with its own editor.
+
+   Storage: the engine, profile and mode keep `project-engines|profiles|modes.json` (older
+   versions read them; they *are* the overrides). Config settings and registered values go in
+   `project-overrides.json` (`{pid: {settings: {key: value}}}`) next to `projects.json`. A
+   session gets them over the global config (`LiveSession::set_overrides`; re-applied after a
+   profile switch) and never saves them to config.json. Registration:
+   `orca_webui::projects::overrides::register(Overridable::new(key, label, why, tab,
+   Backing::Value))`, read back with `state.projects.overrides.value(pid, key)`; the page lists
+   it with no other change.
+
+   Migration: per-project values for the overridable settings already are overrides (the
+   footer's files). A stored value for a key that is not overridable is never applied: when
+   the page reads the project's overrides it is dropped if it equals the global value, else
+   kept under its old key (an older version still reads it) and listed once under **Settings
+   this project used to override** with **Make global** (admins: sets the global value, then
+   drops it) or **Discard**. Today no build wrote such values (the old project scope saved to
+   config.json), so the list is normally empty; it is there for keys demoted later.
+   API: `GET /api/projects/{pid}/overrides`, `PUT|DELETE /api/projects/{pid}/overrides/{key}`
+   (anyone who may use the project; nothing there writes config.json).
 2. **Cloud on the Sothoth Router.** The gateway routes `[upstreams.*]` of kind `openai` and
    `anthropic` as virtual cards (as the Claude engine's virtual card does): a deployment per
    listed model, placement, failover, `/v1/models`, leases and the request log as for any card.

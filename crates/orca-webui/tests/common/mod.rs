@@ -278,6 +278,8 @@ pub struct FakeSession {
     pub bus: Arc<LiveEventBus>,
     pub cwd: String,
     pub prompts: Mutex<Vec<String>>,
+    /// The last project overrides the server handed the session.
+    pub overrides: Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
 impl FakeSession {
@@ -286,6 +288,7 @@ impl FakeSession {
             bus: Arc::new(LiveEventBus::new()),
             cwd: cwd.to_string_lossy().to_string(),
             prompts: Mutex::new(Vec::new()),
+            overrides: Mutex::new(Default::default()),
         })
     }
 }
@@ -298,6 +301,10 @@ impl LiveSession for FakeSession {
 
     fn working_directory(&self) -> String {
         self.cwd.clone()
+    }
+
+    fn set_overrides(&self, o: std::collections::BTreeMap<String, serde_json::Value>) {
+        *self.overrides.lock().unwrap() = o;
     }
 
     fn mode(&self) -> String {

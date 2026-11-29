@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, KeyRound, Layers, RotateCcw, Search, Settings } from "lucide-react";
 import { api, settingsApi, type Project, type Setting, type SettingsDoc } from "@/lib/api";
-import { ProfilePicker, useProfiles } from "@/features/profiles/Profiles";
+import { useProfiles } from "@/features/profiles/Profiles";
 import { AccountPane } from "@/features/auth/AccountDialog";
 import { UsersPane } from "@/features/auth/UsersDialog";
 import { CalendarPane } from "@/features/calendar/CalendarPane";
@@ -21,7 +21,9 @@ import { LocalEnginesPane } from "@/features/machine/LocalEnginesPane";
 import { onMachineTab, takeMachineTab } from "@/features/machine/machineNav";
 import { AboutPane } from "./AboutPane";
 import { UpdatesPanel } from "./UpdatesPanel";
-import { TAB_GROUPS, groupsOfTab, nextTabIndex, pickTab, searchTabs, unsavedByTab, visibleTabs, type Group, type SearchHit, type TabDef } from "./settingsTabs";
+import { ProjectOverrides, ThisProjectPane, useOverrideOps, useOverridesDoc, useProjectOverrides } from "./ThisProject";
+import { overrideOf, rowOverridable } from "./overridesModel";
+import { TAB_GROUPS, groupsOfTab, nextTabIndex, pickTab, searchTabs, tabById, unsavedByTab, visibleTabs, type Group, type SearchHit, type TabDef } from "./settingsTabs";
 
 const field = "h-8 w-full rounded-md border bg-background px-2 text-sm outline-none focus:border-primary disabled:opacity-60";
 
@@ -55,7 +57,6 @@ export function SettingsHost({ project }: { project: Project | undefined }) {
   return <SettingsDialog project={project} requested={tab} onClose={close} />;
 }
 
-type Scope = "project" | "server";
 
 /** Setting keys with an edit typed but not saved yet (a text box, a list), per dialog. */
 const DirtyContext = createContext<(key: string, dirty: boolean) => void>(() => {});
@@ -64,18 +65,15 @@ const DirtyContext = createContext<(key: string, dirty: boolean) => void>(() => 
  * The settings, in tabs (D143): the server's settings /config edits (admins: the server refuses
  * the rest), grouped by topic from the schema's sections, then the user's Account and the admins'
  * Users. One search covers every tab and says which tab each match is on; the URL hash names the
- * tab. Two scopes for the server settings: the current project's running session (as /config in
- * its terminal: live where it can be, and saved), or the server's defaults (its config.json;
- * running projects keep theirs until they restart).
+ * tab. Every setting is global (config.json); the open project overrides only a few (D157):
+ * their rows offer "Override for this project", and the This project tab lists them.
  */
 export function SettingsDialog({ project, requested, onClose }: { project: Project | undefined; requested: string; onClose: () => void }) {
   const admin = isAdmin();
   const show = useSettingsNav((s) => s.show);
-  const canProject = !!project && !project.readOnly && project.exists;
-  const [scope, setScope] = useState<Scope>(canProject ? "project" : "server");
-  const pid = scope === "project" && project ? project.id : null;
+  const overrides = useOverridesDoc(project);
   const [query, setQuery] = useState("");
-  const doc = useQuery({ queryKey: ["settings", pid ?? "server"], queryFn: () => settingsApi.get(pid), enabled: admin });
+  const doc = useQuery({ queryKey: ["settings", "server"], queryFn: () => settingsApi.get(null), enabled: admin });
   const info = useQuery({ queryKey: ["info"], queryFn: api.info, staleTime: 60000, enabled: admin });
   const profiles = useProfiles(admin && !!info.data?.profiles);
   const haveProfiles = !!profiles.data?.available && !!profiles.data.profiles;
@@ -85,24 +83,29 @@ export function SettingsDialog({ project, requested, onClose }: { project: Proje
   // Desktop-only tabs (Desktop app, Migo Bridge, This Machine): in the desktop window, or a browser on the desktop app's own server.
   const desktop = inDesktop() || !!info.data?.desktop;
   const machine = !!info.data?.machine;
-  const tabs = useMemo(() => visibleTabs({ admin, desktop, router, machine }, doc.data ? all : undefined), [admin, all, doc.data, router, desktop, machine]);
+  const hasProject = !!overrides;
+  const tabs = useMemo(
+    () => visibleTabs({ admin, desktop, router, machine, project: hasProject }, doc.data ? all : undefined),
+    [admin, all, doc.data, router, desktop, machine, hasProject],
+  );
   const active = pickTab(requested, tabs) ?? "account";
   const activeTab = tabs.find((t) => t.id === active) ?? tabs[0];
   // The URL says which tab is open (and the first one when it asked for none or one this user can't see).
   // Not before the server's info says whether a router is linked: a link to a router tab
   // (#settings/service-keys, where key requests are approved) must not fall back to the first tab.
-  const settled = !admin || info.isSuccess || info.isError;
+  // Nor a link to This project before the open project is known (the project list loads after).
+  const settled = (!admin || info.isSuccess || info.isError) && !(tabById(requested)?.id === "this-project" && !hasProject);
   useEffect(() => {
     if (settled && requested !== active) show(active);
   }, [requested, active, show, settled]);
 
-  // The default profile is picked in the profile slot (server scope); a project picks its own there.
+  // The default profile is picked in the profile slot; a project picks its own in the chat footer.
   // Router mode (D149): the rows the router owns are left out (the connection panel shows what it says).
   const mode = modeOf(doc.data);
   const hide = useCallback(
     (x: { key: string; routerMode?: "shown" | "hidden" | "router" }) =>
-      !visibleInMode(x, mode) || (x.key === PROFILES_ACTIVE && (scope === "project" || haveProfiles)),
-    [scope, haveProfiles, mode],
+      !visibleInMode(x, mode) || (x.key === PROFILES_ACTIVE && haveProfiles),
+    [haveProfiles, mode],
   );
   const q = query.trim();
   const hits = useMemo(() => (q ? searchTabs(tabs, all, q, hide) : []), [tabs, all, q, hide]);
@@ -152,34 +155,26 @@ export function SettingsDialog({ project, requested, onClose }: { project: Proje
           )}
           {admin && doc.isSuccess && <span className="shrink-0 text-xs text-muted-foreground">{modified} changed from default</span>}
         </div>
+        <ProjectOverrides.Provider value={overrides}>
         <DirtyContext.Provider value={markDirty}>
           <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
             <TabList tabs={tabs} active={active} unsaved={unsaved} searching={!!q} onSelect={onTab} admin={admin} />
             <div className="min-h-0 flex-1 overflow-y-auto" id="settings-panel" role="tabpanel" aria-labelledby={q ? undefined : `settings-tab-${active}`}>
               {q ? (
-                <SearchResults hits={hits} query={query} onOpen={onTab} render={(s) => <SettingRow key={s.key} setting={s} pid={pid} scope={scope} />} loading={admin && doc.isLoading} />
+                <SearchResults hits={hits} query={query} onOpen={onTab} render={(s) => <SettingRow key={s.key} setting={s} />} loading={admin && doc.isLoading} />
               ) : activeTab?.kind === "pane" ? (
-                <Pane id={activeTab.id} />
+                <Pane id={activeTab.id} onTab={onTab} />
               ) : activeTab ? (
                 <div className="px-4 pb-4">
-                  <ScopeBar
-                    scope={scope}
-                    setScope={setScope}
-                    canProject={canProject}
-                    project={project}
-                    doc={doc.data}
-                    haveProfiles={haveProfiles}
-                    profileChosen={pid ? (profiles.data?.projects[pid] ?? null) : null}
-                    primary={!!pid && info.data?.primary === pid}
-                  />
+                  <GlobalBar doc={doc.data} haveProfiles={haveProfiles} project={overrides?.name ?? null} onTab={onTab} />
                   <p className="pt-2 text-xs text-muted-foreground">{activeTab.blurb}</p>
                   {doc.isLoading && <div className="py-6 text-sm text-muted-foreground">Loading…</div>}
                   {doc.isError && <div className="py-6 text-sm text-destructive">{(doc.error as Error).message}</div>}
                   {activeTab.panel === "updates" && <UpdatesPanel />}
-                  {activeTab.panel === "connection" && doc.isSuccess && <ConnectionPanel key={pid ?? "server"} pid={pid} mode={mode} sections={all} />}
+                  {activeTab.panel === "connection" && doc.isSuccess && <ConnectionPanel key="server" pid={null} mode={mode} sections={all} />}
                   {groupsOfTab(activeTab, all).map((g) => (
                     <SettingsGroup key={g.name} group={g} hide={hide} unsaved={g.settings.some((x) => dirty.has(x.key))}>
-                      {(x) => <SettingRow key={x.key} setting={x} pid={pid} scope={scope} />}
+                      {(x) => <SettingRow key={x.key} setting={x} />}
                     </SettingsGroup>
                   ))}
                   {activeTab.panel === "migo" && <MigoPanel />}
@@ -188,6 +183,7 @@ export function SettingsDialog({ project, requested, onClose }: { project: Proje
             </div>
           </div>
         </DirtyContext.Provider>
+        </ProjectOverrides.Provider>
         <ConfirmDialog
           open={askClose}
           title="Discard unsaved changes?"
@@ -344,7 +340,7 @@ function TabList({
         </div>
         {!admin && (
           <p className="mt-3 px-2.5 text-[11px] leading-snug text-muted-foreground" data-testid="settings-admin-only">
-            The server's settings are shared, so only an admin can change them. A project's profile and mode are picked in the chat footer.
+            The server's settings are shared, so only an admin can change them. A project's profile and mode are picked in the chat footer; This project lists what it overrides.
           </p>
         )}
       </div>
@@ -352,7 +348,8 @@ function TabList({
   );
 }
 
-function Pane({ id }: { id: string }) {
+function Pane({ id, onTab }: { id: string; onTab: (tab: string) => void }) {
+  if (id === "this-project") return <ThisProjectPane onTab={onTab} />;
   if (id === "account") return <div className="flex h-full flex-col"><AccountPane /></div>;
   if (id === "users") return <div className="flex h-full flex-col"><UsersPane /></div>;
   if (id === "about") return <AboutPane />;
@@ -413,86 +410,38 @@ function SearchResults({
   );
 }
 
-/** Which settings are edited (the project's running session or the server's defaults), and the profile. */
-function ScopeBar({
-  scope,
-  setScope,
-  canProject,
-  project,
+/** Every setting here is global; the open project's overrides are on its own tab. And the default profile. */
+function GlobalBar({
   doc,
   haveProfiles,
-  profileChosen,
-  primary,
+  project,
+  onTab,
 }: {
-  scope: Scope;
-  setScope: (s: Scope) => void;
-  canProject: boolean;
-  project: Project | undefined;
   doc: SettingsDoc | undefined;
   haveProfiles: boolean;
-  profileChosen: string | null;
-  primary: boolean;
+  project: string | null;
+  onTab: (tab: string) => void;
 }) {
-  const pending = scope === "project" && haveProfiles && !primary && !!doc && (doc.profile ?? null) !== profileChosen;
   return (
     <div className="space-y-2 border-b pb-3 pt-3">
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex rounded-md border p-0.5 text-xs" role="radiogroup" aria-label="Which settings">
-          <button
-            role="radio"
-            aria-checked={scope === "project"}
-            disabled={!canProject}
-            onClick={() => setScope("project")}
-            className={cn("rounded px-2.5 py-1", scope === "project" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground", !canProject && "opacity-50")}
-            data-testid="settings-scope-project"
-          >
-            Project{project ? `: ${project.name}` : ""}
+        <span className="rounded-md border px-2.5 py-1 text-xs font-medium" data-testid="settings-scope-global">
+          Global settings
+        </span>
+        {project && (
+          <button className="text-xs text-primary hover:underline" onClick={() => onTab("this-project")} data-testid="settings-this-project-link">
+            What {project} overrides
           </button>
-          <button
-            role="radio"
-            aria-checked={scope === "server"}
-            onClick={() => setScope("server")}
-            className={cn("rounded px-2.5 py-1", scope === "server" ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground")}
-            data-testid="settings-scope-server"
-          >
-            Server defaults
-          </button>
-        </div>
-        <ProfileSlot
-          scope={scope}
-          project={project}
-          primary={primary}
-          running={doc?.profile ?? null}
-          defaultSetting={findSetting(doc?.sections, PROFILES_ACTIVE)}
-          enabled={haveProfiles}
-        />
+        )}
+        <ProfileSlot defaultSetting={findSetting(doc?.sections, PROFILES_ACTIVE)} enabled={haveProfiles} />
       </div>
       <p className="text-xs text-muted-foreground" data-testid="settings-scope-note">
-        {scope === "project" ? (
+        Saved to <code>{doc?.configFile ?? "config.json"}</code> and used by every project; open projects pick a change up when they restart.
+        {project && <> A project overrides only a few settings (model, agent mode, approvals): their rows say so.</>}
+        {doc?.profile && (
           <>
-            Editing <b className="text-foreground">{project?.name}</b>'s running session, as <code>/config</code> in its terminal would: most changes apply at once,
-            the rest when a session starts. Saved to <code>{doc?.configFile ?? "config.json"}</code> too.
-            {doc?.profile && (
-              <>
-                {" "}It runs with profile <b className="text-foreground">{doc.profile}</b>: the settings that profile sets are shown as its own, and change
-                with the profile.
-              </>
-            )}
-            {pending && (
-              <span className="text-warning" data-testid="settings-profile-pending">
-                {" "}Profile change pending: the session restarts with {profileChosen ?? "the config's own settings"} on your next prompt, and these settings follow.
-              </span>
-            )}
-          </>
-        ) : (
-          <>
-            Editing the server's <code>{doc?.configFile ?? "config.json"}</code>: new sessions use it. Open projects keep their current settings until they restart.
-            {doc?.profile && (
-              <>
-                {" "}Sessions on the default profile <b className="text-foreground">{doc.profile}</b> take its values for the settings marked with it;
-                the values here are for sessions without it.
-              </>
-            )}
+            {" "}Sessions on the default profile <b className="text-foreground">{doc.profile}</b> take its values for the settings marked with it;
+            the values here are for sessions without it.
           </>
         )}
       </p>
@@ -508,25 +457,8 @@ function findSetting(sections: { settings: Setting[] }[] | undefined, key: strin
   return undefined;
 }
 
-/**
- * The inference profile: in project scope, the project's own (its session restarts with it, as
- * from the chat footer); in server scope, the default profile new sessions start with.
- */
-function ProfileSlot({
-  scope,
-  project,
-  primary,
-  running,
-  defaultSetting,
-  enabled,
-}: {
-  scope: Scope;
-  project: Project | undefined;
-  primary: boolean;
-  running: string | null;
-  defaultSetting: Setting | undefined;
-  enabled: boolean;
-}) {
+/** The default inference profile new sessions start with (a project picks its own in the chat footer). */
+function ProfileSlot({ defaultSetting, enabled }: { defaultSetting: Setting | undefined; enabled: boolean }) {
   const qc = useQueryClient();
   const profiles = useProfiles(enabled);
   const [error, setError] = useState<string | null>(null);
@@ -542,20 +474,6 @@ function ProfileSlot({
     return (
       <span className="ml-auto text-xs text-muted-foreground" data-testid="settings-profile-slot" title="No profiles server is configured (profiles.serverUrl or slots.registryUrl).">
         No inference profiles
-      </span>
-    );
-  if (scope === "project" && primary)
-    return (
-      <span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="settings-profile-slot" title="This project's session is the terminal's own: /profile there switches it">
-        <Layers className="size-3.5" />
-        Profile <b className="text-foreground">{running ?? "config's own"}</b> (set in the terminal)
-      </span>
-    );
-  if (scope === "project")
-    return (
-      <span className="ml-auto flex items-center gap-1.5 text-xs text-muted-foreground" data-testid="settings-profile-slot">
-        <Layers className="size-3.5" />
-        {project && <ProfilePicker pid={project.id} busy={false} onChanged={() => void qc.invalidateQueries({ queryKey: ["settings"] })} />}
       </span>
     );
   const current = (defaultSetting?.value as string | null) ?? "";
@@ -585,13 +503,13 @@ function ProfileSlot({
   );
 }
 
-function SettingRow({ setting: s, pid, scope }: { setting: Setting; pid: string | null; scope: Scope }) {
+function SettingRow({ setting: s }: { setting: Setting }) {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [confirm, setConfirm] = useState<{ value: unknown } | null>(null);
   const save = useMutation({
-    mutationFn: ({ value, reset }: { value: unknown; reset?: boolean }) => settingsApi.set(pid, s.key, value, reset),
+    mutationFn: ({ value, reset }: { value: unknown; reset?: boolean }) => settingsApi.set(null, s.key, value, reset),
     onSuccess: (r, v) => {
       if (!r.ok) return setError(r.error ?? "Refused.");
       setError(null);
@@ -603,8 +521,6 @@ function SettingRow({ setting: s, pid, scope }: { setting: Setting; pid: string 
     },
     onError: (e) => setError(e instanceof Error ? e.message : String(e)),
   });
-  // In a project, a key its profile sets can't be changed here: the profile would put its value back.
-  const locked = scope === "project" && !!s.profile;
   const commit = (value: unknown) => {
     if (s.dangerous && value === true) setConfirm({ value });
     else save.mutate({ value });
@@ -623,20 +539,11 @@ function SettingRow({ setting: s, pid, scope }: { setting: Setting; pid: string 
           {s.profile && (
             <span
               className="inline-flex items-center gap-0.5 rounded bg-warning/15 px-1 text-[10px] font-medium text-warning"
-              title={
-                scope === "project"
-                  ? `Profile ${s.profile} sets this: choose another profile (or none) to change it.`
-                  : `Sessions on the default profile ${s.profile} use its value; this one is for sessions without it.`
-              }
+              title={`Sessions on the default profile ${s.profile} use its value; this one is for sessions without it.`}
               data-testid="setting-profile"
             >
               <Layers className="size-2.5" />
-              {scope === "project" ? `set by profile ${s.profile}` : `profile ${s.profile} overrides`}
-            </span>
-          )}
-          {!s.live && scope === "project" && !s.profile && (
-            <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground" title="The running session keeps its current value; new sessions use the new one.">
-              applies to new sessions
+              {`profile ${s.profile} overrides`}
             </span>
           )}
           {saved && <Check className="size-3.5 text-success" />}
@@ -646,16 +553,11 @@ function SettingRow({ setting: s, pid, scope }: { setting: Setting; pid: string 
       </div>
       <div className="flex min-w-0 items-start gap-1">
         <div className="min-w-0 flex-1">
-          {locked ? (
-            <div className="flex h-8 items-center truncate rounded-md border border-dashed px-2 font-mono text-xs text-muted-foreground" data-testid="setting-locked">
-              {s.display}
-            </div>
-          ) : (
-            <Editor setting={s} busy={save.isPending} onCommit={commit} onRemove={() => save.mutate({ value: null })} />
-          )}
+          <Editor setting={s} busy={save.isPending} onCommit={commit} onRemove={() => save.mutate({ value: null })} />
           {error && <div className="pt-1 text-xs text-destructive" data-testid="setting-error">{error}</div>}
+          <ProjectOverrideSlot setting={s} />
         </div>
-        {s.modified && s.type !== "secret" && !locked && (
+        {s.modified && s.type !== "secret" && (
           <Tip label={`Reset to default (${s.defaultDisplay})`}>
             <Button size="icon-sm" variant="ghost" disabled={save.isPending} onClick={() => save.mutate({ value: null, reset: true })} data-testid="setting-reset">
               <RotateCcw />
@@ -676,6 +578,53 @@ function SettingRow({ setting: s, pid, scope }: { setting: Setting; pid: string 
         }}
         onCancel={() => setConfirm(null)}
       />
+    </div>
+  );
+}
+
+/**
+ * Under an overridable setting (D157): "Override for this project", or the open project's own
+ * value with an editor and Reset to global. Nothing for the other settings: they are global only.
+ */
+function ProjectOverrideSlot({ setting: s }: { setting: Setting }) {
+  const ctx = useProjectOverrides();
+  if (!ctx || !rowOverridable(ctx.doc, s.key)) return null;
+  return <OverrideEditor setting={s} pid={ctx.pid} name={ctx.name} />;
+}
+
+function OverrideEditor({ setting: s, pid, name }: { setting: Setting; pid: string; name: string }) {
+  const ctx = useProjectOverrides();
+  const ops = useOverrideOps(pid);
+  const ov = overrideOf(ctx?.doc, s.key);
+  const why = ctx?.doc?.overridable.find((o) => o.key === s.key)?.why;
+  if (!ov)
+    return (
+      <div className="pt-1">
+        <button
+          className="text-[11px] text-primary hover:underline disabled:opacity-50"
+          disabled={ops.busy}
+          title={why}
+          onClick={() => ops.set.mutate({ key: s.key, value: s.value })}
+          data-testid="setting-override"
+        >
+          Override for this project
+        </button>
+        {ops.error && <div className="text-xs text-destructive">{ops.error}</div>}
+      </div>
+    );
+  const mine: Setting = { ...s, value: ov.value as Setting["value"], display: ov.display, modified: false, profile: null };
+  return (
+    <div className="mt-1.5 rounded-md border border-primary/40 bg-primary/5 p-1.5" data-testid="setting-project-override">
+      <div className="flex items-center gap-1 pb-1 text-[11px] text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate">
+          <b className="text-foreground">{name}</b> overrides it
+        </span>
+        <button className="shrink-0 text-primary hover:underline disabled:opacity-50" disabled={ops.busy} onClick={() => ops.reset.mutate(s.key)} data-testid="setting-override-reset">
+          Reset to global
+        </button>
+      </div>
+      <Editor setting={mine} busy={ops.busy} onCommit={(v) => ops.set.mutate({ key: s.key, value: v })} onRemove={() => ops.reset.mutate(s.key)} />
+      {ops.error && <div className="pt-1 text-xs text-destructive">{ops.error}</div>}
     </div>
   );
 }
