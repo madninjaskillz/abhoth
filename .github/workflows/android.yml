@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -22,11 +22,15 @@ env:
 jobs:
   # The Android app (mobile/, D160): the proxy's tests and clippy, then the APK. GitHub-hosted:
   # its image has the Android SDK, the NDK and Java 17 (the self-hosted runners have none).
-  # Unsigned until the signing key is set up (a debug-signed APK, kept 3 days as the run's
-  # artifact; not attached to releases yet).
+  # Every run: a debug APK started on an emulator (both kept 3 days as the run's artifact). On a
+  # release tag: the release APK signed with the release key (secrets ANDROID_KEYSTORE_B64,
+  # ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD, ANDROID_KEY_ALIAS) and attached to the
+  # release as abhoth-<version>-android-arm64.apk, which the app's update check looks for.
+  # Notifications (FCM): with the GOOGLE_SERVICES_JSON secret (base64) the APK can receive them;
+  # without it a placeholder builds the same code, which never receives (notifications off).
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: mobile
@@ -72,6 +76,20 @@ jobs:
           sed -i 's/getByName("release") {/getByName("release") {\n            manifestPlaceholders["usesCleartextTraffic"] = "true"/' "$gradle"
           grep -n usesCleartextTraffic "$gradle" src-tauri/gen/android/app/src/main/AndroidManifest.xml
 
+      - name: Notifications (FCM)
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          gs=android/google-services.placeholder.json
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            gs="$RUNNER_TEMP/google-services.json"
+            printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > "$gs"
+            echo "Firebase: the project's google-services.json"
+          else
+            echo "Firebase: placeholder (no GOOGLE_SERVICES_JSON secret; notifications stay off)"
+          fi
+          python3 android/patch.py src-tauri/gen/android "$gs"
+
       - name: Build the APK (arm64, and x86_64 for the emulator)
         run: |
           export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
@@ -80,6 +98,35 @@ jobs:
           find src-tauri/gen/android -name '*.apk' -exec ls -la {} \;
           mkdir -p "$RUNNER_TEMP/apk"
           cp "$(find src-tauri/gen/android -name '*.apk' | head -1)" "$RUNNER_TEMP/apk/abhoth-android-debug.apk"
+
+      # The release APK, signed with the release key (tags only).
+      - name: Release APK (signed)
+        if: startsWith(github.ref, 'refs/tags/abhoth-v')
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          version="${GITHUB_REF_NAME#abhoth-v}"
+          npx tauri android build --apk --target aarch64
+          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*release*' -name '*.apk' | head -1)
+          echo "unsigned: $unsigned"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          ks="$RUNNER_TEMP/release.jks"
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
+          "$tools/zipalign" -f -p 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+          out="$RUNNER_TEMP/apk/abhoth-$version-android-arm64.apk"
+          "$tools/apksigner" sign --ks "$ks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+            --out "$out" "$RUNNER_TEMP/aligned.apk"
+          rm -f "$ks" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --print-certs "$out" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          ls -la "$out"
 
       # Smoke test: the app starts on an emulator and shows its connect page (a screenshot in the
       # artifact). Best effort: emulators on hosted runners can be slow to boot.
@@ -116,3 +163,19 @@ jobs:
             ${{ runner.temp }}/apk/*.png
           retention-days: 3
           if-no-files-found: error
+
+      # The release is made by CI's package job (Velopack); wait for it, then attach the APK.
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/abhoth-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#abhoth-v}"
+          for i in $(seq 1 90); do
+            gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            echo "waiting for the release ($i)"; sleep 30
+          done
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber \
+            "$RUNNER_TEMP/apk/abhoth-$version-android-arm64.apk"
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep android

@@ -9,6 +9,10 @@
 //!   (the hub's consent page in this webview, back to `/sso/device-callback`).
 //! * `/local/state`, `/local/connect`, `/local/sign-out`, `/local/update` are the app's own.
 //! * The hub's cookies never reach the webview; a refused key (revoked) signs the app out.
+//! * Notifications (FCM, when the APK has Firebase): the Android side keeps the registration
+//!   token in `<files>/fcm-token`; [`push_loop`] registers it at the hub with the device key, and
+//!   writes `<files>/abhoth-device-dir` so the notification actions (Allow, Deny, Answer) can
+//!   find the key and answer the hub themselves.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -107,7 +111,58 @@ pub async fn start(
     tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
+    if let Some(files) = files_dir(data_dir) {
+        let _ = std::fs::create_dir_all(&files);
+        let _ = std::fs::write(
+            files.join(DEVICE_DIR_FILE),
+            data_dir.to_string_lossy().as_bytes(),
+        );
+        tokio::spawn(push_loop(app.clone(), files));
+    }
     Ok(app)
+}
+
+/// The app id (Android: its private folder is named after it).
+pub const APP_ID: &str = "app.abhoth.mobile";
+/// The FCM registration token, written by the Android side.
+pub const TOKEN_FILE: &str = "fcm-token";
+/// Where `device.json` is, for the Android side's notification actions.
+pub const DEVICE_DIR_FILE: &str = "abhoth-device-dir";
+
+/// Android's `Context.getFilesDir()` for this app: `<…>/app.abhoth.mobile/files`, found from the
+/// app's data folder (somewhere under the app's private folder). `None` elsewhere.
+pub fn files_dir(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    data_dir
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == APP_ID))
+        .map(|a| a.join("files"))
+}
+
+/// Registers the phone's FCM token at the hub whenever it (or the key) changes.
+async fn push_loop(app: Arc<App>, files: std::path::PathBuf) {
+    let mut done: Option<(String, String)> = None;
+    loop {
+        let token = std::fs::read_to_string(files.join(TOKEN_FILE))
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if let (Some(token), Some((hub, key))) = (token, app.hub_and_key())
+            && done.as_ref() != Some(&(token.clone(), key.clone()))
+        {
+            let r = app
+                .http
+                .post(format!("{hub}{}", crate::device::PUSH_REGISTER_PATH))
+                .bearer_auth(&key)
+                .json(&json!({"token": token, "platform": app.platform}))
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await;
+            if r.is_ok_and(|r| r.status().is_success()) {
+                done = Some((token, key));
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
 }
 
 pub fn routes(app: Arc<App>) -> Router {
@@ -395,11 +450,7 @@ async fn update_check(State(app): State<Arc<App>>) -> Response {
         .trim_start_matches("abhoth-v")
         .trim_start_matches('v')
         .to_string();
-    let apk = v["assets"].as_array().into_iter().flatten().find_map(|a| {
-        let name = a["name"].as_str()?;
-        name.ends_with(".apk")
-            .then(|| a["browser_download_url"].as_str().map(str::to_string))?
-    });
+    let apk = release_apk(&v);
     no_store(json!({
         "current": app.version,
         "latest": latest,
@@ -407,6 +458,19 @@ async fn update_check(State(app): State<Arc<App>>) -> Response {
         "url": apk,
         "notes": v["html_url"],
     }))
+}
+
+/// The release's APK download: the signed `abhoth-<v>-android-arm64.apk` (any `.apk`
+/// otherwise).
+pub fn release_apk(release: &Value) -> Option<String> {
+    let assets: Vec<&Value> = release["assets"].as_array().into_iter().flatten().collect();
+    let url = |a: &&Value| a["browser_download_url"].as_str().map(str::to_string);
+    let name = |a: &&Value| a["name"].as_str().unwrap_or("").to_string();
+    assets
+        .iter()
+        .find(|a| name(a).ends_with("-android-arm64.apk"))
+        .or_else(|| assets.iter().find(|a| name(a).ends_with(".apk")))
+        .and_then(url)
 }
 
 // ---- the proxy ----
@@ -599,6 +663,34 @@ async fn websocket(app: Arc<App>, req: Request, hub: String, key: String, pq: St
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_update_check_takes_the_signed_apk() {
+        let rel = serde_json::json!({"assets": [
+            {"name": "abhoth-0.16.49-win-x64.zip", "browser_download_url": "https://x/zip"},
+            {"name": "abhoth-android-debug.apk", "browser_download_url": "https://x/debug"},
+            {"name": "abhoth-0.16.49-android-arm64.apk", "browser_download_url": "https://x/arm64"},
+        ]});
+        assert_eq!(super::release_apk(&rel).as_deref(), Some("https://x/arm64"));
+        assert_eq!(super::release_apk(&serde_json::json!({"assets": []})), None);
+    }
+
+    #[test]
+    fn the_android_files_folder_is_found_from_the_data_folder() {
+        use std::path::Path;
+        assert_eq!(
+            super::files_dir(Path::new("/data/user/0/app.abhoth.mobile")),
+            Some(Path::new("/data/user/0/app.abhoth.mobile/files").to_path_buf())
+        );
+        assert_eq!(
+            super::files_dir(Path::new("/data/user/0/app.abhoth.mobile/files/x")),
+            Some(Path::new("/data/user/0/app.abhoth.mobile/files").to_path_buf())
+        );
+        assert_eq!(
+            super::files_dir(Path::new("/home/me/.local/share/abhoth")),
+            None
+        );
+    }
+
     use super::*;
 
     async fn started() -> (Arc<App>, tempfile::TempDir) {

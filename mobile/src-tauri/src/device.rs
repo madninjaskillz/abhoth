@@ -12,6 +12,8 @@ pub const DEVICE_CLIENT_ID: &str = "abhoth-device";
 pub const DEVICE_TOKEN_PATH: &str = "/api/oauth/device-token";
 pub const CALLBACK_PATH: &str = "/sso/device-callback";
 pub const AUTHORIZE_PAGE: &str = "/oauth/authorize";
+/// The phone's push registration at the hub (`orca_core::sync::PUSH_REGISTER_PATH`).
+pub const PUSH_REGISTER_PATH: &str = "/api/push/register";
 
 /// What the app keeps (`device.json`, in the app's own data folder).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
