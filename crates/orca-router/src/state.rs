@@ -108,6 +108,7 @@ impl AppState {
         *self.base.write().unwrap() = snap.config.clone();
         if let Some(f) = self.overlay.get() {
             f(&mut snap.config);
+            snap.read_cloud_keys();
         }
         self.log.reopen(snap.config.settings.request_log.as_deref());
         *self.snap.write().unwrap() = Arc::new(snap);

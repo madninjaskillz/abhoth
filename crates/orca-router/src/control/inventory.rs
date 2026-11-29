@@ -667,6 +667,7 @@ pub fn view(c: &ControlConfig) -> Value {
         "servers": servers,
         "engines": engines,
         "models": models,
+        "cloud": super::cloud::view(c),
     })
 }
 

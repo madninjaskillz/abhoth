@@ -1336,7 +1336,7 @@ pub async fn background(st: Arc<AppState>) {
                 .config
                 .upstreams
                 .iter()
-                .filter(|(_, u)| !u.is_virtual())
+                .filter(|(_, u)| !u.is_virtual() && !u.cloud)
             {
                 let busy = if !u.online {
                     Some(false)

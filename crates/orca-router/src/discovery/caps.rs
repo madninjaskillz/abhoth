@@ -76,7 +76,7 @@ impl CapsCache {
 pub async fn refresh(cache: &CapsCache, http: &reqwest::Client, snap: &Snapshot) {
     let mut set = tokio::task::JoinSet::new();
     for (id, u) in &snap.config.upstreams {
-        if !u.online || u.is_virtual() || u.url.is_empty() || !cache.stale(id, &u.url) {
+        if !u.online || u.is_virtual() || u.cloud || u.url.is_empty() || !cache.stale(id, &u.url) {
             continue;
         }
         let (id, url, served) = (id.clone(), u.url.clone(), u.served_id.clone());

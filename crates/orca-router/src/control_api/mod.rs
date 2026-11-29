@@ -622,6 +622,23 @@ async fn inventory_api(
                 Err(e) => err(502, &e),
             }
         }
+        // D156: a Cloud provider's key, into a 0600 file; the form then points router.toml at it.
+        (Method::PUT, "inventory", ["cloud-key", id]) => match svc.set_cloud_key(id, &s("key")) {
+            Ok(f) => {
+                svc.backend
+                    .record(who, "cloud-key.set", "cloud", id, "", "", "");
+                ok(&json!({"file": f.map(|f| f.to_string_lossy().to_string()), "set": true}))
+            }
+            Err(e) => fail(e),
+        },
+        (Method::DELETE, "inventory", ["cloud-key", id]) => match svc.set_cloud_key(id, "") {
+            Ok(_) => {
+                svc.backend
+                    .record(who, "cloud-key.remove", "cloud", id, "", "", "");
+                ok(&json!({"file": null, "set": false}))
+            }
+            Err(e) => fail(e),
+        },
         (Method::GET, "hf", ["token"]) => ok(&svc.token_view(&c)),
         (Method::PUT, "hf", ["token"]) => match svc.set_token(&s("token")) {
             Ok(()) => {

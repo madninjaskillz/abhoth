@@ -384,6 +384,8 @@ fn expand_refuses_bad_configs() {
             online: true,
             catalog_model: None,
             held: false,
+            cloud: false,
+            key_env: None,
         },
     );
     assert!(
@@ -410,6 +412,8 @@ fn expand_refuses_bad_configs() {
             online: true,
             catalog_model: None,
             held: false,
+            cloud: false,
+            key_env: None,
         },
     );
     assert!(crate::config::validate(&c).is_err());

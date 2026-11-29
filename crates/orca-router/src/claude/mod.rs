@@ -163,6 +163,8 @@ pub fn expand(c: &mut RouterConfig) -> Result<(), String> {
             online: true,
             catalog_model: None,
             held: false,
+            cloud: false,
+            key_env: None,
         },
     );
     for (name, model) in &cc.routes {

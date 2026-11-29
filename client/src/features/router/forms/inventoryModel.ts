@@ -1,7 +1,7 @@
 // The router inventory (D152) as data for the forms: servers -> cards -> engines allowed per
 // model type, the engine catalog and capabilities, models with their computed engine list, and
 // Hugging Face results. Pure functions only (tested with plain node): the edits each form sends.
-import type { FormEdit } from "./formModel";
+import type { FormEdit, Json } from "./formModel";
 
 export type ModelKind = "llm" | "tts" | "stt" | "image" | "music" | "embedding" | "video";
 
@@ -143,6 +143,97 @@ export interface Inventory {
   engines: InvEngine[];
   models: InvModel[];
   roles?: ComponentRole[];
+  /** Cloud providers (router.toml `[upstreams.*]` of kind openai/anthropic; D156). */
+  cloud?: CloudProvider[];
+}
+
+// ── Cloud providers (D156): routed as a card `cloud-<id>`, a deployment per model ─────────────
+
+export interface CloudProvider {
+  id: string;
+  kind: "openai" | "anthropic";
+  baseUrl: string;
+  /** `secret:<id>`: the key's reference (never the key). */
+  keyRef?: string | null;
+  keySet: boolean;
+  models: string[];
+  enabled: boolean;
+  concurrency?: number | null;
+  card: string;
+  /** On, with models and a base URL: the gateway routes it. */
+  routed: boolean;
+}
+
+export const CLOUD_KINDS: { id: string; label: string; kind: "openai" | "anthropic"; baseUrl: string }[] = [
+  { id: "openai", label: "OpenAI", kind: "openai", baseUrl: "https://api.openai.com/v1" },
+  { id: "anthropic", label: "Anthropic", kind: "anthropic", baseUrl: "https://api.anthropic.com" },
+  { id: "openrouter", label: "OpenRouter", kind: "openai", baseUrl: "https://openrouter.ai/api/v1" },
+  { id: "other", label: "Other OpenAI-compatible", kind: "openai", baseUrl: "" },
+];
+
+export interface CloudForm {
+  id: string;
+  kind: "openai" | "anthropic";
+  baseUrl: string;
+  models: string;
+  concurrency: string;
+  enabled: boolean;
+}
+
+/** A provider id: it names a card (`cloud-<id>`) and a key file. */
+export function validateCloudId(id: string, taken: string[]): string | null {
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) return "lower-case letters, digits, - and _ (up to 32)";
+  if (taken.includes(id)) return "there is a provider (or upstream) with that name";
+  return null;
+}
+
+export function parseModelList(text: string): string[] {
+  return [...new Set(text.split(/[\n,]/).map((m) => m.trim()).filter(Boolean))];
+}
+
+/** What the form checks before saving (null: fine). */
+export function cloudFormError(f: CloudForm, taken: string[], isNew: boolean, keyTyped: boolean, keySet: boolean): string | null {
+  if (isNew) {
+    const e = validateCloudId(f.id, taken);
+    if (e) return `Name: ${e}`;
+  }
+  if (!/^https?:\/\/[^\s]+$/.test(f.baseUrl.trim())) return "Base URL: http(s)://…";
+  if (parseModelList(f.models).length === 0) return "List at least one model (the provider's own ids).";
+  if (f.concurrency.trim() && !(Number(f.concurrency) >= 1)) return "Concurrent requests: a number, at least 1";
+  if (!keyTyped && !keySet) return "Paste the provider's API key.";
+  return null;
+}
+
+/** router.toml edits for a provider; `keyFile`: where a newly typed key was stored. */
+export function cloudEdits(f: CloudForm, keyFile: string | null, existingRef: string | null | undefined): FormEdit[] {
+  const edits: FormEdit[] = [];
+  const keyId = `${f.id}-key`;
+  if (keyFile) edits.push({ path: ["secrets", keyId], value: { file: keyFile } });
+  const v: Record<string, Json> = {
+    kind: f.kind,
+    base_url: f.baseUrl.trim(),
+    models: parseModelList(f.models),
+    enabled: f.enabled,
+  };
+  const ref = keyFile ? `secret:${keyId}` : existingRef;
+  if (ref) v.key = ref;
+  const n = Number(f.concurrency);
+  v.limits = f.concurrency.trim() && n >= 1 ? { concurrency: Math.floor(n) } : { concurrency: null };
+  edits.push({ path: ["upstreams", f.id], value: v });
+  return edits;
+}
+
+/** Remove a provider (and its key's secret entry when the form made it). */
+export function removeCloudEdits(p: CloudProvider): FormEdit[] {
+  const edits: FormEdit[] = [{ path: ["upstreams", p.id], value: null }];
+  if (p.keyRef === `secret:${p.id}-key`) edits.push({ path: ["secrets", `${p.id}-key`], value: null });
+  return edits;
+}
+
+export function cloudFormOf(p?: CloudProvider): CloudForm {
+  return p
+    ? { id: p.id, kind: p.kind, baseUrl: p.baseUrl, models: p.models.join("\n"), concurrency: p.concurrency ? String(p.concurrency) : "", enabled: p.enabled }
+    : { id: "", kind: "openai", baseUrl: CLOUD_KINDS[0].baseUrl, models: "", concurrency: "", enabled: true };
 }
 
 export interface DetectedGpu { index: number; uuid: string; name: string; vramGib?: number | null; card?: string | null }

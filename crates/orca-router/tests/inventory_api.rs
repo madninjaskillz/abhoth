@@ -526,3 +526,121 @@ async fn a_host_without_browsing_says_so() {
     let req = serde_json::to_value(&fake.requests()[0]).unwrap();
     assert_eq!(req["args"]["path"], "/srv/models", "{req}");
 }
+
+/// D156: a Cloud provider's key goes into a 0600 file (never the config, never echoed), the
+/// form's edits check clean, and the inventory lists the provider with only whether its key is
+/// readable.
+#[tokio::test]
+async fn cloud_providers_key_file_edits_and_view() {
+    let r = start_with(
+        |t| {
+            let state = t
+                .lines()
+                .find_map(|l| l.strip_prefix("state_dir = \""))
+                .and_then(|l| l.strip_suffix('"'))
+                .unwrap()
+                .to_string();
+            format!(
+                "{t}\n[secrets.ex-key]\nfile = \"{state}/secrets/cloud-ex\"\n\n[upstreams.ex]\nkind = \"openai\"\nbase_url = \"https://api.example.invalid/v1\"\nkey = \"secret:ex-key\"\nmodels = [\"example-model\"]\n"
+            )
+        },
+        None,
+    )
+    .await;
+    let state = r
+        .dir
+        .path()
+        .join("state")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let h = admin(&r).await;
+    let c = reqwest::Client::new();
+    let view = || async {
+        c.get(format!("{}/admin/api/inventory", r.url))
+            .headers(h.clone())
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let v = view().await;
+    assert_eq!(v["cloud"][0]["id"], "ex");
+    assert_eq!(v["cloud"][0]["keySet"], false);
+    assert_eq!(v["cloud"][0]["card"], "cloud-ex");
+    assert_eq!(v["cloud"][0]["routed"], true);
+
+    let bad = c
+        .put(format!("{}/admin/api/inventory/cloud-key/Bad!", r.url))
+        .headers(h.clone())
+        .json(&json!({"key": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 422);
+    let t = c
+        .put(format!("{}/admin/api/inventory/cloud-key/ex", r.url))
+        .headers(h.clone())
+        .json(&json!({"key": "placeholder-cloud-key-value"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t.status(), 200);
+    let body = t.text().await.unwrap();
+    assert!(body.contains("cloud-ex") && !body.contains("placeholder-cloud"));
+    let v = view().await;
+    assert_eq!(v["cloud"][0]["keySet"], true);
+    assert!(!v.to_string().contains("placeholder-cloud"));
+    assert!(
+        !std::fs::read_to_string(&r.toml)
+            .unwrap()
+            .contains("placeholder-cloud")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let f = r.dir.path().join("state/secrets/cloud-ex");
+        assert_eq!(
+            std::fs::metadata(f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    // the edits the Cloud form sends for a new provider check clean
+    let edits = json!([
+        {"path": ["secrets", "other-key"], "value": {"file": format!("{state}/secrets/cloud-other")}},
+        {"path": ["upstreams", "other"], "value": {"kind": "anthropic", "base_url": "https://api.anthropic.example.invalid", "key": "secret:other-key", "models": ["claude-example"], "limits": {"concurrency": 4}}}
+    ]);
+    let v: Value = c
+        .post(format!("{}/admin/api/config/edit", r.url))
+        .headers(h.clone())
+        .json(&json!({"edits": edits}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["check"]["ok"], true, "{v}");
+
+    let gone = c
+        .delete(format!("{}/admin/api/inventory/cloud-key/ex", r.url))
+        .headers(h.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 200);
+    assert_eq!(view().await["cloud"][0]["keySet"], false);
+    let audit: Value = c
+        .get(format!("{}/admin/api/audit", r.url))
+        .headers(h)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(audit.to_string().contains("cloud-key.set"));
+}

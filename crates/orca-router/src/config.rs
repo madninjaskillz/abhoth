@@ -145,6 +145,13 @@ pub struct Upstream {
     /// of its own and is not `online`, but it is not down either (on-demand may switch it).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// A Cloud provider (router.toml `[upstreams.*]`, D156): paid per token, so never probed,
+    /// switched or picked for the plain `/` pool.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloud: bool,
+    /// The key from this environment variable instead of `key_file` (an `env` secret).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_env: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -481,6 +488,9 @@ impl Snapshot {
         validate(&config)?;
         let mut keys = HashMap::new();
         for (card, up) in &config.upstreams {
+            if up.cloud {
+                continue;
+            }
             if let Some(f) = up.key_file.as_deref().filter(|f| !f.is_empty()) {
                 let p = resolve(base_dir, f);
                 let k = std::fs::read_to_string(&p)
@@ -491,12 +501,41 @@ impl Snapshot {
                 }
             }
         }
-        Ok(Self {
+        let mut s = Self {
             config,
             keys,
             sig: None,
             loaded_at: SystemTime::now(),
-        })
+        };
+        s.read_cloud_keys();
+        Ok(s)
+    }
+
+    /// The Cloud providers' keys (added by the control plane's overlay, after the file's own
+    /// keys were read): from their secret's file or environment variable. A key that can't be
+    /// read leaves the provider without one (its requests are refused upstream, and logged).
+    pub fn read_cloud_keys(&mut self) {
+        for (card, up) in &self.config.upstreams {
+            if !up.cloud {
+                continue;
+            }
+            let k = match (&up.key_file, &up.key_env) {
+                (Some(f), _) if !f.is_empty() => std::fs::read_to_string(f).ok(),
+                (_, Some(e)) => std::env::var(e).ok(),
+                _ => None,
+            };
+            match k.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+                Some(k) => {
+                    self.keys.insert(card.clone(), k);
+                }
+                None => {
+                    if up.key_file.is_some() || up.key_env.is_some() {
+                        tracing::warn!("cloud upstream {card}: its key can't be read");
+                    }
+                    self.keys.remove(card);
+                }
+            }
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -513,12 +552,14 @@ impl Snapshot {
     pub fn with_config(&self, mut config: RouterConfig) -> Result<Self, String> {
         crate::claude::expand(&mut config)?;
         validate(&config)?;
-        Ok(Self {
+        let mut s = Self {
             config,
             keys: self.keys.clone(),
             sig: None,
             loaded_at: self.loaded_at,
-        })
+        };
+        s.read_cloud_keys();
+        Ok(s)
     }
 
     /// The Bearer key for a card's engine.
@@ -541,20 +582,21 @@ impl Snapshot {
 
     /// Cards a qfn-lb style prefix addresses: "a" / "b" = that card, an engine name = its cards.
     pub fn lb_cards(&self, prefix: &str) -> Option<Vec<String>> {
-        // the Claude engine's virtual card has no HTTP surface to pass through to
+        // the Claude engine's virtual card has no HTTP surface to pass through to, and a Cloud
+        // provider's raw API (with the router's key) is never passed through
         if let Some((card, u)) = self
             .config
             .upstreams
             .iter()
             .find(|(c, _)| c.eq_ignore_ascii_case(prefix))
         {
-            return (!u.is_virtual()).then(|| vec![card.clone()]);
+            return (!u.is_virtual() && !u.cloud).then(|| vec![card.clone()]);
         }
         let cards: Vec<String> = self
             .config
             .upstreams
             .iter()
-            .filter(|(_, u)| !u.is_virtual() && u.engine.eq_ignore_ascii_case(prefix))
+            .filter(|(_, u)| !u.is_virtual() && !u.cloud && u.engine.eq_ignore_ascii_case(prefix))
             .map(|(c, _)| c.clone())
             .collect();
         (!cards.is_empty()).then_some(cards)
@@ -564,7 +606,7 @@ impl Snapshot {
     pub fn main_pool(&self) -> Vec<String> {
         let mut by_engine: IndexMap<&str, (u32, bool)> = IndexMap::new();
         for (c, u) in &self.config.upstreams {
-            if !u.online || u.is_virtual() {
+            if !u.online || u.is_virtual() || u.cloud {
                 continue;
             }
             let e = by_engine.entry(u.engine.as_str()).or_default();
@@ -577,7 +619,7 @@ impl Snapshot {
         self.config
             .upstreams
             .iter()
-            .filter(|(_, u)| u.online && !u.is_virtual() && u.engine == *engine)
+            .filter(|(_, u)| u.online && !u.is_virtual() && !u.cloud && u.engine == *engine)
             .map(|(c, _)| c.clone())
             .collect()
     }

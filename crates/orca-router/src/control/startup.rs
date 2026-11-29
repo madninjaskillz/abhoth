@@ -326,6 +326,8 @@ pub fn on_demand_models(c: &ControlConfig) -> IndexMap<String, OnDemandModel> {
 
 /// The overlay: what `router.toml` and the running cards change in a loaded `router.json`.
 pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterConfig) {
+    // Cloud providers are cards of their own (D156), whatever runs on the GPUs.
+    super::cloud::expand(c, rc);
     let od = &mut rc.on_demand;
     wiring::apply_on_demand(c, server, od);
     let models = on_demand_models(c);

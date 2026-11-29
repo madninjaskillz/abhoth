@@ -64,7 +64,9 @@ export const TabsContent = React.forwardRef<
   React.ElementRef<typeof TabsPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.Content>
 >(({ className, ...props }, ref) => (
-  <TabsPrimitive.Content ref={ref} className={cn("focus-visible:outline-none", className)} {...props} />
+  // An inactive panel is `hidden`, but a `flex` class would show it again (and share the height):
+  // the state wins.
+  <TabsPrimitive.Content ref={ref} className={cn("focus-visible:outline-none", className, "data-[state=inactive]:hidden")} {...props} />
 ));
 TabsContent.displayName = TabsPrimitive.Content.displayName;
 

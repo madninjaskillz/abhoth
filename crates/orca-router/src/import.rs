@@ -131,6 +131,8 @@ pub fn from_litellm(
                     online: true,
                     catalog_model: None,
                     held: false,
+                    cloud: false,
+                    key_env: None,
                 },
             );
         }

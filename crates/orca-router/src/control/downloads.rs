@@ -290,6 +290,31 @@ impl Service {
         })
     }
 
+    /// Where the admin pages keep a Cloud provider's key (D156): `<state>/secrets/cloud-<id>`.
+    pub fn cloud_key_file(&self, id: &str) -> PathBuf {
+        self.state_dir.join("secrets").join(format!("cloud-{id}"))
+    }
+
+    /// Store a Cloud provider's key (0600), never echoed; the file it is in (router.toml's
+    /// `[secrets.<id>-key] file` points there). Empty = remove.
+    pub fn set_cloud_key(&self, id: &str, key: &str) -> Result<Option<PathBuf>, String> {
+        if !super::cloud::valid_id(id) {
+            return Err("a provider id is lower-case letters, digits, - and _".into());
+        }
+        let (t, f) = (key.trim(), self.cloud_key_file(id));
+        if t.is_empty() {
+            let _ = std::fs::remove_file(&f);
+            return Ok(None);
+        }
+        if t.len() > 4096 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err("that does not look like an API key".into());
+        }
+        let dir = f.parent().ok_or("no secrets folder")?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        super::builtins::write_atomic(&f, t.as_bytes(), Some(0o600))?;
+        Ok(Some(f))
+    }
+
     /// Store the token (0600), never echoed. Empty = remove.
     pub fn set_token(&self, token: &str) -> Result<(), String> {
         let t = token.trim();

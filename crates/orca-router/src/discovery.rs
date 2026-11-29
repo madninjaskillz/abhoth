@@ -113,6 +113,11 @@ fn is_claude(engine: Option<&str>) -> bool {
     engine.is_some_and(|e| e.eq_ignore_ascii_case("claude-cli") || e.eq_ignore_ascii_case("claude"))
 }
 
+/// A Cloud provider's deployment (D156): `cloud-openai`, `cloud-anthropic`.
+fn is_cloud(engine: Option<&str>) -> bool {
+    engine.is_some_and(|e| e.starts_with(crate::control::cloud::ENGINE_PREFIX))
+}
+
 /// The router's identification document for a caller at `peer`.
 pub async fn info(st: &AppState, peer: Option<IpAddr>) -> RouterInfo {
     let snap = st.snapshot();
@@ -246,7 +251,8 @@ pub fn model_of(
 ) -> RouterModel {
     let mi = &d.model_info;
     let engine = engine_of(snap, d);
-    let claude = is_claude(engine.as_deref());
+    // Claude and Cloud providers: no cards to ask, always "cloud", no live/cold.
+    let claude = is_claude(engine.as_deref()) || is_cloud(engine.as_deref());
     let efforts = d.effort_levels().unwrap_or_default();
     let int = |k: &str| mi.get(k).and_then(Value::as_i64).filter(|n| *n > 0);
     // The engines on its online cards (not the relay's, not Claude's).

@@ -13,6 +13,7 @@
 pub mod browse;
 pub mod builtins;
 pub mod caps;
+pub mod cloud;
 pub mod downloads;
 pub mod driver;
 pub mod drivers;

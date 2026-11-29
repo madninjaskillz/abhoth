@@ -139,6 +139,18 @@ beside the existing ones, so a version without Local Engines still reads the fol
    Anthropic goes through its OpenAI-compatible endpoint (`/v1/chat/completions`). The router
    admin's Inventory gets a **Cloud** group beside Servers & cards and Migo machines: add a
    provider (kind, base URL, key into `[secrets]`, models, prices, limits).
+
+   Shipped: `control/cloud.rs` adds, in the control plane's overlay, a card `cloud-<id>` per
+   enabled provider with models (url = the base URL without `/v1`, lanes = `limits.concurrency`
+   or 8, the key from its secret's file or environment variable, read into the snapshot and
+   never written to router.json) and a deployment per model (its own name, or `<id>/<model>`
+   when a card already serves that name, so a local model never turns into a paid one). Cloud
+   cards are never probed, switched, slot-polled, picked for `/` or passed through raw;
+   discovery shows their models as `cloud`. The admin page's **Cloud** tab (Inventory) adds,
+   edits and removes providers through the usual edit, review and audited save; a typed key
+   goes to `PUT /admin/api/inventory/cloud-key/<id>` (a 0600 file under the router's state
+   dir, never echoed) and router.toml gets `[secrets.<id>-key] file = …`. Prices (`$/MTok`)
+   become LiteLLM's `input_cost_per_token` / `output_cost_per_token` in the model info.
 3. **Migration** (on the first load of a version with Local Engines; nothing is deleted):
    - server mode's `lmStudio.baseUrl`, `apiKey`, `models` → an unmanaged `llm` endpoint
      `llm-server` (Engine default when `models` is empty), the default LLM engine;

@@ -145,6 +145,9 @@ export const routerApi = {
   hfToken: () => call<{ set: boolean; from: string }>("GET", `${R()}/hf/token`),
   hfSetToken: (token: string) => call<{ set: boolean; from: string }>("PUT", `${R()}/hf/token`, { token }),
   hfRemoveToken: () => call<{ set: boolean; from: string }>("DELETE", `${R()}/hf/token`),
+  /** D156: a Cloud provider's key into a 0600 file on the router host (never echoed); the file. */
+  setCloudKey: (id: string, key: string) => call<{ file: string | null; set: boolean }>("PUT", `${R()}/inventory/cloud-key/${encodeURIComponent(id)}`, { key }),
+  removeCloudKey: (id: string) => call<{ file: null; set: false }>("DELETE", `${R()}/inventory/cloud-key/${encodeURIComponent(id)}`),
   downloads: () => call<DownloadJob[]>("GET", `${R()}/downloads`),
   startDownload: (r: { server: string; repo: string; revision?: string | null; files: HfFile[]; model?: string; gated?: boolean; dir?: string }) =>
     call<DownloadJob>("POST", `${R()}/downloads`, r),

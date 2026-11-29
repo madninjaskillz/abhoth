@@ -5,7 +5,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle, ArrowDown, ArrowUp, Cable, Check, Cpu, Download, ExternalLink, HardDrive, Loader2, Lock, Pause, Play, Plus, RefreshCw, Search, Server, Trash2, X,
+  AlertTriangle, ArrowDown, ArrowUp, Cable, Check, Cloud, Cpu, Download, ExternalLink, HardDrive, Loader2, Lock, Pause, Play, Plus, RefreshCw, Search, Server, Trash2, X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
@@ -16,6 +16,7 @@ import { Check2, Field, FormDialog, Grid, ReviewDialog, Select, Text, errText } 
 import { useEditFlow } from "./SetupForms";
 import { PathField } from "./FolderBrowser";
 import { BridgedMachinesPane } from "./BridgedMachines";
+import { CloudPane } from "./CloudForms";
 import {
   KIND_LABELS, cardEnginesEdit, enginesFor, enginesForKind, fitSummary, fmtGib, modelEngineEdits, modelIdFromRepo, moved, newCardEdits, newModelEdits,
   cleanPath, newServerEdits, nextCardId, nextStep, pct, placementLine, repoDir, toggled, validModelDir, validateServerId,
@@ -54,6 +55,7 @@ export function InventoryForms({ onBridgeTokens, single, onAddEngine }: { onBrid
           <TabsList>
             <TabsTrigger value="servers" data-testid="inv-servers"><Server className="mr-1 size-3.5" />{single ? "This PC & cards" : "Servers & cards"}{ownServers(i).length > 0 && <Badge variant="secondary" className="ml-1">{ownServers(i).length}</Badge>}</TabsTrigger>
             {!single && <TabsTrigger value="bridged" data-testid="inv-bridged-tab"><Cable className="mr-1 size-3.5" />Migo machines{bridgedServers(i).length > 0 && <Badge variant="secondary" className="ml-1">{bridgedServers(i).length}</Badge>}</TabsTrigger>}
+            {!single && <TabsTrigger value="cloud" data-testid="inv-cloud-tab"><Cloud className="mr-1 size-3.5" />Cloud{(i.cloud?.length ?? 0) > 0 && <Badge variant="secondary" className="ml-1">{i.cloud!.length}</Badge>}</TabsTrigger>}
             <TabsTrigger value="engines" data-testid="inv-engines"><Cpu className="mr-1 size-3.5" />Engines</TabsTrigger>
             <TabsTrigger value="models" data-testid="inv-models"><HardDrive className="mr-1 size-3.5" />Models</TabsTrigger>
             <TabsTrigger value="downloads" data-testid="inv-downloads"><Download className="mr-1 size-3.5" />Downloads</TabsTrigger>
@@ -63,6 +65,7 @@ export function InventoryForms({ onBridgeTokens, single, onAddEngine }: { onBrid
           {flow.error && !flow.pending && <div className="mb-2 text-xs text-destructive" data-testid="inventory-flow-error">{flow.error}</div>}
           <TabsContent value="servers"><ServersPane inv={i} submit={submit} busy={flow.prepare.isPending} single={single} onAddEngine={onAddEngine} /></TabsContent>
           <TabsContent value="bridged"><BridgedMachinesPane onTokens={onBridgeTokens} /></TabsContent>
+          <TabsContent value="cloud"><CloudPane inv={i} raw={raw} submit={submit} busy={flow.prepare.isPending} /></TabsContent>
           <TabsContent value="engines"><EnginesPane inv={i} raw={raw} submit={submit} busy={flow.prepare.isPending} single={single} onAddEngine={onAddEngine} /></TabsContent>
           <TabsContent value="models"><ModelsPane inv={i} submit={submit} busy={flow.prepare.isPending} onDownloads={() => setTab("downloads")} /></TabsContent>
           <TabsContent value="downloads"><DownloadsPane /></TabsContent>
