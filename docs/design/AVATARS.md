@@ -303,7 +303,30 @@ hop is gone and STT partials overlap with speech.
 6. **RTSP** needs ffmpeg in the image, which is not there today. HA and Frigate cameras work
    without it.
 
-## 12. Measured
+## 12. Measured (0.16.46, 2026-11-29)
 
-See the release notes in STATUS.md and the report for 0.16.44: numbers from the deployed router
-with the den avatar and the live models.
+The deployed router, the den avatar (qwen3.8-flash-next, Kokoro), the test box with "as speech"
+and dry run (Sothoth TTS says the text, the turn starts from that audio; no HA call is made).
+Times are from the end of the audio.
+
+| Turn | STT | first text | first audio | total |
+|---|---|---|---|---|
+| "turn on the lights" (fast path) | 120 ms | 122 ms | **326 ms** | 326 ms |
+| "is anything playing in the den?" (model) | 162 ms | 278 ms | **868 ms** | 868 ms |
+| "tell me a short fact about octopuses" (model) | 197 ms | 317 ms | **883 ms** | 883 ms |
+| "what is on in here right now?" (model, a cold prompt) | 176 ms | 1326 ms | 1918 ms | 1918 ms |
+| "what is the temperature in the kitchen?" (one `ha_state` call) | 801 ms | 1968 ms | 2486 ms | 3217 ms |
+| "look at the camera…" (`look`, typed) | – | 2950 ms | 3397 ms | 4205 ms |
+
+- **STT is the choice that matters most.** With `stt.model = auto`, Sothoth picked
+  faster-whisper on the CPU: 0.8–1.1 s for each turn. `whisper-small-en-acft` on a GPU takes
+  0.12–0.2 s once it is up, but its first request started it cold (14 s). An avatar should name a
+  GPU STT model that stands.
+- With the text typed, the model path's first audio was 484 ms (first text 111 ms).
+- A first turn after a change to the room's state is slower (1.3 s to the first token) because the
+  prompt cache misses on the changed state block.
+- `look` costs about 2.5 s (the HA camera proxy and qwen3.8-flash-next's vision), which is why
+  vision is only on demand.
+
+HA's own pipeline (its STT and TTS entities) is not in these numbers. Its debug view shows them
+once the hookup is made.
