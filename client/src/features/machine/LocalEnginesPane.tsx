@@ -33,7 +33,8 @@ export function LocalEnginesPane() {
   const q = useQuery({ queryKey: QK, queryFn: localEnginesApi.get, refetchInterval: 5000 });
   const [editing, setEditing] = useState<{ id: string | null; group: EndpointGroup } | null>(null);
   // a Tools fix button ("Add a speech engine") opens Add engine
-  const [adding, setAdding] = useState<AddHow | null>(() => (addEngineKind(useSettingsNav.getState().tab) ? "choose" : null));
+  const [addKind, setAddKind] = useState(() => addEngineKind(useSettingsNav.getState().tab) as EngineKind | null);
+  const [adding, setAdding] = useState<AddHow | null>(() => (addKind ? "choose" : null));
   const pick = (h: Exclude<AddHow, "choose">) => (h === "store" ? openMachine("store") : setAdding(h));
   if (q.isLoading) return <div className="p-4 text-sm text-muted-foreground">Loading…</div>;
   if (q.isError || !q.data) return <div className="p-4 text-sm text-destructive">Local Engines could not be read: {String((q.error as Error)?.message ?? "no answer")}</div>;
@@ -56,7 +57,17 @@ export function LocalEnginesPane() {
           <Radar /> Detect running engines
         </Button>
       </div>
-      {adding && <AddEngineDialog how={adding} onClose={() => setAdding(null)} onStore={() => openMachine("store")} />}
+      {adding && (
+        <AddEngineDialog
+          how={adding}
+          kind={addKind}
+          onClose={() => {
+            setAdding(null);
+            setAddKind(null);
+          }}
+          onStore={(k) => openMachine("store", k)}
+        />
+      )}
       {le.clashes.length > 0 && (
         <div className="rounded-md border border-warning/40 bg-warning/10 p-2 text-xs" data-testid="local-engines-clashes">
           {le.clashes.map((c) => (

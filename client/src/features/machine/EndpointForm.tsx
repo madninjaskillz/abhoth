@@ -8,13 +8,13 @@ const field = "h-8 w-full rounded-md border bg-background px-2 text-sm outline-n
 export const LOCAL_ENGINES_KEY = ["local-engines"];
 const QK = LOCAL_ENGINES_KEY;
 
-export function EndpointForm({ le, id, group, onDone }: { le: LocalEngines; id: string | null; group: EndpointGroup; onDone: () => void }) {
+export function EndpointForm({ le, id, group, onDone, kind: startKind }: { le: LocalEngines; id: string | null; group: EndpointGroup; onDone: () => void; kind?: EngineKind | null }) {
   const qc = useQueryClient();
   const old = id ? le.endpoints.find((e) => e.id === id) : undefined;
   const [title, setTitle] = useState(old?.title ?? (group === "cloud" ? CLOUD_PRESETS[0].title : ""));
-  const [kind, setKind] = useState<EngineKind>(old?.kind ?? "llm");
+  const [kind, setKind] = useState<EngineKind>(old?.kind ?? startKind ?? "llm");
   const [url, setUrl] = useState(old?.url ?? (group === "cloud" ? CLOUD_PRESETS[0].url : ""));
-  const [apiStyle, setApi] = useState(old?.api ?? (group === "cloud" ? CLOUD_PRESETS[0].api : "openai"));
+  const [apiStyle, setApi] = useState(old?.api ?? (group === "cloud" ? CLOUD_PRESETS[0].api : startKind ? (le.apis[startKind]?.[0] ?? "openai") : "openai"));
   const [models, setModels] = useState((old?.models ?? []).join("\n"));
   const [engineDefault, setEngineDefault] = useState(old ? old.models.length === 0 : group !== "cloud");
   const [key, setKey] = useState("");

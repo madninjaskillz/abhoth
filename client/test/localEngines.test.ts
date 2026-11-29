@@ -1,7 +1,7 @@
 // Local Engines' model (LOCAL-ENGINES.md, D156): ids, models, local URLs and tool choices.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CLOUD_PRESETS, KIND_LABELS, idFrom, isLocalUrl, parseModels, sothothLine, toolChoices, type LocalEngines } from "../src/features/machine/localEnginesModel.ts";
+import { CLOUD_PRESETS, KIND_LABELS, addEngineTitle, foundOfKind, idFrom, isLocalUrl, parseModels, sothothLine, toolChoices, type Found, type LocalEngines } from "../src/features/machine/localEnginesModel.ts";
 
 test("ids are made from names as the server makes them", () => {
   assert.equal(idFrom("LM Studio", new Set()), "lm-studio");
@@ -50,4 +50,22 @@ test("the local Sothoth's line says what it routes, and that it is off in router
   assert.match(on.text, /2 models.*connected/);
   assert.equal(sothothLine({ running: true, models: ["a"], bridge: { connected: false } }).tone, "warn");
   assert.match(sothothLine({ running: true, models: [], bridge: null }).text, /no LLM models yet.*no managed engines/);
+});
+
+test("Add engine for a kind: its title, and Detect shows that kind's finds", () => {
+  assert.equal(addEngineTitle("tts"), "Add a speech engine");
+  assert.equal(addEngineTitle("image"), "Add an image engine");
+  assert.equal(addEngineTitle("video"), "Add a video engine");
+  assert.equal(addEngineTitle(null), "Add an engine");
+  assert.equal(addEngineTitle("nonsense"), "Add an engine");
+  const f = (id: string, kind: Found["endpoint"]["kind"]): Found => ({
+    id,
+    endpoint: { title: id, group: "unmanaged", kind, url: "http://127.0.0.1:1", api: "openai", models: [] } as unknown as Found["endpoint"],
+    seenModels: [],
+    source: "probe",
+  });
+  const found = [f("lmstudio", "llm"), f("kokoro", "tts"), f("comfyui", "image")];
+  assert.deepEqual(foundOfKind(found, "tts"), { shown: [found[1]], hidden: 2 });
+  assert.deepEqual(foundOfKind(found, "video"), { shown: [], hidden: 3 });
+  assert.deepEqual(foundOfKind(found, null), { shown: found, hidden: 0 });
 });

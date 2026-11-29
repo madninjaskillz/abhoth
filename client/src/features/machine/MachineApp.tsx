@@ -10,7 +10,7 @@ import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui
 import { cn } from "@/lib/utils";
 import { InventoryForms } from "@/features/router/forms/InventoryForms";
 import { AddEngineDialog, EmptyEngines, type AddHow } from "./AddEngine";
-import { machineTabOf } from "./machineNav";
+import { machineKindOf, machineTabOf } from "./machineNav";
 import { EngineStore } from "@/features/router/forms/EngineStore";
 import { area } from "@/features/router/forms/formKit";
 import { machineApi, type MachineStatus } from "./machineApi";
@@ -22,6 +22,8 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function MachineApp() {
   const st = useQuery({ queryKey: STATUS, queryFn: machineApi.status, refetchInterval: 4000 });
   const [tab, setTabState] = useState<string>(() => machineTabOf(location.hash) ?? "inventory");
+  // `#store/tts`: the store filtered to a kind (Local Engines, "Add a speech engine")
+  const [storeKind, setStoreKind] = useState(() => machineKindOf(location.hash));
   const setTab = (t: string) => {
     setTabState(t);
     history.replaceState(null, "", `#${t}`);
@@ -30,6 +32,7 @@ export function MachineApp() {
     const f = () => {
       const t = machineTabOf(location.hash);
       if (t) setTabState(t);
+      setStoreKind(machineKindOf(location.hash));
     };
     window.addEventListener("hashchange", f);
     return () => window.removeEventListener("hashchange", f);
@@ -65,7 +68,7 @@ export function MachineApp() {
         <TabsContent value="inventory" className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"><InventoryForms single onAddEngine={() => setAdding("choose")} /></TabsContent>
         <TabsContent value="running" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden">{s ? <Running s={s} onPick={pick} /> : <Spinner />}</TabsContent>
         <TabsContent value="manual" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden"><ManualEngines /></TabsContent>
-        <TabsContent value="store" className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"><EngineStore /></TabsContent>
+        <TabsContent value="store" className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"><EngineStore kind={storeKind ?? undefined} /></TabsContent>
         <TabsContent value="sharing" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden">{s ? <Sharing s={s} /> : <Spinner />}</TabsContent>
       </Tabs>
       {adding && <AddEngineDialog how={adding} onClose={() => setAdding(null)} onStore={() => setTab("store")} />}

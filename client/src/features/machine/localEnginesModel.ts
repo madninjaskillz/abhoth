@@ -74,6 +74,29 @@ export const KIND_LABELS: Record<EngineKind, string> = {
   video: "Video",
 };
 
+/** "a speech", "an image": a kind in "Add … engine". */
+export const KIND_NAMES: Record<string, string> = {
+  llm: "an LLM",
+  tts: "a speech",
+  stt: "a transcription",
+  image: "an image",
+  music: "a music",
+  embedding: "an embedding",
+  video: "a video",
+};
+
+/** Add engine's title: "Add a speech engine" for a kind, else "Add an engine". */
+export function addEngineTitle(kind?: string | null): string {
+  return kind && KIND_NAMES[kind] ? `Add ${KIND_NAMES[kind]} engine` : "Add an engine";
+}
+
+/** Detect's list for a kind: that kind's finds, and how many of other kinds it hides. */
+export function foundOfKind(found: Found[], kind?: string | null): { shown: Found[]; hidden: number } {
+  if (!kind) return { shown: found, hidden: 0 };
+  const shown = found.filter((f) => f.endpoint.kind === kind);
+  return { shown, hidden: found.length - shown.length };
+}
+
 export const API_LABELS: Record<string, string> = {
   openai: "OpenAI-compatible",
   anthropic: "Anthropic",

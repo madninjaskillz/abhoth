@@ -32,9 +32,11 @@ type View = { kind: "store" } | { kind: "wizard"; engine?: string; initial?: { m
 export interface EngineStoreProps {
   /** Open the Create package wizard on this inventory engine ("Package this engine"). */
   packageEngine?: string;
+  /** Start the package list filtered to this kind (`tts`, `video`, …). */
+  kind?: string;
 }
 
-export function EngineStore({ packageEngine }: EngineStoreProps) {
+export function EngineStore({ packageEngine, kind }: EngineStoreProps) {
   const [view, setView] = useState<View>(packageEngine ? { kind: "wizard", engine: packageEngine } : { kind: "store" });
   const [open, setOpen] = useState<Open | null>(null);
   const [tab, setTab] = useState("packages");
@@ -68,7 +70,7 @@ export function EngineStore({ packageEngine }: EngineStoreProps) {
                   <TabsTrigger value="stores" data-testid="store-tab-stores"><Store className="mr-1 size-3.5" />Stores</TabsTrigger>
                 </TabsList>
               </div>
-              <TabsContent value="packages"><PackagesPane onOpen={setOpen} /></TabsContent>
+              <TabsContent value="packages"><PackagesPane onOpen={setOpen} startKind={kind} /></TabsContent>
               <TabsContent value="installed"><InstalledPane /></TabsContent>
               <TabsContent value="stores"><StoresPane /></TabsContent>
             </Tabs>
@@ -108,9 +110,12 @@ function useAllPackages() {
 
 // ── packages ─────────────────────────────────────────────────────────────────────────────────
 
-function PackagesPane({ onOpen }: { onOpen: (o: Open) => void }) {
+function PackagesPane({ onOpen, startKind }: { onOpen: (o: Open) => void; startKind?: string }) {
   const { packages, loading, error } = useAllPackages();
-  const [kind, setKind] = useState("");
+  const [kind, setKind] = useState(startKind ?? "");
+  useEffect(() => {
+    if (startKind) setKind(startKind);
+  }, [startKind]);
   const [text, setText] = useState("");
   const shown = filterPackages(packages, kind, text);
   if (loading) return <Loader2 className="size-4 animate-spin text-muted-foreground" />;
