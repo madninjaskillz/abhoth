@@ -14,6 +14,7 @@
 //!   - the inventory the media routes place on (`ControlConfig`): the machine's models (image
 //!     recipes included) and engines, and a server, card and external engine per unmanaged
 //!     media endpoint that is exposed as a tool.
+//!
 //!   Both are written to `machine/sothoth/` for reading (no keys: those are files under
 //!   `machine/secrets/`, read when the snapshot is made).
 //! - **This PC's engines join it as a bridge.** The machine's supervisor (the one Migo Bridge
