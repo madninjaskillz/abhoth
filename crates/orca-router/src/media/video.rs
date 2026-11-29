@@ -507,7 +507,12 @@ pub async fn run(cx: &super::Cx<'_>, raw: &Bytes) -> Tried {
         let started = Instant::now();
         let wf = workflow(&p, &a.prompt, negative, wh, frames, seed());
         let out = images::run_prompt(cx, &t, wf, JOB_TIMEOUT, &["images", "videos", "gifs"]).await;
-        // loaded for this job only: the card's image and speech engines get the memory back
+        // loaded for this job only: the card's image and speech engines get the memory back.
+        // Twice: ComfyUI reads its flags as its worker loops, and the first may land while it
+        // is still finishing the job (seen on card C: the model stayed until the next job); the
+        // second, once it waits again, wakes it to unload.
+        images::free(cx, &t).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         images::free(cx, &t).await;
         drop(claim);
         match out {
