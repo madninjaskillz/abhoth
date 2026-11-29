@@ -1,4 +1,4 @@
-import{m as l}from"./ConfigEditor-BfFFzPMD.js";import"./index-C8qEV-M3.js";/*!-----------------------------------------------------------------------------
+import{m as l}from"./ConfigEditor-BoA-tTm6.js";import"./index-vGve_drt.js";/*!-----------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Version: 0.52.0(f6dc0eb8fce67e57f6036f4769d92c1666cdf546)
  * Released under the MIT license
