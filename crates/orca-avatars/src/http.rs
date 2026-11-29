@@ -469,7 +469,7 @@ fn summary(n: &Arc<Nyarlathotep>) -> Value {
             v
         }).collect::<Vec<_>>(),
         "settings": s,
-        "sets": s.all_sets().into_iter().map(|(name, set, builtin)| json!({"name": name, "set": set, "builtIn": builtin})).collect::<Vec<_>>(),
+        "sets": s.all_sets_with(&n.app_sets()).into_iter().map(|(name, set, source)| json!({"name": name, "set": set, "builtIn": source == "built-in", "source": source})).collect::<Vec<_>>(),
         "tools": TOOLS.iter().map(|(n, d)| json!({"name": n, "description": d})).collect::<Vec<_>>(),
         "ha": {"connected": view.connected, "error": view.error, "areas": view.areas.len(),
                "entities": view.entities.len(), "events": view.events},

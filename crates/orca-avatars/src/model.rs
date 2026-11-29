@@ -320,6 +320,9 @@ pub struct Settings {
     pub log_transcripts: bool,
     /// Tool sets by name (empty = only the built-in ones).
     pub tool_sets: BTreeMap<String, ToolSetConfig>,
+    /// The app's config.json, whose `tools.sets` (the Tools tab's sets, TOOLS.md 3.1) avatars
+    /// use too; empty = `$ABHOTH_HOME/config.json`, "off" = not at all.
+    pub app_config_file: String,
 }
 
 impl Default for Settings {
@@ -335,28 +338,54 @@ impl Default for Settings {
             vision_model: String::new(),
             log_transcripts: false,
             tool_sets: BTreeMap::new(),
+            app_config_file: String::new(),
         }
     }
 }
 
 impl Settings {
     /// Every tool set: the configured ones, then the built-in ones not configured.
-    pub fn all_sets(&self) -> Vec<(String, ToolSetConfig, bool)> {
-        let mut out: Vec<(String, ToolSetConfig, bool)> = self
-            .tool_sets
+    pub fn all_sets(&self) -> Vec<(String, ToolSetConfig, &'static str)> {
+        self.all_sets_with(&BTreeMap::new())
+    }
+
+    /// Every tool set, by source: the app's (`tools.sets`, "app") first, then the avatars' own
+    /// ("avatars"), then the built-in ones ("built-in") no other set has the name of.
+    pub fn all_sets_with(
+        &self,
+        app: &BTreeMap<String, ToolSetConfig>,
+    ) -> Vec<(String, ToolSetConfig, &'static str)> {
+        let mut out: Vec<(String, ToolSetConfig, &'static str)> = app
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone(), false))
+            .map(|(k, v)| (k.clone(), v.clone(), "app"))
             .collect();
+        for (k, v) in &self.tool_sets {
+            if !out.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(k)) {
+                out.push((k.clone(), v.clone(), "avatars"));
+            }
+        }
         for b in BUILT_IN_SETS {
             if !out.iter().any(|(k, _, _)| k.eq_ignore_ascii_case(b)) {
-                out.push((b.to_string(), built_in_set(b).unwrap_or_default(), true));
+                out.push((
+                    b.to_string(),
+                    built_in_set(b).unwrap_or_default(),
+                    "built-in",
+                ));
             }
         }
         out
     }
 
     pub fn find_set(&self, name: &str) -> ToolSetConfig {
-        self.all_sets()
+        self.find_set_with(&BTreeMap::new(), name)
+    }
+
+    pub fn find_set_with(
+        &self,
+        app: &BTreeMap<String, ToolSetConfig>,
+        name: &str,
+    ) -> ToolSetConfig {
+        self.all_sets_with(app)
             .into_iter()
             .find(|(k, _, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, s, _)| s)

@@ -25,8 +25,8 @@ pub mod sothoth;
 pub mod store;
 pub mod tools;
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -77,7 +77,15 @@ pub struct Nyarlathotep {
     pub http: reqwest::Client,
     /// Recent turns' timings per avatar (newest last), for the page.
     pub recent: Mutex<HashMap<String, Vec<Value>>>,
+    /// The app's tool sets, read again when config.json changes: (path, modified, sets).
+    app_sets: Mutex<Option<AppSets>>,
 }
+
+type AppSets = (
+    PathBuf,
+    Option<std::time::SystemTime>,
+    BTreeMap<String, orca_core::config::ToolSetConfig>,
+);
 
 impl Nyarlathotep {
     /// Open the store in `dir` (None: in memory) and connect to HA from the settings.
@@ -93,6 +101,7 @@ impl Nyarlathotep {
             next_timer: Mutex::new(1),
             clips: Mutex::new(HashMap::new()),
             conversations: Mutex::new(HashMap::new()),
+            app_sets: Mutex::new(None),
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(4))
                 .timeout(Duration::from_secs(15))
@@ -101,6 +110,41 @@ impl Nyarlathotep {
             recent: Mutex::new(HashMap::new()),
         });
         Ok(n)
+    }
+
+    /// The app's tool sets (`tools.sets` in config.json, the Tools tab's), empty when there is
+    /// no such file or it is switched off. Re-read when the file changes.
+    pub fn app_sets(&self) -> BTreeMap<String, orca_core::config::ToolSetConfig> {
+        let s = self.store.settings();
+        let f = s.app_config_file.trim();
+        if f.eq_ignore_ascii_case("off") {
+            return BTreeMap::new();
+        }
+        let path = if f.is_empty() {
+            orca_core::config::manager::default_config_dir().join("config.json")
+        } else {
+            PathBuf::from(f)
+        };
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut g = self.app_sets.lock().unwrap();
+        if let Some((p, m, sets)) = g.as_ref()
+            && *p == path
+            && *m == modified
+        {
+            return sets.clone();
+        }
+        let sets: BTreeMap<String, orca_core::config::ToolSetConfig> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| serde_json::from_value(v["tools"]["sets"].clone()).ok())
+            .unwrap_or_default();
+        *g = Some((path, modified, sets.clone()));
+        sets
+    }
+
+    /// An avatar's tool set by name: the app's sets, then the avatars' own, then built-in.
+    pub fn find_set(&self, name: &str) -> orca_core::config::ToolSetConfig {
+        self.store.settings().find_set_with(&self.app_sets(), name)
     }
 
     /// (Re)connect HA and Sothoth from the current settings. Call after open and after a

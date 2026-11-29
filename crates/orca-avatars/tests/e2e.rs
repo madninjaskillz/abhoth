@@ -37,6 +37,7 @@ async fn world() -> World {
             ha_env_file: String::new(),
             sothoth_key_file: dir.path().join("sothoth-key").display().to_string(),
             public_url: "http://router.test:8010".into(),
+            app_config_file: dir.path().join("config.json").display().to_string(),
             ..Default::default()
         })
         .unwrap();
@@ -193,17 +194,19 @@ async fn locks_ask_first_and_other_rooms_are_read_only() {
     let v = converse(&w, "no", "c3").await;
     assert_eq!(v["text"], "Okay, I won't.");
     assert_eq!(w.ha.calls().len(), 1);
-    // the kitchen light is another room's: the model's call is refused
+    // the kitchen light is another room's: it asks first, and a yes switches it
     let v = converse(&w, "turn off the kitchen light", "c3").await;
     assert_eq!(v["tools"][0]["name"], "ha_control");
+    assert_eq!(v["timings"]["path"], "ask", "{v}");
     assert!(
-        v["tools"][0]["result"]
-            .as_str()
-            .unwrap()
-            .contains("in the Kitchen"),
+        v["text"].as_str().unwrap().contains("in the Kitchen"),
         "{v}"
     );
-    assert_eq!(w.ha.calls().len(), 1, "no call to another room");
+    assert_eq!(w.ha.calls().len(), 1, "no call to another room yet");
+    let v = converse(&w, "yes", "c3").await;
+    assert_eq!(v["timings"]["path"], "confirm");
+    assert_eq!(w.ha.calls().len(), 2);
+    assert_eq!(w.ha.calls()[1]["target"]["entity_id"], "light.kitchen");
     // reading another room is fine
     let r = orca_avatars::tools::run(
         &w.n,
@@ -495,7 +498,7 @@ async fn admin_test_box_streams_transcript_tools_audio_and_timings() {
 }
 
 #[tokio::test]
-async fn media_goes_to_the_rooms_tv_and_other_rooms_ask() {
+async fn media_goes_to_the_rooms_tv_and_plays_in_a_named_room() {
     let w = world().await;
     let v = converse(&w, "play some jazz", "c9").await;
     assert_eq!(v["tools"][0]["name"], "media_play");
@@ -513,7 +516,12 @@ async fn media_goes_to_the_rooms_tv_and_other_rooms_ask() {
         &json!({"kind": "music", "query": "jazz", "room": "kitchen"}),
     )
     .await;
-    assert!(matches!(r, orca_avatars::tools::Outcome::Ask(q) if q.contains("Kitchen")));
+    assert!(
+        matches!(r, orca_avatars::tools::Outcome::Result(_)),
+        "a named room plays at once"
+    );
+    let last = w.ha.calls().last().cloned().unwrap();
+    assert_eq!(last["target"]["entity_id"], "media_player.kitchen");
 }
 
 #[tokio::test]
@@ -545,4 +553,56 @@ async fn dry_run_describes_ha_calls_without_making_them() {
     )
     .await;
     assert!(w.n.timers_of("den").is_empty());
+}
+
+#[tokio::test]
+async fn the_apps_tool_sets_apply_to_avatars() {
+    let w = world().await;
+    let cfg = std::path::PathBuf::from(w.n.store.settings().app_config_file);
+    // no config.json: only the avatars' built-in sets
+    assert!(w.n.app_sets().is_empty());
+    std::fs::write(
+        &cfg,
+        json!({"tools": {"sets": {
+            "Avatar": {"modes": {"ha_control": "ask"}, "unlisted": "allow"},
+            "Quiet": {"modes": {"look": "allow"}, "unlisted": "off"}
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let set = w.n.find_set("avatar");
+    assert_eq!(
+        orca_avatars::model::tool_mode(&set, "ha_control"),
+        orca_core::agent::tool_sets::ToolMode::Ask,
+        "the app's Avatar set wins over the built-in one"
+    );
+    let r = http::admin(
+        &w.n,
+        &Method::GET,
+        "/admin/api/avatars",
+        None,
+        Bytes::new(),
+        "admin",
+    )
+    .await;
+    let (_, b) = body(r).await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    let sets = v["settings"]["sets"]
+        .as_array()
+        .or(v["sets"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let src = |n: &str| {
+        sets.iter()
+            .find(|s| s["name"] == n)
+            .map(|s| s["source"].clone())
+    };
+    assert_eq!(src("Quiet"), Some(json!("app")), "{b}");
+    assert_eq!(src("Avatar"), Some(json!("app")));
+    assert_eq!(src("Chat only"), Some(json!("built-in")));
+    // with ha_control on Ask, the fast path stands aside and nothing is switched unasked
+    let before = w.ha.calls().len();
+    let v = converse(&w, "turn on the lights", "s1").await;
+    assert_ne!(v["timings"]["path"], "fast", "{v}");
+    assert_eq!(w.ha.calls().len(), before, "{v}");
 }

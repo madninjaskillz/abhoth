@@ -108,7 +108,7 @@ pub fn system_prompt(n: &Nyarlathotep, a: &Avatar, source: &Source) -> String {
     let now = chrono::Local::now().format("%A %-d %B %Y, %H:%M");
     let mut p = format!(
         "You are {name}, the voice assistant in the {room}. Your replies are spoken aloud: answer in one to three short sentences, plain words, no markdown, no lists, no emoji.\n\
-         You can control devices only in the {room}; you can read any room. Locks, alarms and covers need a spoken yes, which the tool asks for.\n\
+         You control devices in the {room} directly; in other rooms the tool asks for a spoken yes first, and media can play in any room that is named. Locks, alarms and covers (except the {room}'s blinds and curtains) need a spoken yes, which the tool asks for.\n\
          Use the tools for anything about the home; do not guess states. When a question needs sight, use look.\n\
          It is {now}.\n\
          Rooms in the house: {rooms}.\n\
@@ -438,7 +438,7 @@ impl Out {
 pub async fn run(n: Arc<Nyarlathotep>, a: Avatar, mut turn: Turn, events: mpsc::Sender<Event>) {
     let t0 = Instant::now();
     let settings = n.store.settings();
-    let set = settings.find_set(&a.brain.tool_set);
+    let set = n.find_set(&a.brain.tool_set);
     let mut stt_ms = None;
     if let Some(wav) = turn.audio.take() {
         match n

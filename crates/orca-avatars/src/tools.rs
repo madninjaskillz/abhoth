@@ -279,25 +279,7 @@ pub async fn run(
                     "media_content_type": if kind == Kind::Video { "video" } else { "music" }}),
                 )
             };
-            if t.area != a.area {
-                // playing in another room is acting there: ask first
-                let q = format!(
-                    "Play {query} on the {} in the {}?",
-                    t.name,
-                    view.area_name(&t.area)
-                );
-                n.set_pending(
-                    &a.id,
-                    crate::PendingAction {
-                        domain: domain.into(),
-                        service: service.into(),
-                        data,
-                        question: q.clone(),
-                        until: Instant::now() + Duration::from_secs(30),
-                    },
-                );
-                return Outcome::Ask(q);
-            }
+            // a named room plays straight away (the user's rule; switching other devices there asks)
             let r = call(n, a, domain, service, data).await;
             Outcome::Result(format!("{r} (on {}, the room's {})", t.name, t.why))
         }
