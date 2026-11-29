@@ -72,12 +72,12 @@ export function ToolsPane() {
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative">
           <Search className="pointer-events-none absolute left-2 top-2 size-4 text-muted-foreground" />
-          <input className={cn(field, "w-64 pl-8")} placeholder="Filter tools" value={filter} onChange={(e) => setFilter(e.target.value)} data-testid="tools-filter" />
+          <input className={cn(field, "w-64 max-w-full pl-8")} placeholder="Filter tools" value={filter} onChange={(e) => setFilter(e.target.value)} data-testid="tools-filter" />
         </div>
-        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+        <label className="flex min-w-0 max-w-full flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
           Tools this set doesn't list
           <select
-            className={field}
+            className={cn(field, "min-w-0 max-w-full")}
             value={set.unlisted}
             onChange={(e) => run.mutate(() => toolsApi.updateSet(set.name, { unlisted: e.target.value as Unlisted }))}
             data-testid="tools-unlisted"
