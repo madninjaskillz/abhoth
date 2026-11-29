@@ -99,6 +99,19 @@ beside the existing ones, so a version without Local Engines still reads the fol
    stopped. The LLM server setting is migrated to the `llm-server` endpoint the first time Local
    Engines are read (its key moved to `secrets/`; config.json keeps its copy), and Detect offers
    it again if it was removed.
+   **By process** (0.16.49): apps that pick their own port (Comfy Desktop, for one) are found from
+   the ports this PC listens on (loopback and all interfaces) and the process behind each
+   (`listeners.rs`: Windows `GetExtendedTcpTable` and the process image and command line;
+   Linux `/proc/net/tcp` and `/proc/<pid>/fd`; macOS `lsof`). Known engine apps go first, then
+   runtimes engines run under (python, node, Docker's forwarders); system processes and this
+   process never; at most 24 ports. Each gets signature GETs in order: `/system_stats`
+   (ComfyUI), `/api/tags` (Ollama), `/api/v1/model` (KoboldCpp), `/props` (llama.cpp),
+   `/v1/models` (OpenAI-compatible). A find is labelled by its process ("ComfyUI (Comfy
+   Desktop) on port 7791"), warned as a port that may move, and saved with `findBy` (process
+   name, a command-line needle, the signature GET): **Find again** on its row looks for that
+   process on whatever port it listens on now and saves the move. Comfy Desktop keeps no port in
+   its settings (`%APPDATA%\Comfy Desktop\installations.json` has launch arguments only), so the
+   process is the only reliable way back to it.
 1c. **Settings scope: global, with a short list of project overrides (D157).** The settings
    page edits only the global settings (config.json); its old Project / Server defaults switch
    is gone (the project side saved to the same config.json anyway, and edited a running
