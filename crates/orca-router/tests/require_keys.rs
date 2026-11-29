@@ -103,12 +103,21 @@ async fn with_require_keys_a_proxied_keyless_call_is_refused_and_keys_are_logged
     // a bad key: refused too
     let resp = c
         .post(format!("{}/v1/chat/completions", r.url))
+        .header("x-forwarded-for", "203.0.113.9")
         .bearer_auth("abk_nope_nopenopenopenopenope")
         .json(&body())
         .send()
         .await
         .unwrap();
     assert_eq!(resp.status(), 401);
+    // ... but not from this machine (some clients always send a key, even a made-up one)
+    let resp = c
+        .get(format!("{}/v1/models", r.url))
+        .bearer_auth("abk_nope_nopenopenopenopenope")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
     // a service key works from anywhere, and the log names it
     let resp = c
         .post(format!("{}/v1/chat/completions", r.url))

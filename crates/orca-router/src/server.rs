@@ -486,17 +486,18 @@ async fn caller(
             }
             Ok(Some(p.label()))
         }
-        // Enforcing: a key that is not good is refused. Not enforcing: let it in as before
-        // (keyless LAN callers were never asked for one), and name it in the log.
+        // Enforcing: a key that is not good is refused, except from this machine. Not
+        // enforcing: let it in as before (keyless LAN callers were never asked for one), and
+        // name it in the log.
         Err(crate::access::AuthError::Unauthorized(m)) => {
-            if cp.access.settings.require_keys {
+            if cp.access.bad_key_refused(peer, headers) {
                 Err((401, m))
             } else {
                 Ok(Some("invalid-key".into()))
             }
         }
         Err(crate::access::AuthError::Unavailable) => {
-            if cp.access.settings.require_keys {
+            if cp.access.bad_key_refused(peer, headers) {
                 Err((503, "the accounts server could not check the key"))
             } else {
                 Ok(Some("unchecked-key".into()))
