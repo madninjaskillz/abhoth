@@ -47,7 +47,7 @@ node "$here/screens.mjs" 9222 "$out" || echo "screens.mjs failed"
 
 # The key revoked at the hub: the next call is refused, the app signs out, the connect page.
 id=$(curl -s -H "Authorization: Bearer $key" "$hub/api/account/keys" |
-  python3 -c 'import json,sys; v=json.load(sys.stdin); ks=v if isinstance(v,list) else v.get("keys",[]); print(next((k["id"] for k in ks if k.get("kind")=="device"), ks[-1]["id"] if ks else ""))')
+  KEY="$key" python3 -c 'import json,os,sys; ks=json.load(sys.stdin); print(next((k["id"] for k in ks if os.environ["KEY"].startswith(k["prefix"])), ""))')
 echo "revoking key $id"
 curl -s -o /dev/null -w "revoke: %{http_code}\n" -X DELETE -H "Authorization: Bearer $key" "$hub/api/account/keys/$id"
 adb shell am force-stop $pkg

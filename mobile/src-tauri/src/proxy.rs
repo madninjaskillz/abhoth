@@ -107,11 +107,13 @@ pub async fn start(
         store,
         saved: Mutex::new(saved),
         sign_ins: Mutex::new(HashMap::new()),
-        http: reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default(),
+        http: tls_roots(
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .redirect(reqwest::redirect::Policy::none()),
+        )
+        .build()
+        .unwrap_or_default(),
     });
     let router = routes(app.clone());
     tokio::spawn(async move {
@@ -425,6 +427,40 @@ async fn sign_out(State(app): State<Arc<App>>) -> Response {
         s.username = None;
     });
     no_store(json!({"ok": true}))
+}
+
+/// HTTPS on Android: reqwest's usual verifier (rustls-platform-verifier) needs a JNI set-up
+/// there and panics without it, dropping the request (the update check's "Failed to fetch"). The
+/// same system CA certificates are read from disk instead (Android 14+ keeps them in the
+/// Conscrypt module). Certificates the user installed are not readable by apps, so a hub behind
+/// a private CA needs plain HTTP on the home network or a public certificate.
+#[cfg(target_os = "android")]
+fn tls_roots(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let mut roots = Vec::new();
+    for dir in [
+        "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+    ] {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if let Ok(pem) = std::fs::read(e.path()) {
+                if let Ok(c) = reqwest::Certificate::from_pem(&pem) {
+                    roots.push(c);
+                }
+            }
+        }
+        if !roots.is_empty() {
+            break;
+        }
+    }
+    b.tls_certs_only(roots)
+}
+
+#[cfg(not(target_os = "android"))]
+fn tls_roots(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    b
 }
 
 /// `GET /local/update`: the latest release's APK, when it is newer than this app.
