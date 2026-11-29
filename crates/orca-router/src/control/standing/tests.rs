@@ -449,3 +449,97 @@ fn an_existing_comfyui_install_runs_from_its_own_folders() {
     assert_eq!(p.run.shm_size, Some(8 << 30));
     assert_eq!(p.health_http.as_deref(), Some("/system_stats"));
 }
+
+/// A package from My packages (`store = "my"`) runs as a standing engine too.
+#[test]
+fn a_standing_engine_can_come_from_my_packages() {
+    let d = tempfile::tempdir().unwrap();
+    let pkg = d.path().join("my-packages").join("kokoro-vp");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(pkg.join("abhoth-engine.json"), MY_KOKORO).unwrap();
+    let mut c = config("http://127.0.0.1:1", 10301);
+    let extra: ControlConfig = toml::from_str(
+        r#"
+        version = 1
+        [engines.kokoro]
+        driver = "package"
+        lifecycle = "standing"
+        memory_gib = 1.5
+        model_dir = "/srv/hf/kokoro"
+        port = { X1 = 11205 }
+        package = { id = "kokoro-vp", version = "0.9.4", store = "my" }
+        "#,
+    )
+    .unwrap();
+    c.engines.extend(extra.engines);
+    let p = plan(&c, "kokoro", "X1", d.path()).unwrap();
+    assert_eq!(p.run.image, "local/kokoro-vp:0.9.4");
+    assert_eq!(
+        p.run.gpus.as_deref(),
+        Some("device=GPU-11111111-2222-3333-4444-555555555555")
+    );
+    assert!(
+        p.run
+            .ports
+            .contains(&("127.0.0.1".into(), 11205, 8880, "tcp".into())),
+        "{:?}",
+        p.run.ports
+    );
+    assert!(
+        p.run
+            .binds
+            .iter()
+            .any(|b| b.0 == "/srv/hf/kokoro" && b.1 == "/models" && b.2),
+        "{:?}",
+        p.run.binds
+    );
+    assert!(
+        p.run
+            .env
+            .contains(&"KOKORO_VOICES=am_michael,af_bella,bm_fable".to_string()),
+        "{:?}",
+        p.run.env
+    );
+    // without store = "my" it is looked for in the default store, and is not there
+    c.engines
+        .get_mut("kokoro")
+        .unwrap()
+        .package
+        .as_mut()
+        .unwrap()
+        .store = None;
+    let e = plan(&c, "kokoro", "X1", d.path()).err().unwrap();
+    assert!(e.contains("not in the default store"), "{e}");
+}
+
+const MY_KOKORO: &str = r#"{
+  "schema": 1,
+  "id": "kokoro-vp",
+  "name": "Kokoro TTS (the video pipeline's stack)",
+  "version": "0.9.4",
+  "description": "Kokoro-82M over the OpenAI speech API from a locally built image: kokoro 0.9.4 and torch 2.6.0+cu124 (runs on Maxwell cards), the video pipeline's own versions, so its audio matches the pipeline's local Kokoro.",
+  "kinds": ["tts"],
+  "caps": { "inherits": "kokoro" },
+  "hardware": { "gpu": ["cuda"], "min_vram_gib": 1.5, "cpu_ok": false, "min_ram_gib": 2 },
+  "params": {
+    "voices": { "type": "string", "default": "am_michael,af_bella,bm_fable", "description": "Voices loaded at start (others load on first use)." }
+  },
+  "api": "openai-speech",
+  "probe": "http",
+  "endpoints": { "health": "/health", "voices": "/v1/audio/voices" },
+  "models": { "layout": "hf", "env": "HF_HOME", "mount": "/models", "read_only": true },
+  "methods": [
+    {
+      "type": "existing",
+      "label": "local image (kokoro-vp)",
+      "platforms": ["linux/amd64"],
+      "gpu": ["cuda"],
+      "detect": { "image": "local/kokoro-vp:0.9.4" },
+      "env": { "KOKORO_VOICES": "{{param.voices}}", "HF_HUB_OFFLINE": "1" },
+      "ports": [ { "id": "http", "container": 8880 } ],
+      "health": { "http": "/health", "start_seconds": 300 }
+    }
+  ],
+  "licence": "Apache-2.0",
+  "source": "https://github.com/hexgrad/kokoro"
+}"#;
