@@ -194,6 +194,14 @@ outside Sothoth's keyed paths: a Sothoth service key is neither needed there nor
 - **Standing engines:** the avatar's models are Sothoth routes on standing engines, so no turn
   waits for a cold start. Point an avatar at a model that stands. The page lists only Sothoth's
   models.
+- **A standing GPU STT** (2026-11-29): FUTO's ACFT Whisper small.en runs as a standing Wyoming
+  engine (`whisper-acft`, the whisper-torch package, fp16, about 0.9 GiB) on DeepThought's
+  card C beside ComfyUI. Card C comes before the CPU card in the inventory, so Sothoth's Wyoming
+  STT ports (the ones HA's pipelines use) try it first and fall back to whisper-fw on the CPU
+  when it does not take the connection. Over Wyoming, end of audio to transcript: 95–205 ms for
+  2–4 s commands, against 700–800 ms for whisper-fw (small.en, CPU, 16 threads). A large
+  Qwen-Image job on the same card ran 14.2 s alone and 18.1 s with STT requests back to back
+  (no OOM; peak 13.4 of 16 GiB).
 - **Keep-warm** (`keepWarmMinutes`, default off): an STT engine that unloads when idle (the
   NAS's jarvis-stt takes about 12 s to load small.en again) gets a 0.1 s silent clip through
   Sothoth this often, for each avatar's named STT model, so the first turn is not cold.
