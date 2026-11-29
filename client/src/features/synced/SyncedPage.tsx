@@ -149,7 +149,10 @@ function SessionPane({ sessionKey, onGone }: { sessionKey: string; onGone: () =>
   const r = useMemo(() => (view ? rows(view) : []), [view]);
   const p = useMemo(() => (view ? pending(view) : { questions: [], permissions: [] }), [view]);
   const running = view ? busy(view) : false;
-  useEffect(() => bottom.current?.scrollIntoView({ block: "end" }), [r.length, p.questions.length, p.permissions.length]);
+  useEffect(() => {
+    // Not returned: scrollIntoView gives a Promise in newer browsers, which React would call.
+    bottom.current?.scrollIntoView({ block: "end" });
+  }, [r.length, p.questions.length, p.permissions.length]);
 
   const relay = async (body: Record<string, unknown>) => {
     const res = await syncedApi.relay(sessionKey, body);

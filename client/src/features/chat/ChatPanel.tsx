@@ -24,6 +24,8 @@ import { Badge, Textarea } from "@/components/ui/misc";
 import { cn, formatMs } from "@/lib/utils";
 import { AgentBars, useViewedAgent } from "@/features/agents/AgentBars";
 import { AgentChat } from "@/features/agents/AgentChat";
+import { MicButton } from "@/features/mobile/MicButton";
+import { isApp } from "@/lib/app";
 
 export function ChatPanel() {
   // In the tabs view, a sub-agent's tab shows its own conversation in place of the main chat.
@@ -472,6 +474,9 @@ function Composer() {
               }
             }}
           />
+          {isApp() && (
+            <MicButton onText={(t) => setText((old) => (old.trim() ? `${old.trimEnd()} ${t}` : t))} onError={setError} />
+          )}
           {busy && (
             <Button size="icon" variant="ghost" title="Stop the current turn" onClick={() => void cancelTurn(pid)}>
               <CircleStop className="text-destructive" />

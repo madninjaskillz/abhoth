@@ -10,6 +10,8 @@ import { Setup } from "@/features/auth/Setup";
 import { Consent } from "@/features/auth/Consent";
 import { WindowFrame } from "@/components/TitleBar";
 import App from "./App";
+import { MobileApp } from "@/features/mobile/MobileApp";
+import { isApp } from "@/lib/app";
 import "./index.css";
 
 const queryClient = new QueryClient({
@@ -60,9 +62,13 @@ void Promise.all([loadAuth(), loadBranding()]).then(([auth]) => {
     <React.StrictMode>
       <QueryClientProvider client={queryClient}>
         <TooltipProvider>
-          <WindowFrame>
-            <App />
-          </WindowFrame>
+          {isApp() ? (
+            <MobileApp />
+          ) : (
+            <WindowFrame>
+              <App />
+            </WindowFrame>
+          )}
         </TooltipProvider>
       </QueryClientProvider>
     </React.StrictMode>,

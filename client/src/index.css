@@ -90,3 +90,13 @@
 @media (prefers-reduced-motion: reduce) { .mascot-thinking { animation: none; } }
 
 .streaming-caret::after { content: "\258D"; color: hsl(var(--primary)); animation: caret-blink 1s steps(1) infinite; margin-left: 1px; }
+
+/* The phone layout (D160, features/mobile). The Android side keeps the webview clear of the
+   system bars itself; in a browser the safe-area insets do it. */
+:root {
+  --sat: env(safe-area-inset-top, 0px);
+  --sab: env(safe-area-inset-bottom, 0px);
+}
+.mobile { font-size: 15px; -webkit-tap-highlight-color: transparent; }
+.mobile textarea, .mobile input, .mobile select { font-size: 16px; }
+.mobile button { touch-action: manipulation; }

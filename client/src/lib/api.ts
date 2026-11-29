@@ -339,6 +339,10 @@ export interface ServerInfo {
   desktop?: boolean;
   /** Admins: this host runs This Machine and Local Engines (/api/machine, D156). */
   machine?: boolean;
+  /** A router is linked: apps with a key reach its model and media API at /api/router/v1 (D160). */
+  routerApi?: boolean;
+  admin?: boolean;
+  user?: string | null;
 }
 
 /** One card of a server layout: which engine, how many slots, which model file. */

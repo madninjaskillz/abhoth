@@ -500,7 +500,7 @@ const SCOPE_HELP: Record<string, string> = {
  * Approving makes a service key with what a user key may do (chat, models, leases), optionally in
  * the `claude` group; the requesting app collects it once. Nothing is made for a denied request.
  */
-function KeyRequests({ onApproved }: { onApproved: () => void }) {
+export function KeyRequests({ onApproved }: { onApproved: () => void }) {
   const qc = useQueryClient();
   const list = useQuery({ queryKey: ["key-requests"], queryFn: keyRequestApi.list, refetchInterval: 5000 });
   const [done, setDone] = useState<string | null>(null);
