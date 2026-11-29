@@ -1799,30 +1799,42 @@ impl Machine {
             .unwrap_or(Value::Null)
     }
 
-    /// The first time Local Engines are read: the LLM server setting becomes an unmanaged
-    /// (or Cloud) engine, its key moved into `secrets/` (config.json keeps its copy).
+    /// The old settings into endpoints (D156 section 3), each step once: the LLM server
+    /// setting, config.json's `providers` and the image server. A folder from 0.16.37/38, whose
+    /// endpoints.json has no `migrated` list, already ran the first step.
     pub fn migrate_endpoints(&self) {
-        if self.paths.endpoints.exists() {
+        let existed = self.paths.endpoints.exists();
+        let Ok(mut eps) = le::Endpoints::load(&self.paths.endpoints) else {
+            return; // a file that does not parse is left for the user to see
+        };
+        if existed && eps.migrated.is_empty() {
+            eps.migrated.push("llm-server".into());
+        }
+        if le::MIGRATIONS
+            .iter()
+            .all(|m| eps.migrated.iter().any(|x| x == m))
+        {
             return;
         }
-        let mut eps = le::Endpoints::default();
-        if let Some((mut e, key)) = le::llm_setting(&self.config_json()) {
-            let id = if e.api == "anthropic" {
-                "anthropic"
-            } else {
-                "llm-server"
-            };
-            if let Ok(mut clean) = le::check(id, &e, &BTreeSet::new()) {
-                clean.key = le::store_key(&self.paths.dir, id, key.as_deref()).unwrap_or(None);
-                e = clean;
-                tracing::info!("local engines: the LLM server setting is now `{id}`");
-                eps.endpoints.insert(id.to_string(), e);
-            }
+        let mut tools = le::Tools::load(&self.paths.tools);
+        let before = tools.clone();
+        let dir = self.paths.dir.clone();
+        let added = le::migrate(&self.config_json(), &mut eps, &mut tools, |id, key| {
+            le::store_key(&dir, id, key).unwrap_or(None)
+        });
+        for id in &added {
+            tracing::info!("local engines: an old setting is now the endpoint `{id}`");
         }
         let _ = write_atomic(
             &self.paths.endpoints,
             &serde_json::to_string_pretty(&eps).unwrap_or_default(),
         );
+        if tools != before {
+            let _ = write_atomic(
+                &self.paths.tools,
+                &serde_json::to_string_pretty(&tools).unwrap_or_default(),
+            );
+        }
     }
 
     /// `POST /api/machine/endpoints/detect`: engines already running on this PC (read-only

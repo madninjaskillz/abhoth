@@ -73,7 +73,13 @@ pub struct Endpoint {
 #[serde(default)]
 pub struct Endpoints {
     pub endpoints: BTreeMap<String, Endpoint>,
+    /// The migration steps already run on this folder ([`MIGRATIONS`]), so each runs once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub migrated: Vec<String>,
 }
+
+/// The settings migrations into endpoints, in order (D156 section 3).
+pub const MIGRATIONS: [&str; 3] = ["llm-server", "providers", "image-server"];
 
 /// `tools.json`: which engines (managed or endpoints) the agent's tools may use, and the
 /// default engine of each tool kind.
@@ -755,6 +761,199 @@ pub fn is_private(url: &str) -> bool {
         return ip.is_private() || ip.is_loopback() || ip.is_link_local();
     }
     h == "localhost" || !h.contains('.') || h.ends_with(".local") || h.ends_with(".lan")
+}
+
+// ── migration of the old settings (D156 section 3) ───────────────────────────────────────
+
+/// Run the migration steps `eps.migrated` does not list yet against config.json (as JSON).
+/// `store_key(id, key)` keeps a key in the machine folder and returns its `secret:<id>`.
+/// Nothing in config.json changes: its old keys stay as they are, so an older version still
+/// works. Returns what was added, for the log.
+pub fn migrate(
+    config_json: &Value,
+    eps: &mut Endpoints,
+    tools: &mut Tools,
+    mut store_key: impl FnMut(&str, Option<&str>) -> Option<String>,
+) -> Vec<String> {
+    let mut added = Vec::new();
+    for step in MIGRATIONS {
+        if eps.migrated.iter().any(|m| m == step) {
+            continue;
+        }
+        eps.migrated.push(step.to_string());
+        let taken: BTreeSet<String> = eps.endpoints.keys().cloned().collect();
+        let urls: BTreeSet<String> = eps.endpoints.values().map(|e| e.url.clone()).collect();
+        match step {
+            "llm-server" => {
+                if let Some((e, key)) = llm_setting(config_json) {
+                    let id = if e.api == "anthropic" {
+                        "anthropic"
+                    } else {
+                        "llm-server"
+                    };
+                    if !taken.contains(id)
+                        && let Ok(mut e) = check(id, &e, &BTreeSet::new())
+                    {
+                        e.key = store_key(id, key.as_deref());
+                        eps.endpoints.insert(id.to_string(), e);
+                        added.push(id.to_string());
+                    }
+                }
+            }
+            "providers" => {
+                for (id, mut e, key) in provider_endpoints(config_json, &taken) {
+                    if urls.contains(&e.url) {
+                        continue;
+                    }
+                    e.key = store_key(&id, key.as_deref());
+                    eps.endpoints.insert(id.clone(), e);
+                    added.push(id);
+                }
+            }
+            "image-server" => {
+                if let Some((mut e, key, exposed)) = image_endpoint(config_json)
+                    && !urls.contains(&e.url)
+                {
+                    let id = id_from("image-server", &taken);
+                    e.key = store_key(&id, key.as_deref());
+                    eps.endpoints.insert(id.clone(), e);
+                    tools.exposed.insert(id.clone(), exposed);
+                    tools
+                        .defaults
+                        .entry("image".into())
+                        .or_insert_with(|| id.clone());
+                    added.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    added
+}
+
+/// config.json's `providers` as LLM endpoints (not the synthesized `lmstudio`): `cloud`
+/// unless the URL is on this PC or the LAN. A key in `apiKeyEnv` stays there (the old
+/// provider keeps working; the endpoint shows that it has no key).
+fn provider_endpoints(
+    config_json: &Value,
+    taken: &BTreeSet<String>,
+) -> Vec<(String, Endpoint, Option<String>)> {
+    let mut taken = taken.clone();
+    let mut out = Vec::new();
+    let Some(map) = config_json.get("providers").and_then(Value::as_object) else {
+        return out;
+    };
+    for (name, p) in map {
+        if name.eq_ignore_ascii_case("lmstudio") {
+            continue;
+        }
+        let url = p["baseUrl"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        if url.is_empty() {
+            continue;
+        }
+        let kind = p["type"]
+            .as_str()
+            .or(p["provider"].as_str())
+            .unwrap_or("openai-compat");
+        let api = match kind {
+            "anthropic" => "anthropic",
+            "ollama" => "ollama",
+            _ => "openai",
+        };
+        let mut models: Vec<String> = p["models"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(m) = p["model"]
+            .as_str()
+            .filter(|m| !m.is_empty() && !models.iter().any(|x| x == m))
+        {
+            models.insert(0, m.to_string());
+        }
+        let e = Endpoint {
+            title: name.clone(),
+            group: if is_private(&url) {
+                "unmanaged"
+            } else {
+                "cloud"
+            }
+            .into(),
+            kind: "llm".into(),
+            url,
+            api: api.into(),
+            models,
+            ..Default::default()
+        };
+        let id = id_from(name, &taken);
+        let Ok(e) = check(&id, &e, &BTreeSet::new()) else {
+            continue;
+        };
+        taken.insert(id.clone());
+        let key = p["apiKey"]
+            .as_str()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(String::from);
+        out.push((id, e, key));
+    }
+    out
+}
+
+/// config.json's `imageGen` as an `image` endpoint, its key, and whether the tool was on.
+/// Only when it was turned on or its URL differs from the default.
+fn image_endpoint(config_json: &Value) -> Option<(Endpoint, Option<String>, bool)> {
+    const DEFAULT_URL: &str = "http://localhost:7860/v1";
+    let ig = config_json.get("imageGen")?;
+    let enabled = ig["enabled"].as_bool().unwrap_or(false);
+    let url = ig["baseUrl"]
+        .as_str()
+        .unwrap_or(DEFAULT_URL)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if url.is_empty() || (!enabled && url == DEFAULT_URL) {
+        return None;
+    }
+    let e = Endpoint {
+        title: "Image server".into(),
+        group: if is_private(&url) {
+            "unmanaged"
+        } else {
+            "cloud"
+        }
+        .into(),
+        kind: "image".into(),
+        url,
+        api: "openai-images".into(),
+        models: ig["model"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(|m| vec![m.to_string()])
+            .unwrap_or_default(),
+        timeout_seconds: ig["timeoutSeconds"].as_u64().filter(|t| *t > 0),
+        uncensored_model: config_json
+            .pointer("/agent/uncensored/imageModel")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .map(String::from),
+        ..Default::default()
+    };
+    let e = check("image-server", &e, &BTreeSet::new()).ok()?;
+    let key = ig["apiKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "none")
+        .map(String::from);
+    Some((e, key, enabled))
 }
 
 #[cfg(test)]

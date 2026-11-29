@@ -546,3 +546,116 @@ fn the_llm_server_setting_becomes_an_engine() {
     assert_eq!(loopback_port("tcp://localhost:10300"), Some(10300));
     assert_eq!(loopback_port("http://nas:8188"), None);
 }
+
+/// A config.json as a 0.16 desktop user has it (placeholder hosts and keys).
+fn old_config() -> Value {
+    json!({
+        "lmStudio": {"baseUrl": "http://localhost:1234/v1", "apiKey": "lm-studio", "models": ["local-model"]},
+        "providers": {
+            "lmstudio": {"type": "openai-compat", "baseUrl": "http://localhost:1234/v1", "models": []},
+            "OpenRouter": {"type": "openai-compat", "baseUrl": "https://openrouter.ai/api/v1/", "apiKey": "placeholder-or-key", "models": ["vendor/model-a"], "model": "vendor/model-b"},
+            "Claude": {"type": "anthropic", "baseUrl": "https://api.anthropic.com", "apiKeyEnv": "EXAMPLE_KEY_ENV", "models": ["claude-example"]},
+            "gpu box": {"type": "ollama", "baseUrl": "http://gpu-host.lan:11434", "models": []},
+            "empty": {"type": "openai-compat", "baseUrl": ""}
+        },
+        "imageGen": {"enabled": true, "baseUrl": "http://image-host.lan:7860/v1", "apiKey": "none", "model": "image-model", "timeoutSeconds": 300},
+        "agent": {"uncensored": {"imageModel": "image-model-uncensored"}}
+    })
+}
+
+#[test]
+fn old_settings_become_endpoints_once_and_keys_go_to_secrets() {
+    let mut eps = Endpoints::default();
+    let mut tools = Tools::default();
+    let mut keys = BTreeMap::new();
+    let added = migrate(&old_config(), &mut eps, &mut tools, |id, k| {
+        let k = k?;
+        keys.insert(id.to_string(), k.to_string());
+        Some(format!("secret:{id}"))
+    });
+    assert_eq!(
+        added,
+        [
+            "llm-server",
+            "openrouter",
+            "claude",
+            "gpu-box",
+            "image-server"
+        ]
+    );
+    assert_eq!(eps.migrated, MIGRATIONS);
+    let e = |id: &str| eps.endpoints.get(id).unwrap();
+    assert_eq!(e("llm-server").group, "unmanaged");
+    assert_eq!(e("llm-server").key, None, "lm-studio is no key");
+    let or = e("openrouter");
+    assert_eq!(
+        (or.group.as_str(), or.api.as_str(), or.url.as_str()),
+        ("cloud", "openai", "https://openrouter.ai/api/v1")
+    );
+    assert_eq!(or.models, ["vendor/model-b", "vendor/model-a"]);
+    assert_eq!(or.key.as_deref(), Some("secret:openrouter"));
+    assert_eq!(keys["openrouter"], "placeholder-or-key");
+    assert_eq!(e("claude").api, "anthropic");
+    assert_eq!(
+        e("claude").key,
+        None,
+        "a key in the environment stays there"
+    );
+    assert_eq!(
+        (e("gpu-box").group.as_str(), e("gpu-box").api.as_str()),
+        ("unmanaged", "ollama")
+    );
+    let img = e("image-server");
+    assert_eq!(
+        (img.kind.as_str(), img.api.as_str(), img.timeout_seconds),
+        ("image", "openai-images", Some(300))
+    );
+    assert_eq!(img.models, ["image-model"]);
+    assert_eq!(
+        img.uncensored_model.as_deref(),
+        Some("image-model-uncensored")
+    );
+    assert_eq!(img.key, None, "\"none\" is no key");
+    assert_eq!(tools.exposed.get("image-server"), Some(&true));
+    assert_eq!(
+        tools.defaults.get("image").map(String::as_str),
+        Some("image-server")
+    );
+    assert!(
+        !serde_json::to_string(&eps)
+            .unwrap()
+            .contains("placeholder-or-key")
+    );
+
+    // a second run adds nothing, even after the user removed an engine
+    eps.endpoints.remove("openrouter");
+    assert!(migrate(&old_config(), &mut eps, &mut tools, |_, _| None).is_empty());
+    assert!(!eps.endpoints.contains_key("openrouter"));
+}
+
+#[test]
+fn a_folder_from_before_runs_only_the_new_steps_and_a_default_image_server_is_skipped() {
+    // 0.16.38 wrote endpoints.json with the LLM server and no `migrated` list
+    let old: Endpoints = serde_json::from_str(r#"{"endpoints": {"llm-server": {"title": "LLM server", "group": "unmanaged", "kind": "llm", "url": "http://localhost:1234/v1", "api": "openai", "models": []}}}"#).unwrap();
+    let mut eps = old.clone();
+    eps.migrated.push("llm-server".into());
+    let mut cfg = old_config();
+    cfg["imageGen"] = json!({"enabled": false, "baseUrl": "http://localhost:7860/v1"});
+    let mut tools = Tools::default();
+    let added = migrate(&cfg, &mut eps, &mut tools, |_, _| None);
+    assert_eq!(added, ["openrouter", "claude", "gpu-box"]);
+    assert_eq!(
+        tools,
+        Tools::default(),
+        "an image server never set up is not an engine"
+    );
+    // an older version still reads the file
+    let back: Value = serde_json::to_value(&eps).unwrap();
+    assert_eq!(back["migrated"], json!(MIGRATIONS));
+    // a provider at the LLM server's URL is not added twice
+    let mut eps2 = old;
+    eps2.migrated.push("llm-server".into());
+    let mut c2 = json!({"providers": {"same": {"type": "openai-compat", "baseUrl": "http://localhost:1234/v1"}}});
+    c2["imageGen"] = json!(null);
+    assert!(migrate(&c2, &mut eps2, &mut Tools::default(), |_, _| None).is_empty());
+}
