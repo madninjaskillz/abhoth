@@ -66,6 +66,9 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# the agent's image tool end to end through the router (tests/engine_preference.rs)
+orca-abstractions.workspace = true
+orca-tools-image.workspace = true
 # the hostd protocol types, to check the router speaks them (not linked into the router)
 orca-hostd = { path = "../orca-hostd" }
 tokio = { workspace = true, features = ["signal", "test-util"] }

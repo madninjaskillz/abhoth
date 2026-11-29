@@ -139,12 +139,20 @@ fn client(config: &ImageGenerationConfig) -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Send the request and read the image out of `data[0].b64_json`; `Err` is the tool's error.
+/// The image and, through a Sothoth Router, which engine served it (`Served by: …`).
+struct Decoded {
+    bytes: Vec<u8>,
+    served: Option<String>,
+}
+
+/// Send the request (with the user's image engine preference, `engine_prefs`) and read the
+/// image out of `data[0].b64_json`; `Err` is the tool's error.
 async fn send_and_decode(
     config: &ImageGenerationConfig,
     request: reqwest::RequestBuilder,
     what: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<Decoded, String> {
+    let request = orca_core::engine_prefs::prefer(request, orca_core::engine_prefs::kinds::IMAGE);
     let response = match request
         .header("Authorization", format!("Bearer {}", config.api_key))
         .send()
@@ -160,6 +168,7 @@ async fn send_and_decode(
         Err(e) => return Err(format!("HTTP request failed: {}", error_chain(&e))),
     };
     let status = response.status();
+    let served = orca_core::engine_prefs::served_line(response.headers());
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
         return Err(format!(
@@ -200,9 +209,10 @@ async fn send_and_decode(
             "Server returned an empty b64_json field. The image {what} may have failed."
         ));
     };
-    base64::engine::general_purpose::STANDARD
+    let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
-        .map_err(|e| format!("Failed to decode base64 image data: {e}"))
+        .map_err(|e| format!("Failed to decode base64 image data: {e}"))?;
+    Ok(Decoded { bytes, served })
 }
 
 fn parse_failure(message: &str, response: &str) -> String {
@@ -329,10 +339,11 @@ impl Tool for GenerateImageTool {
             .post(url)
             .header("Content-Type", "application/json; charset=utf-8")
             .body(generation_body(prompt, size, model.as_deref()));
-        let bytes = match send_and_decode(&self.config, request, "generation").await {
-            Ok(b) => b,
-            Err(e) => return ToolResult::error(e),
-        };
+        let Decoded { bytes, served } =
+            match send_and_decode(&self.config, request, "generation").await {
+                Ok(b) => b,
+                Err(e) => return ToolResult::error(e),
+            };
 
         let output = match save_path.filter(|p| !p.trim().is_empty()) {
             Some(p) => p.to_string(),
@@ -352,6 +363,9 @@ impl Tool for GenerateImageTool {
             && let Some(m) = &model
         {
             text.push_str(&format!("\nModel: {m}"));
+        }
+        if let Some(line) = served {
+            text.push_str(&format!("\n{line}"));
         }
         ToolResult::success(text)
     }
@@ -478,7 +492,7 @@ impl Tool for EditImageTool {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("HTTP request failed: {e}")),
         };
-        let bytes =
+        let Decoded { bytes, served } =
             match send_and_decode(&self.config, http.post(url).multipart(form), "edit").await {
                 Ok(b) => b,
                 Err(e) => return ToolResult::error(e),
@@ -500,9 +514,12 @@ impl Tool for EditImageTool {
         if let Err(e) = save(&output, &ctx.full_path(&output), &bytes) {
             return ToolResult::error(e);
         }
-        ToolResult::success(format!(
-            "Edited image saved: {output}\nSource: {image_path}\nPrompt: {prompt}"
-        ))
+        let mut text =
+            format!("Edited image saved: {output}\nSource: {image_path}\nPrompt: {prompt}");
+        if let Some(line) = served {
+            text.push_str(&format!("\n{line}"));
+        }
+        ToolResult::success(text)
     }
 }
 
