@@ -7,6 +7,7 @@ pub mod args;
 pub mod bridge_mode;
 pub mod commands;
 pub mod custom_commands;
+pub mod custom_tools;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 #[cfg(feature = "desktop")]
@@ -20,6 +21,7 @@ pub mod local_engines;
 #[cfg(all(feature = "bridge", feature = "router"))]
 pub mod machine;
 pub mod model_discovery;
+pub mod openapi_tools;
 pub mod pi_agents;
 pub mod pi_profile;
 pub mod prompter;
@@ -27,6 +29,7 @@ pub mod render;
 pub mod repl;
 pub mod sessions;
 pub mod together;
+pub mod tool_host;
 pub mod ui;
 #[cfg(any(feature = "desktop", all(test, feature = "bridge")))]
 pub mod update_service;
@@ -167,6 +170,8 @@ pub fn build_registry_scoped(
     if orca_tools_pi::is_pi_profile(&config.tool_profile) {
         pi_profile::register_with(&mut r, config, scope.as_ref().map(|s| s.jobs.clone()));
     }
+    // Tools users built (TOOLS.md 3.4): after the built-in ones, never replacing them.
+    custom_tools::sync_registry(&mut r, config);
     let exposure = config.clone();
     r.set_advertise_filter(Arc::new(move |name: &str| {
         orca_core::agent::tool_exposure::is_advertised(name, &exposure)

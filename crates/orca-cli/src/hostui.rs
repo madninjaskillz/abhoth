@@ -137,6 +137,14 @@ fn start_live(
     mut options: NativeOptions,
 ) -> Arc<AgentLiveSession> {
     let config_dir = orca_core::config::manager::default_config_dir();
+    // The Tools tab's custom tools, registered again when it changes them (TOOLS.md).
+    options.tool_sync.get_or_insert_with(|| {
+        Arc::new(
+            |registry: &mut orca_core::agent::ToolRegistry, config: &OrcaConfig| {
+                crate::custom_tools::sync_registry(registry, config);
+            },
+        )
+    });
     let mut web_host = None;
     let agents: Option<Arc<dyn orca_webui::live::AgentHost>> = match crate::wire_agents(
         &mut session,
@@ -407,6 +415,7 @@ pub async fn run_with(
     options.profiles_cache_file =
         Some(orca_core::config::default_config_dir().join("profiles-cache.json"));
     options.config_home = Some(orca_core::config::default_config_dir());
+    options.tools = Some(Arc::new(crate::tool_host::CliToolHost::new()));
     // Generated images (imageGen.outputDirectory), read on each request so a settings change
     // applies.
     #[cfg(feature = "image")]
