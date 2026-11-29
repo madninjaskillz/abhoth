@@ -1422,3 +1422,100 @@ async fn the_wyoming_port_never_dials_itself() {
     .unwrap_err();
     assert!(err.contains("is this Wyoming port"), "{err}");
 }
+
+#[test]
+fn unknown_media_models_are_auto_and_pins_stay_strict() {
+    use super::automodel::{known, pick};
+    let c = config(&live_like(1, 2, 3, 4, 5));
+    let tts = [ModelKind::Tts];
+    assert!(known(&c, &tts, "chatterbox-nano"));
+    assert!(
+        known(&c, &tts, "chatterbox"),
+        "an engine that lists the kind"
+    );
+    assert!(!known(&c, &tts, "tts-1"));
+    assert!(
+        !known(&c, &tts, "qwen-image"),
+        "a model of another kind is not this kind's"
+    );
+    assert!(known(&c, &[ModelKind::Image], "Juggernaut"));
+    assert!(
+        !known(&c, &[ModelKind::Image], "qwen21-vae"),
+        "a component is not a model to ask for"
+    );
+    assert_eq!(pick(&c, &tts, None, None), Ok(None));
+    assert_eq!(pick(&c, &tts, Some("auto"), None), Ok(None));
+    assert_eq!(pick(&c, &tts, Some("AUTO"), Some("deepthought")), Ok(None));
+    assert_eq!(pick(&c, &tts, Some("tts-1"), None), Ok(None));
+    assert_eq!(
+        pick(&c, &tts, Some("chatterbox-nano"), Some("deepthought")),
+        Ok(Some("chatterbox-nano".into()))
+    );
+    let e = pick(&c, &tts, Some("tts-1"), Some("deepthought")).unwrap_err();
+    assert!(e.contains("auto@deepthought"), "{e}");
+}
+
+#[tokio::test]
+async fn images_with_an_unknown_model_or_auto_are_placed_as_usual() {
+    let good = fake_comfy(false).await;
+    let d = tempfile::tempdir().unwrap();
+    let (addr, _hub) = router_for(config(&image_config(dead_port(), good.port())), d.path()).await;
+    let http = reqwest::Client::new();
+    let post_image = |model: &str| {
+        http.post(format!("http://{addr}/v1/images/generations"))
+            .json(&json!({"model": model, "prompt": "a red cube"}))
+            .send()
+    };
+    // a model the router does not have: the default recipe, said so
+    let r = post_image("sdxl-turbo").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-abhoth-model"], "auto(sdxl-turbo)");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["model"], "qwen-image");
+    // the literal auto, and auto pinned to a server
+    let r = post_image("auto").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-abhoth-model"], "auto(auto)");
+    let r = post_image("auto@spare").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-abhoth-server"], "spare");
+    // a known name or alias: no auto
+    let r = post_image("juggernaut").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-abhoth-model").is_none());
+    // an unknown model pinned to a server stays an error
+    let r = post_image("sdxl-turbo@spare").await.unwrap();
+    assert_eq!(r.status(), 400);
+    let v: Value = r.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("auto@spare"),
+        "{v}"
+    );
+}
+
+#[tokio::test]
+async fn speech_with_an_unknown_model_is_auto_and_a_pinned_one_is_refused() {
+    let synth = synth_engine().await;
+    let d = tempfile::tempdir().unwrap();
+    let (addr, _hub) = router_for(config(&live_like(synth.port(), 2, 3, 4, 5)), d.path()).await;
+    let http = reqwest::Client::new();
+    let say = |model: &str| {
+        http.post(format!("http://{addr}/v1/audio/speech"))
+            .json(&json!({"model": model, "input": "Hello"}))
+            .send()
+    };
+    let r = say("tts-1-hd").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-abhoth-model"], "auto(tts-1-hd)");
+    let r = say("chatterbox-nano").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("x-abhoth-model").is_none());
+    let r = say("tts-1-hd@deepthought").await.unwrap();
+    assert_eq!(r.status(), 400);
+    let r = say("auto@deepthought").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-abhoth-model"], "auto(auto)");
+}

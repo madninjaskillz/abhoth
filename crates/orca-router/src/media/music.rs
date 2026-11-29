@@ -201,6 +201,15 @@ async fn generate(cx: &super::Cx<'_>, query: &str, raw: &Bytes) -> Tried {
         }
         _ => (None, None),
     };
+    let model = match super::automodel::pick(
+        cx.c,
+        &[ModelKind::Music],
+        model.as_deref(),
+        server.as_deref(),
+    ) {
+        Ok(m) => m,
+        Err(e) => return fail(400, &e),
+    };
     if is_async {
         body.remove("wait");
     } else {
