@@ -323,6 +323,9 @@ pub struct Settings {
     /// The app's config.json, whose `tools.sets` (the Tools tab's sets, TOOLS.md 3.1) avatars
     /// use too; empty = `$ABHOTH_HOME/config.json`, "off" = not at all.
     pub app_config_file: String,
+    /// Keep each avatar's named STT model loaded: a 0.1 s silent clip through Sothoth this
+    /// often (minutes; 0 = off), so the first turn after a quiet spell is not a cold start.
+    pub keep_warm_minutes: u32,
 }
 
 impl Default for Settings {
@@ -339,6 +342,7 @@ impl Default for Settings {
             log_transcripts: false,
             tool_sets: BTreeMap::new(),
             app_config_file: String::new(),
+            keep_warm_minutes: 0,
         }
     }
 }

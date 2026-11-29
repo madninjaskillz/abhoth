@@ -606,3 +606,27 @@ async fn the_apps_tool_sets_apply_to_avatars() {
     assert_ne!(v["timings"]["path"], "fast", "{v}");
     assert_eq!(w.ha.calls().len(), before, "{v}");
 }
+
+#[tokio::test]
+async fn keep_warm_sends_a_silent_clip_to_named_stt_models() {
+    let w = world().await;
+    let mut last = std::collections::HashMap::new();
+    assert!(
+        w.n.keep_warm_once(&mut last).await.is_empty(),
+        "off by default"
+    );
+    let mut s = w.n.store.settings();
+    s.keep_warm_minutes = 5;
+    w.n.store.set_settings(s).unwrap();
+    let mut a = w.n.store.get("den").unwrap();
+    a.stt.model = "whisper-gpu".into();
+    w.n.store.update("den", a).unwrap();
+    assert_eq!(
+        w.n.keep_warm_once(&mut last).await,
+        vec!["whisper-gpu".to_string()]
+    );
+    assert!(
+        w.n.keep_warm_once(&mut last).await.is_empty(),
+        "not again within 5 minutes"
+    );
+}

@@ -29,6 +29,7 @@ pub fn start(st: &Arc<AppState>, state_dir: &Path, port: u16) -> Result<String, 
             }));
     }
     n.apply_settings();
+    n.start_background();
     let count = n.store.list().len();
     let _ = st.avatars.set(n);
     Ok(format!("Nyarlathotep: {count} avatar(s)"))

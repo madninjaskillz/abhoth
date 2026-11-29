@@ -29,6 +29,7 @@ export interface Avatar {
 interface Settings {
   haUrl: string; haTokenFile: string; haEnvFile: string; frigateUrl: string; sothothUrl: string;
   sothothKeyFile: string; publicUrl: string; visionModel: string; logTranscripts: boolean;
+  appConfigFile?: string; keepWarmMinutes?: number;
   toolSets: Record<string, { modes: Record<string, string>; unlisted?: string }>;
 }
 interface Summary {
@@ -540,6 +541,10 @@ function SettingsBox({ s, engines, onSaved }: { s: Settings; engines?: Engines; 
         <Field label="Sothoth service key file" hint="Empty: none (loopback is let in)"><Text value={d.sothothKeyFile} onChange={(v) => set("sothothKeyFile", v)} mono /></Field>
         <Field label="Vision model" hint="For the look tool; empty: the first vision model">
           <Select value={d.visionModel} onChange={(v) => set("visionModel", v)} options={opts(engines?.vision, d.visionModel, [["", "First vision model"]])} />
+        </Field>
+        <Field label="App config (tool sets)" hint="Its tools.sets apply to avatars; empty: $ABHOTH_HOME/config.json, off: none"><Text value={d.appConfigFile ?? ""} onChange={(v) => set("appConfigFile", v)} mono /></Field>
+        <Field label="Keep STT warm (minutes)" hint="A silent clip to each avatar's named STT model this often; 0: off">
+          <Text value={String(d.keepWarmMinutes ?? 0)} onChange={(v) => set("keepWarmMinutes", Math.max(0, parseInt(v, 10) || 0))} mono />
         </Field>
         <Check2 checked={d.logTranscripts} onChange={(v) => set("logTranscripts", v)} label="Keep the text of answered turns in the audit" />
       </Grid>

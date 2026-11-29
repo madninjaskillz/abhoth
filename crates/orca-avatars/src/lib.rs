@@ -147,6 +147,53 @@ impl Nyarlathotep {
         self.store.settings().find_set_with(&self.app_sets(), name)
     }
 
+    /// Start the background work (keep-warm). Call once, inside a Tokio runtime.
+    pub fn start_background(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut last: HashMap<String, Instant> = HashMap::new();
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let Some(n) = weak.upgrade() else { return };
+                n.keep_warm_once(&mut last).await;
+            }
+        });
+    }
+
+    /// One keep-warm pass: each enabled avatar's named STT model (not "auto") that has not been
+    /// warmed for `keepWarmMinutes` gets a silent clip. Returns the models warmed.
+    pub async fn keep_warm_once(&self, last: &mut HashMap<String, Instant>) -> Vec<String> {
+        let minutes = self.store.settings().keep_warm_minutes;
+        if minutes == 0 {
+            return Vec::new();
+        }
+        let every = Duration::from_secs(u64::from(minutes) * 60);
+        let mut models: Vec<(String, String)> = self
+            .store
+            .list()
+            .into_iter()
+            .filter(|a| a.enabled)
+            .map(|a| (a.stt.model.trim().to_string(), a.stt.language.clone()))
+            .filter(|(m, _)| !m.is_empty() && !m.eq_ignore_ascii_case("auto"))
+            .collect();
+        models.sort();
+        models.dedup_by(|a, b| a.0 == b.0);
+        let mut warmed = Vec::new();
+        for (m, lang) in models {
+            if last.get(&m).is_some_and(|t| t.elapsed() < every) {
+                continue;
+            }
+            last.insert(m.clone(), Instant::now());
+            let t = Instant::now();
+            match self.sothoth().transcribe(&m, &lang, &fake::wav()).await {
+                Ok(_) => tracing::debug!("keep-warm {m}: {} ms", t.elapsed().as_millis()),
+                Err(e) => tracing::warn!("keep-warm {m}: {e}"),
+            }
+            warmed.push(m);
+        }
+        warmed
+    }
+
     /// (Re)connect HA and Sothoth from the current settings. Call after open and after a
     /// settings change. Needs a Tokio runtime.
     pub fn apply_settings(&self) {

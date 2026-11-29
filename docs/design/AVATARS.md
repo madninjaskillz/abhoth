@@ -194,6 +194,9 @@ outside Sothoth's keyed paths: a Sothoth service key is neither needed there nor
 - **Standing engines:** the avatar's models are Sothoth routes on standing engines, so no turn
   waits for a cold start. Point an avatar at a model that stands. The page lists only Sothoth's
   models.
+- **Keep-warm** (`keepWarmMinutes`, default off): an STT engine that unloads when idle (the
+  NAS's jarvis-stt takes about 12 s to load small.en again) gets a 0.1 s silent clip through
+  Sothoth this often, for each avatar's named STT model, so the first turn is not cold.
 - **No lookups at question time:** one WebSocket to HA keeps areas, devices, entities and states
   cached. It follows `state_changed` and reloads the registries when one changes. Service calls
   use the same socket.
