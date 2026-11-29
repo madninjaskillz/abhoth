@@ -706,5 +706,27 @@ pub async fn apply(
     notices
 }
 
+/// A router-mode config with no model yet (config.json keeps `lmStudio.models` empty: the
+/// router names it), made while the router could not be asked, as when the web host starts
+/// before the router in the same container: ask it again. The config with the router's
+/// metadata over it and the paths that came from the router (they stay out of config.json),
+/// or `None` (not router mode, a model already set, or the router still names none).
+pub async fn resolve_model(
+    config: &OrcaConfig,
+    http: &reqwest::Client,
+) -> Option<(OrcaConfig, Vec<String>)> {
+    if !config.lm_studio.is_router() || config.lm_studio.primary_model().is_some() {
+        return None;
+    }
+    let mut m = crate::config::ConfigManager::new(None);
+    m.config = config.clone();
+    for n in apply(&mut m, http).await {
+        tracing::info!("{n}");
+    }
+    m.config.lm_studio.primary_model()?;
+    let paths = m.router_paths().to_vec();
+    Some((m.config, paths))
+}
+
 #[cfg(test)]
 mod tests;

@@ -496,3 +496,37 @@ async fn key_requests_post_without_a_key_and_never_switch() {
         .unwrap_err();
     assert!(e.contains("does not take key requests"), "{e}");
 }
+
+/// The web host started before the router (one container): its sessions had no model and
+/// every prompt failed with "No model is configured yet". The next ask resolves it.
+#[tokio::test]
+async fn a_config_made_while_the_router_was_down_gets_its_model_when_asked_again() {
+    let mut c = router_config();
+    c.lm_studio.api_key = "abk_test_key_0123456789abcdef".into();
+    // config.json in router mode: no models, the router names them
+    assert!(c.lm_studio.models.is_empty());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    c.lm_studio.base_url = format!("http://{}/v1", l.local_addr().unwrap());
+    drop(l);
+    // router down: nothing yet
+    assert!(resolve_model(&c, &probe_client()).await.is_none());
+    let doc = json!({"principal": "user:j#1",
+        "models": [{"id": "qwen-test", "contextWindow": 32768, "status": "live", "kind": "local"}]});
+    let (root, seen) = serve_once(MODELS_PATH, doc).await;
+    c.lm_studio.base_url = format!("{root}/v1");
+    let (got, paths) = resolve_model(&c, &probe_client()).await.unwrap();
+    assert_eq!(got.lm_studio.primary_model(), Some("qwen-test"));
+    assert_eq!(got.context.context_window_size, 32768);
+    assert!(paths.iter().any(|p| p == "lmStudio.models"));
+    assert_eq!(got.lm_studio.api_key, c.lm_studio.api_key);
+    let h = seen.lock().unwrap().clone();
+    assert!(
+        h.iter()
+            .any(|(k, v)| k == "authorization" && v.starts_with("Bearer abk_"))
+    );
+    // a config that has its model, or is not router mode, is left alone
+    assert!(resolve_model(&got, &probe_client()).await.is_none());
+    let mut server = c.clone();
+    server.lm_studio.connection = None;
+    assert!(resolve_model(&server, &probe_client()).await.is_none());
+}

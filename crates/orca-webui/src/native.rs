@@ -692,6 +692,37 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
                     shared.config.lock().unwrap().lm_studio = file.config.lm_studio;
                 }
             }
+            // Router mode names the model; a session made while the router could not be asked
+            // (the web host starts before the router in one container) asks it again.
+            if !session.config.demo_mode
+                && let Some((config, paths)) = rt.block_on(orca_core::router_mode::resolve_model(
+                    &session.config,
+                    &orca_core::router_mode::probe_client(),
+                ))
+            {
+                session.config = config;
+                {
+                    let mut shared_config = shared.config.lock().unwrap();
+                    let project = shared_config.project.clone();
+                    *shared_config = session.config.clone();
+                    shared_config.project = project.clone();
+                    session.config.project = project;
+                }
+                // its values stay out of config.json when the session's settings are saved
+                let mut overlay = shared.overlay.lock().unwrap();
+                match overlay.as_mut() {
+                    Some(o) => {
+                        for p in paths {
+                            if !o.paths.contains(&p) {
+                                o.paths.push(p);
+                            }
+                        }
+                    }
+                    None => {
+                        *overlay = Some(schema::ProfileOverlay::new(schema::ROUTER_OVERLAY, paths))
+                    }
+                }
+            }
             if session.config.lm_studio.primary_model().is_some() {
                 session.client = factory(&session.config);
             }
