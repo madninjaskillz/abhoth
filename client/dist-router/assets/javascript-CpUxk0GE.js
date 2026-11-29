@@ -1,4 +1,4 @@
-import{conf as t,language as e}from"./typescript-Bj-KibKY.js";import"./ConfigEditor-DWe7ZwtE.js";import"./index-C-8jvWu9.js";/*!-----------------------------------------------------------------------------
+import{conf as t,language as e}from"./typescript-BZ3_XLtm.js";import"./ConfigEditor-C-vtuVFj.js";import"./index-1qm8sfjh.js";/*!-----------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Version: 0.52.0(f6dc0eb8fce67e57f6036f4769d92c1666cdf546)
  * Released under the MIT license
