@@ -18,8 +18,8 @@ Sothoth's process), `client/src/features/router/forms/AvatarsForms.tsx` (the Ava
 | Voice PE | Phase 1 uses the **stock firmware**, with the avatar as Home Assistant's conversation agent. Phase 2 is custom thin-client firmware; this document designs it, and nothing for it is built yet. |
 | Listening (phase 2) | The server detects the avatar's name anywhere in a sentence, then keeps a follow-up window of about 10 s. Full always-listening can be switched on per avatar. Unaddressed speech is discarded and never logged. The hardware mute is respected. |
 | Vision | **Only on demand.** A `look` tool grabs one frame from the room camera when a question needs it and sends it to a vision model through Sothoth. There are **no warm captions**. |
-| Home Assistant | An avatar **acts in its own area and only reads other rooms**. Locks, alarms and covers are always **Ask**: the avatar asks for a spoken yes first. |
-| Media | Music goes to the room's smart speaker and video to the room's TV. With neither, it plays on the Voice PE. Naming a room ("in the kitchen") overrides this. Devices are detected from HA's device class and supported features, with per-room overrides. |
+| Home Assistant | An avatar **acts in its own area**; in **other rooms it asks for a spoken yes first**; entities in no room are read only. Locks, alarms and covers are always **Ask**, except the room's own blinds and curtains, which just move (user, 2026-11-29). |
+| Media | Music goes to the room's smart speaker and video to the room's TV. With neither, it plays on the Voice PE. Naming a room ("in the kitchen") overrides this and plays there straight away. Devices are detected from HA's device class and supported features, with per-room overrides. |
 | Speed | Speed is the priority. Everything streams. A fast path handles simple commands. A fast model can escalate to a bigger one after a short filler line. Engines are standing engines. HA state is cached from its event feed. Latency is measured from the end of speech to the first audio. |
 | Routing | **Everything goes through Sothoth.** STT, TTS, LLM and vision calls all use router routes, with a key when one is set. |
 
@@ -73,8 +73,14 @@ the settings hold only the paths.
 Ask or Always allow) and an `unlisted` mode. The built-in sets are **Avatar** (everything),
 **Avatar read-only** (no control) and **Chat only**. The avatar tools are `ha_state`,
 `ha_control`, `media_play`, `media_control`, `look`, `timer_set`, `timer_cancel` and `escalate`.
-The room policy (section 7) applies on top of the set and can only make a call stricter. Once 🟨C's
-router-side tool sets land, the picker lists them too; the shape is the same.
+The room policy (section 7) applies on top of the set and can only make a call stricter.
+
+**The app's tool sets apply too** (user, 2026-11-29): Nyarlathotep reads `tools.sets` from the
+app's `config.json` (`appConfigFile`; empty means `$ABHOTH_HOME/config.json`, `off` means not
+at all), the sets the Tools tab edits. They come first in the picker, so a set called **Avatar**
+there replaces the built-in one. The shape is the same (`modes` per tool, `unlisted`); an
+`unlisted` of `default` or `on` counts as Allow for the avatar tools. The file is read again
+whenever it changes.
 
 ## 4. Flows
 
@@ -208,13 +214,13 @@ recent turns and in the audit. Measured numbers are in section 12.
 
 - **Its own area:** an avatar can act on the domains light, switch, fan, media_player, climate,
   scene, script, input_boolean, humidifier, vacuum, water_heater, button, siren and valve.
-- **Always Ask:** `lock`, `alarm_control_panel` and `cover`. The avatar speaks "Do you want me
-  to unlock the Den door?", and only a spoken yes within 30 s runs the action.
-- **Other rooms, and entities with no area:** **read only.** The model is told why it was
-  refused: "the Kitchen light is in the Kitchen…".
-- **Media in a named other room** (for example "play jazz in the kitchen") is an action in that
-  room, so it is **Ask**. That satisfies both the routing rule and the own-area rule; see
-  section 11, open question 2.
+- **Other rooms:** the same domains, but **Ask**: "Kitchen light is in the Kitchen. Do you want me
+  to turn off Kitchen light?", and only a spoken yes within 30 s runs it.
+- **Entities in no room:** read only.
+- **Always Ask:** `lock`, `alarm_control_panel` and `cover`, **except** covers in the avatar's
+  own room whose `device_class` is blind, curtain, shade, shutter or awning: those just move.
+  Garage doors, gates, doors and covers with no class still ask.
+- **Media in a named room** ("play jazz in the kitchen") plays there straight away.
 - A tool set can switch a tool off or make it Ask, but never loosens the policy.
 - Every HA call is audited: the service, the target, the result and the time taken.
 - The HA token is read from `haTokenFile` or `haEnvFile` (on DeepThought,
@@ -292,12 +298,9 @@ hop is gone and STT partials overlap with speech.
    (`nyarlathotep`) that passes `device_id` and `satellite_id` to the avatar. That would allow
    one agent for several rooms and an avatar chosen by the device; with Ollama, each room's
    pipeline has its own agent.
-2. **Media in another room:** is it allowed outright (the routing rule) or Ask (the area rule)?
-   It is built as Ask.
-3. **Covers:** blinds are covers, so "close the blinds" is always Ask by the rule. Should a
-   room's own blinds be exempt?
-4. **Tool sets:** should avatars use 🟨C's router-side sets once they exist, or keep their own?
-   The shape is the same.
+2. **Media in another room:** settled: it plays at once; switching other devices there asks.
+3. **Covers:** settled: the room's own blinds and curtains just move; other covers ask.
+4. **Tool sets:** settled: the app's `tools.sets` apply (section 3).
 5. **Timers** are in memory and do not survive a router restart. HA's own timers (through the
    satellite) are the alternative.
 6. **RTSP** needs ffmpeg in the image, which is not there today. HA and Frigate cameras work

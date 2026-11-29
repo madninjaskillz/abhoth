@@ -287,7 +287,7 @@ function Editor({ a, isNew, onChange, pickers, engines, sets }: {
           <Field label="Bigger model" hint="Empty: no escalation">
             <Select value={a.brain.bigModel} onChange={(v) => set("brain", { ...a.brain, bigModel: v })} options={opts(engines?.llm, a.brain.bigModel, [["", "None"]])} testid="avatar-big-model" />
           </Field>
-          <Field label="Tool set" hint="Off, Ask or Always allow per tool; the room rules apply on top">
+          <Field label="Tool set" hint="The Tools tab's sets first (a set called Avatar there replaces the built-in one), then the built-in ones; the room rules apply on top">
             <Select value={a.brain.toolSet} onChange={(v) => set("brain", { ...a.brain, toolSet: v })} options={opts(sets, a.brain.toolSet)} testid="avatar-toolset" />
           </Field>
           <Field label="Filler line" hint="Said while the bigger model starts">
