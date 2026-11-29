@@ -7,6 +7,7 @@
 //! (the sign-in) open in the window.
 
 pub mod device;
+pub mod media;
 pub mod proxy;
 
 #[cfg(feature = "app")]
@@ -18,27 +19,16 @@ use tauri_plugin_opener::OpenerExt;
 pub const CONNECT_PAGE: &str = include_str!("connect.html");
 
 #[cfg(feature = "app")]
-/// Runs in every page of the window: tells the client it is in the app, and offers a newer APK
-/// (once per start) on the app's own pages.
-fn init_script(port: u16, version: &str) -> String {
+/// Runs in every page of the window: tells the client it is in the app (its phone layout, and
+/// the update prompt there).
+fn init_script(version: &str) -> String {
     format!(
-        r#"(function () {{
-  window.abhothApp = {{ platform: "android", version: "{version}" }};
-  if (location.origin !== "http://127.0.0.1:{port}") return;
-  if (sessionStorage.getItem("abhoth.updateChecked")) return;
-  sessionStorage.setItem("abhoth.updateChecked", "1");
-  window.addEventListener("load", function () {{
-    fetch("/local/update").then(function (r) {{ return r.ok ? r.json() : null; }}).then(function (u) {{
-      if (!u || !u.newer || !u.url) return;
-      var b = document.createElement("a");
-      b.href = u.url;
-      b.textContent = "Abhoth " + u.latest + " is out: tap to download the update";
-      b.setAttribute("data-testid", "app-update");
-      b.style.cssText = "position:fixed;left:8px;right:8px;bottom:8px;z-index:99999;padding:10px 14px;border-radius:8px;background:#7c3aed;color:#fff;font:14px system-ui;text-align:center;text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.3)";
-      document.body.appendChild(b);
-    }}).catch(function () {{}});
-  }});
-}})();"#
+        r#"window.abhothApp = {{ platform: "{platform}", version: "{version}" }};"#,
+        platform = if cfg!(target_os = "android") {
+            "android"
+        } else {
+            std::env::consts::OS
+        }
     )
 }
 
@@ -61,7 +51,7 @@ pub fn run() {
             let opener = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(entry.parse()?))
                 .title("Abhoth")
-                .initialization_script(init_script(local.port, &version))
+                .initialization_script(init_script(&version))
                 .on_navigation(move |url| {
                     // The app's own pages, and the hub's pages for the sign-in, stay here.
                     let hub = local.hub_origin();

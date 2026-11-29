@@ -47,6 +47,8 @@ struct SignIn {
 
 pub struct App {
     pub port: u16,
+    /// The Media screen's kept files (media.rs): `<files>/media` on Android.
+    pub media_dir: std::path::PathBuf,
     pub secret: String,
     pub version: String,
     pub platform: String,
@@ -93,8 +95,12 @@ pub async fn start(
     let port = listener.local_addr()?.port();
     let store = Store::new(data_dir);
     let saved = store.load();
+    let media_dir = files_dir(data_dir)
+        .unwrap_or_else(|| data_dir.to_path_buf())
+        .join("media");
     let app = Arc::new(App {
         port,
+        media_dir,
         secret: random(32),
         version: version.into(),
         platform: platform.into(),
@@ -173,6 +179,7 @@ pub fn routes(app: Arc<App>) -> Router {
         .route("/local/sign-out", post(sign_out))
         .route("/local/update", get(update_check))
         .route(CALLBACK_PATH, get(callback))
+        .merge(crate::media::routes())
         .fallback(any(proxy))
         .layer(axum::middleware::from_fn_with_state(app.clone(), gate))
         .with_state(app)
@@ -526,6 +533,13 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
         return websocket(app, req, hub, key, pq).await;
     }
     let (parts, body) = req.into_parts();
+    // A page load (not a fetch from the page): an unreachable hub gets the offline page.
+    let wants_page = parts.method == axum::http::Method::GET
+        && parts
+            .headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("text/html"));
     let mut out = reqwest::header::HeaderMap::new();
     for (k, v) in &parts.headers {
         if !DROP_REQUEST.contains(&k.as_str()) {
@@ -548,6 +562,9 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     let r = match upstream {
         Ok(r) => r,
         Err(e) => {
+            if wants_page {
+                return offline_page(&hub);
+            }
             return fail(
                 StatusCode::BAD_GATEWAY,
                 &format!("The web UI host is not reachable: {e}"),
@@ -564,6 +581,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
                 s.key = None;
                 s.key_id = None;
             });
+            // A page load goes straight to the connect page.
+            if wants_page {
+                return Redirect::to("/").into_response();
+            }
         }
         let mut resp = Response::new(Body::from(text));
         *resp.status_mut() = status;
@@ -575,6 +596,42 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
     copy_headers(&headers, resp.headers_mut());
     resp
 }
+
+/// The hub did not answer a page load (no network, the host down): say so, try again every few
+/// seconds, and offer to sign out (to pick another host).
+fn offline_page(hub: &str) -> Response {
+    let esc = hub
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    let mut r = Html(OFFLINE_PAGE.replace("{hub}", &esc)).into_response();
+    *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+const OFFLINE_PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Abhoth: offline</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0e1017;color:#dde2ec;font:16px system-ui,sans-serif}
+main{max-width:22rem;padding:24px;text-align:center}
+h1{font-size:1.25rem;margin:0 0 .5rem}p{color:#97a0b3;line-height:1.5;margin:.5rem 0 1.25rem}
+code{color:#dde2ec;word-break:break-all}
+button{display:block;width:100%;min-height:48px;margin:.5rem 0;border-radius:10px;border:1px solid #2b3042;background:#181b27;color:#dde2ec;font-size:16px}
+button.p{background:#c084fc;border-color:#c084fc;color:#11131c;font-weight:600}
+#s{font-size:13px;color:#97a0b3}
+</style></head><body><main data-testid="offline-page">
+<h1>Can't reach your web UI</h1>
+<p><code>{hub}</code> is not answering. Check the phone's connection (or the VPN); this page tries again by itself.</p>
+<button class="p" onclick="location.reload()">Try again</button>
+<button onclick="fetch('/local/sign-out',{method:'POST'}).then(function(){location.replace('/')})">Sign out and pick another host</button>
+<div id="s"></div>
+</main><script>
+var n=10;setInterval(function(){n--;document.getElementById('s').textContent=n>0?'Trying again in '+n+' s':'Trying…';if(n<=0){n=10;fetch('/api/auth/state',{cache:'no-store'}).then(function(r){if(r.ok)location.reload()}).catch(function(){})}},1000);
+</script></body></html>"#;
 
 fn copy_headers(from: &reqwest::header::HeaderMap, to: &mut HeaderMap) {
     for (k, v) in from {
@@ -829,5 +886,161 @@ mod tests {
             (Some(""), Some(""))
         );
         assert_eq!(v["app"], "android/0.16.43");
+    }
+
+    #[tokio::test]
+    async fn the_media_screen_keeps_lists_serves_and_deletes_its_files() {
+        let (app, _d) = started().await;
+        let base = format!("http://127.0.0.1:{}", app.port);
+        let cookie = format!("{COOKIE}={}", app.secret);
+        let c = client();
+        let png = vec![9u8; 1000];
+        let v: Value = c
+            .post(format!(
+                "{base}/local/media?ext=png&prompt=a%20lighthouse&kind=image"
+            ))
+            .header("cookie", &cookie)
+            .header("content-type", "image/png")
+            .body(png.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let name = v["name"].as_str().unwrap().to_string();
+        assert!(crate::media::valid_name(&name), "{name}");
+        let l: Value = c
+            .get(format!("{base}/local/media"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(l["files"][0]["name"], name.as_str());
+        assert_eq!(l["files"][0]["prompt"], "a lighthouse");
+        assert_eq!(l["files"][0]["mime"], "image/png");
+        let r = c
+            .get(format!("{base}/local/media/{name}"))
+            .header("cookie", &cookie)
+            .header("range", "bytes=10-19")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 206);
+        assert_eq!(r.headers()["content-range"], "bytes 10-19/1000");
+        assert_eq!(r.bytes().await.unwrap().len(), 10);
+        let w: Value = c
+            .get(format!("{base}/local/media/{name}?where=1"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(w["path"].as_str().unwrap().ends_with(&name));
+        // Not without the launch cookie, and not outside the folder.
+        assert_eq!(
+            c.get(format!("{base}/local/media"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let r = c
+            .get(format!("{base}/local/media/..%2Fdevice.json"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+        c.delete(format!("{base}/local/media/{name}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        let r = c
+            .get(format!("{base}/local/media/{name}"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_hub_gets_the_offline_page_on_a_page_load() {
+        let (app, _d) = started().await;
+        // A port nothing listens on.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        app.update(|s| {
+            s.hub = Some(dead.clone());
+            s.key = Some("abk_secret".into());
+        });
+        let base = format!("http://127.0.0.1:{}", app.port);
+        let cookie = format!("{COOKIE}={}", app.secret);
+        let r = client()
+            .get(format!("{base}/"))
+            .header("cookie", &cookie)
+            .header("accept", "text/html,application/xhtml+xml")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+        let t = r.text().await.unwrap();
+        assert!(t.contains("offline-page") && t.contains(&dead), "{t}");
+        // A fetch from the page gets JSON.
+        let r = client()
+            .get(format!("{base}/api/info"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 502);
+        let v: Value = r.json().await.unwrap();
+        assert!(v["error"].as_str().unwrap().contains("not reachable"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_key_signs_the_app_out_and_a_page_load_goes_to_the_connect_page() {
+        let hub = Router::new().fallback(any(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"error": "Not a valid API key."})),
+            )
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, hub).await.unwrap() });
+        let (app, _d) = started().await;
+        app.update(|s| {
+            s.hub = Some(hub_url.clone());
+            s.key = Some("abk_revoked".into());
+        });
+        let base = format!("http://127.0.0.1:{}", app.port);
+        let cookie = format!("{COOKIE}={}", app.secret);
+        let r = client()
+            .get(format!("{base}/"))
+            .header("cookie", &cookie)
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        assert_eq!(r.headers()[header::LOCATION], "/");
+        assert!(app.hub_and_key().is_none(), "signed out");
+        let r = client()
+            .get(format!("{base}/"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert!(r.text().await.unwrap().contains("Sign in with Abhoth"));
     }
 }

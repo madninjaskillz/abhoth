@@ -16,6 +16,10 @@ on:
         description: "Build, sign and attach the APK of this release tag (abhoth-v…)"
         required: false
         default: ""
+      screens:
+        description: "Screenshots of every screen against a fixture hub (builds the web UI's tests)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -139,8 +143,25 @@ jobs:
           grep -E "^Verifies|v2 scheme|certificate (DN|SHA-256)" "$RUNNER_TEMP/verify.txt" || cat "$RUNNER_TEMP/verify.txt"
           ls -la "$out"
 
+      # For the screenshots: a hub with a shared session, a router link (the demo control plane and
+      # a stand-in model and media API) and an admin's device key (synced.rs phone_fixture),
+      # left running for the emulator step (mobile/android/screens.sh).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        if: inputs.screens
+        with:
+          shared-key: android-fixture
+      - name: Fixture hub (screens)
+        if: inputs.screens
+        working-directory: .
+        run: |
+          cargo test --locked -p orca-webui --test synced --no-run
+          (FIXTURE_PORT=8797 nohup cargo test --locked -q -p orca-webui --test synced -- --ignored phone_fixture --nocapture > "$RUNNER_TEMP/fixture.log" 2>&1 &)
+          for i in $(seq 1 60); do grep -q PHONE_FIXTURE "$RUNNER_TEMP/fixture.log" && break; sleep 2; done
+          grep -c PHONE_FIXTURE "$RUNNER_TEMP/fixture.log"
+
       # Smoke test: the app starts on an emulator and shows its connect page (a screenshot in the
-      # artifact). Best effort: emulators on hosted runners can be slow to boot.
+      # artifact); with `screens`, every screen against the fixture hub. Best effort: emulators on
+      # hosted runners can be slow to boot.
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -150,6 +171,8 @@ jobs:
       - name: Start on an emulator
         continue-on-error: true
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          SCREENS: ${{ inputs.screens }}
         with:
           api-level: 34
           arch: x86_64
@@ -167,6 +190,7 @@ jobs:
             adb shell run-as app.abhoth.mobile ls -la files
             adb shell run-as app.abhoth.mobile cat files/abhoth-device-dir
             adb logcat -d -t 400 | grep -iE "abhoth|tauri|RustStdoutStderr|AndroidRuntime" | tail -40 || true
+            if [ "$SCREENS" = "true" ]; then bash "$GITHUB_WORKSPACE/mobile/android/screens.sh"; fi
 
       - uses: actions/upload-artifact@v7
         continue-on-error: true
@@ -175,6 +199,7 @@ jobs:
           path: |
             ${{ runner.temp }}/apk/*.apk
             ${{ runner.temp }}/apk/*.png
+            ${{ runner.temp }}/apk/screens/*.png
           retention-days: 3
           if-no-files-found: error
 
