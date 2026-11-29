@@ -6,7 +6,7 @@ import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@/components/ui/misc";
 import { setRouterTransport } from "@/features/router/routerApi";
-import { csrfHeaders } from "@/lib/auth";
+import { csrfHeaders, loadAuth } from "@/lib/auth";
 import { MachineApp } from "@/features/machine/MachineApp";
 import "./index.css";
 
@@ -16,7 +16,13 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: true, staleTime: 1000 } },
 });
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
+// The session's CSRF token (as main.tsx reads it) before anything can POST: without it every
+// state-changing call from this page (Detect, add engine, store installs, share toggles…) is
+// refused with "Missing or wrong CSRF token.".
+void loadAuth().finally(render);
+
+function render() {
+  ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={300}>
@@ -27,3 +33,4 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     </QueryClientProvider>
   </React.StrictMode>,
 );
+}
