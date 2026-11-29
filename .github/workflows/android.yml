@@ -11,11 +11,18 @@ on:
     branches: [main]
     paths: ['mobile/**', '.github/workflows/android.yml']
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Build, sign and attach the APK of this release tag (abhoth-v…)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 env:
+  # The release tag whose signed APK this run attaches ("" on ordinary runs).
+  RELEASE: ${{ inputs.release || (startsWith(github.ref, 'refs/tags/abhoth-v') && github.ref_name) || '' }}
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
 
@@ -37,6 +44,8 @@ jobs:
         working-directory: mobile
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.release || github.ref }}
 
       - name: Toolchain and Android targets
         run: |
@@ -102,7 +111,7 @@ jobs:
 
       # The release APK, signed with the release key (tags only).
       - name: Release APK (signed)
-        if: startsWith(github.ref, 'refs/tags/abhoth-v')
+        if: env.RELEASE != ''
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -112,7 +121,7 @@ jobs:
           set -euo pipefail
           export NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
           export JAVA_HOME="$JAVA_HOME_17_X64"
-          version="${GITHUB_REF_NAME#abhoth-v}"
+          version="${RELEASE#abhoth-v}"
           npx tauri android build --apk --target aarch64
           unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -path '*release*' -name '*.apk' | head -1)
           echo "unsigned: $unsigned"
@@ -126,7 +135,8 @@ jobs:
             --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
             --out "$out" "$RUNNER_TEMP/aligned.apk"
           rm -f "$ks" "$RUNNER_TEMP/aligned.apk"
-          "$tools/apksigner" verify --print-certs "$out" | grep -E "Signer #1 certificate (DN|SHA-256)"
+          "$tools/apksigner" verify --verbose --print-certs "$out" > "$RUNNER_TEMP/verify.txt"
+          grep -E "^Verifies|v2 scheme|certificate (DN|SHA-256)" "$RUNNER_TEMP/verify.txt" || cat "$RUNNER_TEMP/verify.txt"
           ls -la "$out"
 
       # Smoke test: the app starts on an emulator and shows its connect page (a screenshot in the
@@ -170,16 +180,16 @@ jobs:
 
       # The release is made by CI's package job (Velopack); wait for it, then attach the APK.
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/abhoth-v')
+        if: env.RELEASE != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#abhoth-v}"
+          version="${RELEASE#abhoth-v}"
           for i in $(seq 1 90); do
-            gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
             echo "waiting for the release ($i)"; sleep 30
           done
-          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber \
+          gh release upload "$RELEASE" -R "$GITHUB_REPOSITORY" --clobber \
             "$RUNNER_TEMP/apk/abhoth-$version-android-arm64.apk"
-          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep android
+          gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep android
