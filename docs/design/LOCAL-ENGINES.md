@@ -168,7 +168,7 @@ beside the existing ones, so a version without Local Engines still reads the fol
    The connection keeps its stored value: the non-router mode already is "not router" (blank),
    so an older version reads it unchanged; it is labelled Local Engines when the local Sothoth
    (6) routes it.
-4. **Tools.** `generate_image`, `speak`, `transcribe`, `make_music`, one per kind, each sent to
+4. **Tools.** `generate_image`, `speak`, `transcribe`, `make_music`, `make_video`, one per kind, each sent to
    its kind's default engine, or to the engine serving the `model` named in the call. In
    router mode they go to the Sothoth Router's media routes; in Local Engines mode to the
    machine (`/api/machine/v1/images|audio/*`).

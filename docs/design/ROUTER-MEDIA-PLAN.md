@@ -344,6 +344,7 @@ says "prefer" and its estimated start time is shorter than the queue wait.
 | `POST /v1/audio/speech` (OpenAI TTS) | tts | Chatterbox `/synth`, Kokoro service; `voice` is mapped; formats wav, mp3, opus |
 | `POST /v1/audio/transcriptions` (OpenAI STT, multipart) | stt | whisper-torch through a Wyoming client in the router (it has no HTTP API), or an added HTTP endpoint on it (preferred, phase 2) |
 | `POST /v1/audio/music` (Abhoth extension; body = SA3's `{prompt, seconds, bpm, seed, negative}`) | music | SA3 `/generate`; long-running, so it also offers `?async=1` → `202 {id}` and `GET /v1/audio/music/<id>` |
+| `POST /v1/video/generations` (Abhoth extension; `{prompt, model?, size?, seconds?, negative?}`) | video | a video recipe (`kind = "video"`, `recipe.workflow = "wan22"`: ComfyUI's Wan 2.2 TI2V 5B template, MP4 out) on an idle ComfyUI, with the image route's auto model, pins, `x-abhoth-prefer` and failover; answers `{data: [{b64_json, mime_type: "video/mp4"}]}`. With no video recipe, or no ComfyUI that has its files: `503`, error type `no_video_engine`, and `/v1/abhoth/engines` lists no video choices (so `make_video` shows as disabled) |
 | `GET /v1/jobs/<id>` | all | job status for async media requests (queue position, backend, progress) |
 
 Access, budgets, request logs and leases apply as they do for chat. Routes gain `kind`
