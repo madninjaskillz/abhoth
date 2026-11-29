@@ -79,15 +79,16 @@ fn call(
         .build()
         .map_err(|e| e.to_string())?;
     Ok(match target {
-        Target::Router { base, key } => {
+        Target::Router { base, key, prefer } => {
             let rb = http
                 .post(format!("{base}{router_path}"))
                 .timeout(Duration::from_secs(timeout))
                 .bearer_auth(key);
-            Call {
-                rb: engine_prefs::prefer(rb, kind),
-                local: None,
-            }
+            let rb = match prefer {
+                Some(h) => rb.header(engine_prefs::PREFER_HEADER, h.as_str()),
+                None => engine_prefs::prefer(rb, kind),
+            };
+            Call { rb, local: None }
         }
         Target::Local(e) => {
             let mut rb = http
@@ -149,7 +150,7 @@ async fn send(c: Call, what: &str) -> Result<(Vec<u8>, String, Option<String>), 
 fn local_api_error(e: &LocalEngine, kind: &str, wants: &[&str]) -> Option<String> {
     (!wants.contains(&e.api.as_str())).then(|| {
         format!(
-            "The {kind} engine `{}` speaks {}, which this tool can't call directly yet (it needs {}). Use it through a Sothoth Router, or pick another engine in Local Engines.",
+            "The {kind} engine `{}` speaks {}, which goes through the local Sothoth (this tool calls only {} directly), and the local Sothoth is not running here. It runs with the app and the web UI in Local Engines mode; or use a Sothoth Router.",
             e.id,
             e.api,
             wants.join(" or ")

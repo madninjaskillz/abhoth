@@ -151,8 +151,12 @@ async fn send_and_decode(
     config: &ImageGenerationConfig,
     request: reqwest::RequestBuilder,
     what: &str,
+    prefer: Option<&str>,
 ) -> Result<Decoded, String> {
-    let request = orca_core::engine_prefs::prefer(request, orca_core::engine_prefs::kinds::IMAGE);
+    let request = match prefer {
+        Some(h) => request.header(orca_core::engine_prefs::PREFER_HEADER, h),
+        None => orca_core::engine_prefs::prefer(request, orca_core::engine_prefs::kinds::IMAGE),
+    };
     let response = match request
         .header("Authorization", format!("Bearer {}", config.api_key))
         .send()
@@ -254,6 +258,8 @@ pub struct Resolved {
     /// The engine's model while /uncensored is on (Local Engines), replacing
     /// `agent.uncensored.imageModel`.
     pub uncensored_model: Option<String>,
+    /// The local Sothoth's `x-abhoth-prefer` (else the user's own router hint is sent).
+    pub prefer: Option<String>,
 }
 
 /// Whether `imageGen` names a server of its own (on, and not the router's address): kept in
@@ -264,8 +270,10 @@ fn own_server(config: &ImageGenerationConfig, lm: &LmStudioConfig) -> bool {
             != orca_core::router_mode::root_of(&lm.base_url)
 }
 
-/// The image tools' target: through a Sothoth Router (router mode), else the image engine
-/// exposed in Local Engines, else the older `imageGen` setting as it is.
+/// The image tools' target: through a Sothoth Router (router mode) or the local Sothoth (Local
+/// Engines while the host runs one: every image API, ComfyUI workflows included, with the
+/// user's choice or the default image engine preferred), else the image engine exposed in Local
+/// Engines when it speaks OpenAI's images API, else the older `imageGen` setting as it is.
 pub fn resolve(
     config: &ImageGenerationConfig,
     lm: Option<&LmStudioConfig>,
@@ -274,6 +282,7 @@ pub fn resolve(
         config: config.clone(),
         local: None,
         uncensored_model: None,
+        prefer: None,
     };
     let Some(lm) = lm else {
         return Ok(legacy());
@@ -284,6 +293,31 @@ pub fn resolve(
     let local_pick = |lm: &LmStudioConfig| {
         lm.is_router() && orca_core::engine_prefs::local_engine(kind).is_some()
     };
+    // the local Sothoth: router mode on its URL (a session's overlay), or Local Engines mode
+    let embedded = orca_core::local_sothoth::get()
+        .filter(|_| !lm.is_router() || orca_core::local_sothoth::is_local_base(&lm.base_url));
+    if let Some(e) = embedded {
+        let Some(l) = media_route::local().filter(|l| l.available(kind)) else {
+            return Ok(legacy());
+        };
+        // the default engine's model and /uncensored model, as calling it directly would
+        let (model, uncensored_model) = match l.resolve(kind, None) {
+            Ok(x) => (x.model, x.uncensored_model),
+            Err(_) => (config.model.clone(), None),
+        };
+        return Ok(Resolved {
+            config: ImageGenerationConfig {
+                enabled: true,
+                base_url: e.base.trim_end_matches('/').to_string(),
+                api_key: e.key.clone(),
+                model,
+                ..config.clone()
+            },
+            local: None,
+            uncensored_model,
+            prefer: media_route::prefer_for(kind),
+        });
+    }
     if lm.is_router() && !local_pick(lm) {
         if own_server(config, lm) {
             return Ok(legacy());
@@ -297,6 +331,7 @@ pub fn resolve(
             },
             local: None,
             uncensored_model: None,
+            prefer: None,
         });
     }
     match media_route::local() {
@@ -304,7 +339,7 @@ pub fn resolve(
             let e = l.resolve(kind, None)?;
             if e.api != "openai-images" {
                 return Err(format!(
-                    "The image engine `{}` speaks {}, which the image tools can't call directly yet (they need openai-images). Use it through a Sothoth Router, or pick another image engine in Local Engines.",
+                    "The image engine `{}` speaks {}, which goes through the local Sothoth (the image tools call only openai-images directly), and the local Sothoth is not running here. It runs with the app and the web UI in Local Engines mode; or use a Sothoth Router.",
                     e.id, e.api
                 ));
             }
@@ -322,6 +357,7 @@ pub fn resolve(
                 },
                 local: Some(e.id),
                 uncensored_model: e.uncensored_model,
+                prefer: None,
             })
         }
         _ if local_pick(lm) => Err(
@@ -454,10 +490,11 @@ impl Tool for GenerateImageTool {
             .post(url)
             .header("Content-Type", "application/json; charset=utf-8")
             .body(generation_body(prompt, size, model.as_deref()));
-        let Decoded { bytes, served } = match send_and_decode(config, request, "generation").await {
-            Ok(b) => b,
-            Err(e) => return ToolResult::error(e),
-        };
+        let Decoded { bytes, served } =
+            match send_and_decode(config, request, "generation", r.prefer.as_deref()).await {
+                Ok(b) => b,
+                Err(e) => return ToolResult::error(e),
+            };
 
         let output = match save_path.filter(|p| !p.trim().is_empty()) {
             Some(p) => p.to_string(),
@@ -627,11 +664,17 @@ impl Tool for EditImageTool {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("HTTP request failed: {e}")),
         };
-        let Decoded { bytes, served } =
-            match send_and_decode(config, http.post(url).multipart(form), "edit").await {
-                Ok(b) => b,
-                Err(e) => return ToolResult::error(e),
-            };
+        let Decoded { bytes, served } = match send_and_decode(
+            config,
+            http.post(url).multipart(form),
+            "edit",
+            r.prefer.as_deref(),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return ToolResult::error(e),
+        };
 
         let output = match save_path.filter(|p| !p.trim().is_empty()) {
             Some(p) => p.to_string(),
