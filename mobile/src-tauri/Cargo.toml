@@ -1,0 +1,55 @@
+[package]
+name = "abhoth-mobile"
+description = "The Abhoth Android app (Tauri 2): the web UI host's client through a local proxy with this device's key (D160)."
+version = "0.16.43"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+# Its own workspace (and Cargo.lock): the Tauri and Android dependencies stay out of the main one.
+[workspace]
+
+[lib]
+name = "abhoth_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "abhoth-mobile"
+path = "src/main.rs"
+required-features = ["app"]
+
+# `app`: the Tauri app itself. Without it (`--no-default-features`) only the proxy and the
+# device sign-in build, so their tests run anywhere (no WebKitGTK, no Android SDK).
+[features]
+default = ["app"]
+app = ["dep:tauri", "dep:tauri-plugin-opener", "dep:tauri-build"]
+
+[build-dependencies]
+tauri-build = { version = "=2.7.4", features = [], optional = true }
+
+# Pinned exactly, as in the main workspace (PORTING.md "Dependencies"); the shared ones at the
+# main workspace's versions.
+[dependencies]
+tauri = { version = "=2.12.5", features = [], optional = true }
+tauri-plugin-opener = { version = "=2.7.2", optional = true }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio", "ws", "query"] }
+base64 = "=0.23.1"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std", "sink"] }
+getrandom = "=0.4.3"
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.8"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "fs"] }
+tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

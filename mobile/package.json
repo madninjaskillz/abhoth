@@ -1,0 +1,12 @@
+{
+  "name": "abhoth-mobile",
+  "private": true,
+  "version": "0.16.43",
+  "description": "The Abhoth Android app (Tauri 2). The UI is the web UI host's own client, through the app's local proxy (src-tauri/src/proxy.rs).",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.4"
+  }
+}

@@ -1,0 +1,741 @@
+//! The app's local server (D160): the webview loads `http://127.0.0.1:<port>/`, and this server
+//! passes every request on to the web UI host with this device's key, so the phone runs the
+//! host's own React client (chat, shared sessions, media, admin) same-origin, websockets and
+//! server-sent events included. The key never reaches the page.
+//!
+//! * A per-launch secret (an HttpOnly cookie set by `/local/enter?t=…`) gates every request, so
+//!   no other app on the phone can use the proxy (it listens on loopback only).
+//! * Before sign-in, `/` is the connect page: the hub's address, then "Sign in with Abhoth"
+//!   (the hub's consent page in this webview, back to `/sso/device-callback`).
+//! * `/local/state`, `/local/connect`, `/local/sign-out`, `/local/update` are the app's own.
+//! * The hub's cookies never reach the webview; a refused key (revoked) signs the app out.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ws::{Message as AxMessage, WebSocketUpgrade};
+use axum::extract::{FromRequestParts, Query, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{any, get, post};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message as TMessage;
+
+use crate::device::{
+    CALLBACK_PATH, DEVICE_TOKEN_PATH, Saved, Store, TokenRequest, TokenResponse, authorize_url,
+    newer, origin, random,
+};
+
+pub const COOKIE: &str = "abhoth_app";
+/// Where releases are listed (the in-app update check).
+pub const RELEASES_API: &str = "https://api.github.com/repos/madninjaskillz/abhoth/releases/latest";
+
+struct SignIn {
+    verifier: String,
+    hub: String,
+    redirect: String,
+}
+
+pub struct App {
+    pub port: u16,
+    pub secret: String,
+    pub version: String,
+    pub platform: String,
+    store: Store,
+    saved: Mutex<Saved>,
+    sign_ins: Mutex<HashMap<String, SignIn>>,
+    http: reqwest::Client,
+}
+
+impl App {
+    /// The hub's origin, once set (the window keeps its pages, for the sign-in).
+    pub fn hub_origin(&self) -> Option<String> {
+        self.saved.lock().unwrap().hub.clone()
+    }
+
+    fn hub_and_key(&self) -> Option<(String, String)> {
+        let s = self.saved.lock().unwrap();
+        Some((s.hub.clone()?, s.key.clone()?))
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Saved)) {
+        let mut s = self.saved.lock().unwrap();
+        f(&mut s);
+        let _ = self.store.save(&s);
+    }
+
+    fn device_name(&self) -> String {
+        self.saved
+            .lock()
+            .unwrap()
+            .device_name
+            .clone()
+            .unwrap_or_else(|| "Abhoth on Android".into())
+    }
+}
+
+/// Start on a free loopback port. Returns the app state (its port and launch secret).
+pub async fn start(
+    data_dir: &std::path::Path,
+    version: &str,
+    platform: &str,
+) -> std::io::Result<Arc<App>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let store = Store::new(data_dir);
+    let saved = store.load();
+    let app = Arc::new(App {
+        port,
+        secret: random(32),
+        version: version.into(),
+        platform: platform.into(),
+        store,
+        saved: Mutex::new(saved),
+        sign_ins: Mutex::new(HashMap::new()),
+        http: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default(),
+    });
+    let router = routes(app.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok(app)
+}
+
+pub fn routes(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/local/enter", get(enter))
+        .route("/local/state", get(state))
+        .route("/local/connect", post(connect))
+        .route("/local/sign-out", post(sign_out))
+        .route("/local/update", get(update_check))
+        .route(CALLBACK_PATH, get(callback))
+        .fallback(any(proxy))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), gate))
+        .with_state(app)
+}
+
+fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.to_string())
+}
+
+fn eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Only this app's webview (it has the launch cookie) gets past; the entry and the sign-in
+/// callback carry their own proof (the launch secret, the sign-in state).
+async fn gate(State(app): State<Arc<App>>, req: Request, next: axum::middleware::Next) -> Response {
+    let path = req.uri().path();
+    if path == "/local/enter" || path == CALLBACK_PATH {
+        return next.run(req).await;
+    }
+    let ok = cookie(req.headers(), COOKIE).is_some_and(|c| eq(c.as_bytes(), app.secret.as_bytes()));
+    if !ok {
+        return (StatusCode::FORBIDDEN, "Open this from the Abhoth app.").into_response();
+    }
+    next.run(req).await
+}
+
+#[derive(Deserialize)]
+struct EnterQuery {
+    #[serde(default)]
+    t: String,
+}
+
+async fn enter(State(app): State<Arc<App>>, Query(q): Query<EnterQuery>) -> Response {
+    if !eq(q.t.as_bytes(), app.secret.as_bytes()) {
+        return (StatusCode::FORBIDDEN, "Open this from the Abhoth app.").into_response();
+    }
+    let mut r = Redirect::to("/").into_response();
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax",
+        app.secret
+    )) {
+        r.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    r
+}
+
+fn no_store(v: Value) -> Response {
+    let mut r = axum::Json(v).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+fn fail(code: StatusCode, text: &str) -> Response {
+    let mut r = (code, axum::Json(json!({"error": text}))).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+async fn state(State(app): State<Arc<App>>) -> Response {
+    let s = app.saved.lock().unwrap().clone();
+    no_store(json!({
+        "hub": s.hub,
+        "signedIn": s.key.is_some(),
+        "username": s.username,
+        "deviceName": app.device_name(),
+        "version": app.version,
+    }))
+}
+
+/// `POST /local/connect {hub, deviceName}`: check the hub answers, then the consent URL.
+async fn connect(State(app): State<Arc<App>>, axum::Json(b): axum::Json<Value>) -> Response {
+    let Some(hub) = b["hub"].as_str().and_then(origin) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "Enter the web UI's address (http:// or https://).",
+        );
+    };
+    let name: String = b["deviceName"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    let probe = app
+        .http
+        .get(format!("{hub}/api/auth/state"))
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await;
+    match probe {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "{hub} answered HTTP {}: is it an Abhoth web UI?",
+                    r.status().as_u16()
+                ),
+            );
+        }
+        Err(e) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                &format!("Could not reach {hub}: {e}"),
+            );
+        }
+    }
+    app.update(|s| {
+        s.hub = Some(hub.clone());
+        if !name.is_empty() {
+            s.device_name = Some(name);
+        }
+    });
+    let state = random(24);
+    let verifier = random(48);
+    let redirect = format!("http://127.0.0.1:{}{CALLBACK_PATH}", app.port);
+    let url = authorize_url(&hub, &redirect, &state, &verifier, &app.device_name());
+    let mut w = app.sign_ins.lock().unwrap();
+    if w.len() > 8 {
+        w.clear();
+    }
+    w.insert(
+        state,
+        SignIn {
+            verifier,
+            hub,
+            redirect,
+        },
+    );
+    no_store(json!({"url": url}))
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    error: String,
+}
+
+fn page(title: &str, text: &str) -> Response {
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    Html(format!(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>{t}</title>\
+         <body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem\">\
+         <h1 style=\"font-size:1.25rem\">{t}</h1><p>{x}</p><p><a href=\"/\">Back</a></p></body>",
+        t = esc(title),
+        x = esc(text)
+    ))
+    .into_response()
+}
+
+async fn callback(State(app): State<Arc<App>>, Query(q): Query<CallbackQuery>) -> Response {
+    let pending = app.sign_ins.lock().unwrap().remove(&q.state);
+    let Some(p) = pending else {
+        return page(
+            "Not signed in",
+            "This sign-in is unknown or expired; start it again.",
+        );
+    };
+    if !q.error.is_empty() {
+        return page("Not signed in", "The sign-in was cancelled.");
+    }
+    let name = app.device_name();
+    let body = TokenRequest {
+        code: &q.code,
+        redirect_uri: &p.redirect,
+        code_verifier: &p.verifier,
+        device_name: &name,
+        platform: &app.platform,
+    };
+    let r = match app
+        .http
+        .post(format!("{}{DEVICE_TOKEN_PATH}", p.hub))
+        .json(&body)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return page("Not signed in", &format!("Could not reach the web UI: {e}")),
+    };
+    let ok = r.status().is_success();
+    let v: Value = r.json().await.unwrap_or(Value::Null);
+    if !ok {
+        let why = v["error_description"]
+            .as_str()
+            .or(v["error"].as_str())
+            .unwrap_or("refused");
+        return page(
+            "Not signed in",
+            &format!("The web UI refused the sign-in: {why}."),
+        );
+    }
+    let Ok(t) = serde_json::from_value::<TokenResponse>(v) else {
+        return page("Not signed in", "The web UI's answer made no sense.");
+    };
+    app.update(|s| {
+        s.hub = Some(p.hub.clone());
+        s.key = Some(t.key);
+        s.key_id = Some(t.key_id);
+        s.username = Some(t.username);
+    });
+    Redirect::to("/").into_response()
+}
+
+async fn sign_out(State(app): State<Arc<App>>) -> Response {
+    let (hub, key, id) = {
+        let s = app.saved.lock().unwrap();
+        (s.hub.clone(), s.key.clone(), s.key_id)
+    };
+    if let (Some(hub), Some(key), Some(id)) = (hub, key, id) {
+        // Revoke the key at the hub (best effort: offline, it stays listed there to revoke).
+        let _ = app
+            .http
+            .delete(format!("{hub}/api/account/keys/{id}"))
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await;
+    }
+    app.update(|s| {
+        s.key = None;
+        s.key_id = None;
+        s.username = None;
+    });
+    no_store(json!({"ok": true}))
+}
+
+/// `GET /local/update`: the latest release's APK, when it is newer than this app.
+async fn update_check(State(app): State<Arc<App>>) -> Response {
+    let r = app
+        .http
+        .get(RELEASES_API)
+        .header("user-agent", "abhoth-app")
+        .header("accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await;
+    let v: Value = match r {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or(Value::Null),
+        Ok(r) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                &format!("GitHub answered HTTP {}", r.status().as_u16()),
+            );
+        }
+        Err(e) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                &format!("Could not reach GitHub: {e}"),
+            );
+        }
+    };
+    let tag = v["tag_name"].as_str().unwrap_or("");
+    let latest = tag
+        .trim_start_matches("abhoth-v")
+        .trim_start_matches('v')
+        .to_string();
+    let apk = v["assets"].as_array().into_iter().flatten().find_map(|a| {
+        let name = a["name"].as_str()?;
+        name.ends_with(".apk")
+            .then(|| a["browser_download_url"].as_str().map(str::to_string))?
+    });
+    no_store(json!({
+        "current": app.version,
+        "latest": latest,
+        "newer": apk.is_some() && newer(&latest, &app.version),
+        "url": apk,
+        "notes": v["html_url"],
+    }))
+}
+
+// ---- the proxy ----
+
+/// Request headers the hub gets: no cookies, no Origin or Referer (the hub would take the local
+/// address for another site), no hop-by-hop headers, no Authorization but the device key's.
+const DROP_REQUEST: &[&str] = &[
+    "host",
+    "cookie",
+    "origin",
+    "referer",
+    "authorization",
+    "connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "keep-alive",
+    "proxy-connection",
+    "x-openorca-csrf",
+    "content-length",
+];
+const DROP_RESPONSE: &[&str] = &[
+    "set-cookie",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "content-length",
+    "strict-transport-security",
+];
+
+fn is_websocket(h: &HeaderMap) -> bool {
+    h.get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
+    let Some((hub, key)) = app.hub_and_key() else {
+        // Not signed in: the connect page (and nothing else).
+        return if req.uri().path() == "/" {
+            Html(crate::CONNECT_PAGE).into_response()
+        } else {
+            fail(StatusCode::UNAUTHORIZED, "Signed out.")
+        };
+    };
+    let pq = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "/".into());
+    if is_websocket(req.headers()) {
+        return websocket(app, req, hub, key, pq).await;
+    }
+    let (parts, body) = req.into_parts();
+    let mut out = reqwest::header::HeaderMap::new();
+    for (k, v) in &parts.headers {
+        if !DROP_REQUEST.contains(&k.as_str()) {
+            out.append(k.clone(), v.clone());
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("Bearer {key}")) {
+        out.insert(header::AUTHORIZATION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&format!("{}/{}", app.platform, app.version)) {
+        out.insert("x-abhoth-app", v);
+    }
+    let upstream = app
+        .http
+        .request(parts.method, format!("{hub}{pq}"))
+        .headers(out)
+        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        .send()
+        .await;
+    let r = match upstream {
+        Ok(r) => r,
+        Err(e) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                &format!("The web UI host is not reachable: {e}"),
+            );
+        }
+    };
+    let status = r.status();
+    let headers = r.headers().clone();
+    if status == StatusCode::UNAUTHORIZED {
+        let text = r.text().await.unwrap_or_default();
+        // The hub refused the key itself (revoked): sign out; the page reloads to the connect page.
+        if text.contains("Not a valid API key") {
+            app.update(|s| {
+                s.key = None;
+                s.key_id = None;
+            });
+        }
+        let mut resp = Response::new(Body::from(text));
+        *resp.status_mut() = status;
+        copy_headers(&headers, resp.headers_mut());
+        return resp;
+    }
+    let mut resp = Response::new(Body::from_stream(r.bytes_stream()));
+    *resp.status_mut() = status;
+    copy_headers(&headers, resp.headers_mut());
+    resp
+}
+
+fn copy_headers(from: &reqwest::header::HeaderMap, to: &mut HeaderMap) {
+    for (k, v) in from {
+        if !DROP_RESPONSE.contains(&k.as_str()) {
+            to.append(k.clone(), v.clone());
+        }
+    }
+}
+
+async fn websocket(app: Arc<App>, req: Request, hub: String, key: String, pq: String) -> Response {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (mut parts, _) = req.into_parts();
+    let Ok(ws) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
+        return fail(StatusCode::BAD_REQUEST, "Not a websocket.");
+    };
+    let url = format!(
+        "{}{pq}",
+        hub.replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1)
+    );
+    let Ok(mut up) = url.into_client_request() else {
+        return fail(StatusCode::BAD_GATEWAY, "Bad address.");
+    };
+    if let Ok(v) = format!("Bearer {key}").parse() {
+        up.headers_mut().insert("authorization", v);
+    }
+    if let Ok(v) = format!("{}/{}", app.platform, app.version).parse() {
+        up.headers_mut().insert("x-abhoth-app", v);
+    }
+    let upstream = match tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async(up),
+    )
+    .await
+    {
+        Ok(Ok((s, _))) => s,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
+            return fail(
+                StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                "The web UI host refused the websocket.",
+            );
+        }
+        _ => return fail(StatusCode::BAD_GATEWAY, "The web UI host is not reachable."),
+    };
+    ws.max_message_size(16 * 1024 * 1024)
+        .on_upgrade(move |local| async move {
+            let (mut lsink, mut lstream) = local.split();
+            let (mut usink, mut ustream) = upstream.split();
+            let down = async {
+                while let Some(Ok(m)) = ustream.next().await {
+                    let m = match m {
+                        TMessage::Text(t) => AxMessage::Text(t.as_str().into()),
+                        TMessage::Binary(b) => AxMessage::Binary(b),
+                        TMessage::Ping(p) => AxMessage::Ping(p),
+                        TMessage::Pong(p) => AxMessage::Pong(p),
+                        TMessage::Close(_) => break,
+                        TMessage::Frame(_) => continue,
+                    };
+                    if lsink.send(m).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = lsink.close().await;
+            };
+            let up = async {
+                while let Some(Ok(m)) = lstream.next().await {
+                    let m = match m {
+                        AxMessage::Text(t) => TMessage::Text(t.as_str().into()),
+                        AxMessage::Binary(b) => TMessage::Binary(b),
+                        AxMessage::Ping(p) => TMessage::Ping(p),
+                        AxMessage::Pong(p) => TMessage::Pong(p),
+                        AxMessage::Close(_) => break,
+                    };
+                    if usink.send(m).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = usink.close().await;
+            };
+            tokio::select! {
+                _ = down => {}
+                _ = up => {}
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn started() -> (Arc<App>, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let app = start(d.path(), "0.16.43", "android").await.unwrap();
+        (app, d)
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_webview_with_the_launch_secret_gets_in() {
+        let (app, _d) = started().await;
+        let base = format!("http://127.0.0.1:{}", app.port);
+        let c = client();
+        assert_eq!(
+            c.get(format!("{base}/")).send().await.unwrap().status(),
+            403
+        );
+        assert_eq!(
+            c.get(format!("{base}/local/enter?t=wrong"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let r = c
+            .get(format!("{base}/local/enter?t={}", app.secret))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 303);
+        let set = r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Lax"));
+        let cookie = set.split(';').next().unwrap().to_string();
+        let r = c
+            .get(format!("{base}/"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.text().await.unwrap().contains("Sign in with Abhoth"),
+            "the connect page"
+        );
+        let v: Value = c
+            .get(format!("{base}/local/state"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["signedIn"], false);
+        // Signed out, the proxy passes nothing on.
+        let r = c
+            .get(format!("{base}/api/synced"))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        // An unknown sign-in callback is refused politely.
+        let t = c
+            .get(format!("{base}{CALLBACK_PATH}?code=x&state=y"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(t.contains("Not signed in"));
+    }
+
+    #[tokio::test]
+    async fn signed_in_requests_reach_the_hub_with_the_key_and_without_cookies() {
+        // A stand-in hub that echoes what it got.
+        let hub = Router::new().fallback(any(|req: Request| async move {
+            let h = req.headers();
+            let get = |k: &str| {
+                h.get(k)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let mut r = axum::Json(json!({
+                "path": req.uri().to_string(),
+                "auth": get("authorization"),
+                "cookie": get("cookie"),
+                "origin": get("origin"),
+                "app": get("x-abhoth-app"),
+            }))
+            .into_response();
+            r.headers_mut()
+                .insert(header::SET_COOKIE, HeaderValue::from_static("hub=1"));
+            r
+        }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, hub).await.unwrap() });
+        let (app, _d) = started().await;
+        app.update(|s| {
+            s.hub = Some(hub_url.clone());
+            s.key = Some("abk_secret".into());
+        });
+        let base = format!("http://127.0.0.1:{}", app.port);
+        let cookie = format!("{COOKIE}={}", app.secret);
+        let r = client()
+            .post(format!("{base}/api/synced/d:p/relay?x=1"))
+            .header("cookie", &cookie)
+            .header("origin", &base)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.headers().get(header::SET_COOKIE).is_none(),
+            "the hub's cookies stay out"
+        );
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["path"], "/api/synced/d:p/relay?x=1");
+        assert_eq!(v["auth"], "Bearer abk_secret");
+        assert_eq!(
+            (v["cookie"].as_str(), v["origin"].as_str()),
+            (Some(""), Some(""))
+        );
+        assert_eq!(v["app"], "android/0.16.43");
+    }
+}

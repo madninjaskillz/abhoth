@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "None: the window shows the web UI host's pages through the local proxy, which never get the app's commands.",
+  "windows": [],
+  "permissions": []
+}

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Abhoth</title>
+<style>
+  :root { color-scheme: light dark; --bg: #faf9fc; --fg: #17151c; --muted: #6b6578; --card: #fff; --line: #e4e0ea; --accent: #7c3aed; --bad: #c0262d; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121016; --fg: #ece9f2; --muted: #9d96ab; --card: #1b1820; --line: #2c2834; --accent: #a78bfa; --bad: #f87171; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, sans-serif; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  main { width: 100%; max-width: 26rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+  p { margin: .25rem 0 1rem; color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  label { display: block; font-size: .85rem; margin: .75rem 0 .3rem; }
+  input { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); font: inherit; }
+  button { margin-top: 1rem; width: 100%; padding: 11px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; font-weight: 600; }
+  button:disabled { opacity: .6; }
+  .err { color: var(--bad); font-size: .9rem; margin-top: .75rem; min-height: 1.2em; }
+  .small { font-size: .8rem; color: var(--muted); margin-top: 1rem; }
+  .link { background: none; color: var(--accent); padding: 0; width: auto; font-weight: 500; margin-top: .5rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Abhoth</h1>
+  <p>Chat with your router's models, follow your desktop sessions and answer their questions.</p>
+  <form class="card" id="f">
+    <label for="hub">Your web UI host</label>
+    <input id="hub" type="url" inputmode="url" autocomplete="url" placeholder="https://abhoth.example.org" required data-testid="connect-hub">
+    <label for="name">This phone's name</label>
+    <input id="name" type="text" maxlength="60" placeholder="Abhoth on Android" data-testid="connect-name">
+    <button id="go" type="submit" data-testid="connect-sign-in">Sign in with Abhoth</button>
+    <div class="err" id="err" role="alert"></div>
+    <div class="small">You sign in on your web UI's own page. This phone then gets a key of its own, which you can revoke there under Account &gt; API keys.</div>
+  </form>
+  <div class="small" id="ver"></div>
+  <button class="link" id="upd" type="button">Check for updates</button>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  fetch("/local/state").then((r) => r.json()).then((s) => {
+    if (s.hub) $("hub").value = s.hub;
+    if (s.deviceName) $("name").value = s.deviceName;
+    $("ver").textContent = "Version " + s.version;
+  }).catch(() => {});
+  $("f").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("go").disabled = true;
+    $("err").textContent = "";
+    try {
+      const r = await fetch("/local/connect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hub: $("hub").value, deviceName: $("name").value }) });
+      const v = await r.json();
+      if (!r.ok) throw new Error(v.error || r.statusText);
+      location.assign(v.url);
+    } catch (x) {
+      $("err").textContent = x.message;
+      $("go").disabled = false;
+    }
+  });
+  $("upd").addEventListener("click", async () => {
+    $("upd").textContent = "Checking…";
+    try {
+      const r = await fetch("/local/update");
+      const u = await r.json();
+      if (!r.ok) throw new Error(u.error);
+      if (u.newer && u.url) { $("upd").textContent = "Download " + u.latest; $("upd").onclick = () => location.assign(u.url); }
+      else $("upd").textContent = "Up to date (" + u.current + ")";
+    } catch (x) { $("upd").textContent = "Could not check: " + x.message; }
+  });
+</script>
+</body>
+</html>
