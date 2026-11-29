@@ -16,6 +16,8 @@ import android.provider.MediaStore
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -49,6 +51,29 @@ class AbhothBridge(private val activity: Activity) {
                 WindowInsetsCompat.CONSUMED
             }
             ViewCompat.requestApplyInsets(root)
+            backButton(activity, webView)
+        }
+
+        /**
+         * The back button asks the page first (`window.abhothBack()`: it closes a viewer or a
+         * sheet, or returns to the first tab); when the page has nothing to close, the usual
+         * back (the webview's history, then leaving the app). Added after the webview's own
+         * callback, so it runs first.
+         */
+        private fun backButton(activity: Activity, webView: WebView) {
+            val owner = activity as? ComponentActivity ?: return
+            val cb = object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    webView.evaluateJavascript("(window.abhothBack ? window.abhothBack() : false)") { handled ->
+                        if (handled != "true") {
+                            isEnabled = false
+                            owner.onBackPressedDispatcher.onBackPressed()
+                            isEnabled = true
+                        }
+                    }
+                }
+            }
+            owner.onBackPressedDispatcher.addCallback(owner, cb)
         }
     }
 

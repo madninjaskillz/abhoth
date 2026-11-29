@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useBackClose } from "@/features/mobile/nav";
+import { isApp } from "@/lib/app";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -48,6 +50,8 @@ export function useSyncedWaiting(): { any: boolean; waiting: number } {
 export function SyncedPage({ onClose, initial }: { onClose?: () => void; initial?: string | null }) {
   const list = useSyncedList();
   const [open, setOpen] = useState<string | null>(initial ?? null);
+  // The phone layout: Android's back button returns to the list.
+  useBackClose(isApp() && !!open, () => setOpen(null));
   const sessions = useMemo(() => list.data?.sessions ?? [], [list.data]);
   const groups = useMemo(() => byDevice(sessions), [sessions]);
 

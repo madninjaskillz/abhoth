@@ -53,6 +53,9 @@ shot("02-shared-list");
 console.log("session:", await click("[data-testid=synced-item]"));
 await sleep(3000);
 shot("03-shared-session");
+execFileSync("adb", ["shell", "input", "keyevent", "KEYCODE_BACK"]);
+await sleep(1500);
+console.log("after back:", await js(`document.querySelector("[data-testid=synced-session]") ? "still the session" : "the list"`), await js(`document.querySelector("[data-testid=mobile-app]")?.dataset.tab`));
 
 await tab("voice");
 shot("04-voice");
