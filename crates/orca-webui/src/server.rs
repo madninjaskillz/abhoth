@@ -94,6 +94,8 @@ pub struct WebUiOptions {
     pub machine: Option<MachineFn>,
     /// The Tools tab's catalog, MCP tests and custom tool runs (`None`: an empty catalog).
     pub tools: Option<Arc<dyn crate::tools::ToolHost>>,
+    /// Sync this app's sessions to a session hub (the desktop app, D160); `None`: never.
+    pub sync: Option<crate::sync_client::SyncOptions>,
 }
 
 /// Picks a folder with the system dialog, starting in the given one; `None` when cancelled.
@@ -163,6 +165,7 @@ impl WebUiOptions {
             desktop: None,
             machine: None,
             tools: None,
+            sync: None,
         }
     }
 }
@@ -194,6 +197,10 @@ pub struct AppState {
     pub key_requests: crate::key_requests::KeyRequests,
     /// Sign-in with Abhoth (D154): codes and link requests waiting.
     pub sso: crate::sso::Sso,
+    /// Shared sessions (D160): what devices synced here, and their links.
+    pub synced: Arc<crate::synced::Synced>,
+    /// This app's own sync to a session hub (the desktop app, D160); `None`: not here.
+    pub sync_client: Option<Arc<crate::sync_client::SyncClient>>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -379,6 +386,11 @@ impl WebUiServer {
             ptys: Arc::new(crate::pty::PtyRegistry::default()),
             key_requests: Default::default(),
             sso: Default::default(),
+            synced: Arc::new(crate::synced::Synced::new(Some(state_home.join("synced")))),
+            sync_client: options
+                .sync
+                .clone()
+                .map(|o| crate::sync_client::SyncClient::new(o, &state_home)),
             previews: crate::files::preview::PreviewKeys::new(),
             profiles,
             bench,
@@ -389,6 +401,9 @@ impl WebUiServer {
                 .build()
                 .unwrap_or_default(),
         });
+        if let Some(c) = &state.sync_client {
+            c.start(&state);
+        }
         if let Some(g) = &state.glance {
             g.start(state.http.clone(), state.options.router.clone())
                 .map_err(StartError::BadOptions)?;
@@ -570,6 +585,8 @@ fn router(state: Arc<AppState>) -> Router {
     api.merge(crate::login::routes())
         .merge(crate::router_admin::routes())
         .merge(crate::sso::routes())
+        .merge(crate::synced::routes())
+        .merge(crate::sync_client::routes())
         .merge(crate::webparts::routes())
         .fallback(static_or_index)
         .layer(axum::middleware::from_fn_with_state(

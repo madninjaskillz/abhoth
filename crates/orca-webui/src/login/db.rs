@@ -170,6 +170,9 @@ fn is_user_kind(k: &str) -> bool {
 /// API key kinds.
 pub const KEY_USER: &str = "user";
 pub const KEY_SERVICE: &str = "service";
+/// A device's own key (Sign in with Abhoth on a phone or desktop, D160): the owner's rights, like
+/// a user key, listed with the owner's keys and, for admins, under Service keys > Devices.
+pub const KEY_DEVICE: &str = "device";
 
 const KEY_COLS: &str = "id, user_id, name, prefix, created, last_used, kind, scopes, note";
 
@@ -760,6 +763,19 @@ impl UserDb {
         self.insert_key(user_id, name, key, prefix, now, KEY_USER, &[], None)
     }
 
+    /// A device key of `user_id` (D160); `note` is the platform.
+    pub fn create_device_key(
+        &self,
+        user_id: i64,
+        name: &str,
+        key: &str,
+        prefix: &str,
+        now: i64,
+        platform: Option<&str>,
+    ) -> Option<ApiKey> {
+        self.insert_key(user_id, name, key, prefix, now, KEY_DEVICE, &[], platform)
+    }
+
     /// A service key owned by `admin_id` (the admin who issues it).
     #[allow(clippy::too_many_arguments)]
     pub fn create_service_key(
@@ -827,9 +843,19 @@ impl UserDb {
             .flatten()
     }
 
-    /// A user's own keys (not the service keys an admin issued).
+    /// A user's own keys and device keys (not the service keys an admin issued).
     pub fn api_keys_of(&self, user_id: i64) -> Vec<ApiKey> {
-        self.keys_where("user_id=?1 AND kind='user'", params![user_id])
+        self.keys_where("user_id=?1 AND kind IN ('user','device')", params![user_id])
+    }
+
+    /// Every device key, oldest first (admins: Service keys > Devices).
+    pub fn device_keys(&self) -> Vec<ApiKey> {
+        self.keys_where("kind='device'", params![])
+    }
+
+    /// Is this key still there (not revoked)?
+    pub fn api_key_exists(&self, id: i64) -> bool {
+        !self.keys_where("id=?1", params![id]).is_empty()
     }
 
     // ---- Sign-in with Abhoth (D154) ----
@@ -994,8 +1020,16 @@ impl UserDb {
     /// Revoke one of `user_id`'s own keys.
     pub fn delete_api_key(&self, user_id: i64, id: i64) -> bool {
         self.exec(
-            "DELETE FROM api_keys WHERE id=?1 AND user_id=?2 AND kind='user'",
+            "DELETE FROM api_keys WHERE id=?1 AND user_id=?2 AND kind IN ('user','device')",
             params![id, user_id],
+        )
+    }
+
+    /// Revoke a device key (any admin may).
+    pub fn delete_device_key(&self, id: i64) -> bool {
+        self.exec(
+            "DELETE FROM api_keys WHERE id=?1 AND kind='device'",
+            params![id],
         )
     }
 

@@ -27,6 +27,8 @@ pub mod router_admin;
 pub mod server;
 pub mod settings;
 pub mod sso;
+pub mod sync_client;
+pub mod synced;
 pub mod tools;
 mod tools_custom;
 pub mod util;

@@ -611,7 +611,7 @@ impl LoginAuth {
         Some(match found {
             // Service keys (ROUTER-CONFIG.md 11.1) work only at the router, never here: their
             // owner is an admin, and the key must not carry that admin's rights.
-            Some((k, _)) if k.kind != db::KEY_USER => Err(()),
+            Some((k, _)) if k.kind != db::KEY_USER && k.kind != db::KEY_DEVICE => Err(()),
             Some((k, u)) => {
                 self.db.touch_api_key(k.id, self.now());
                 Ok(Principal::of(&u, Via::ApiKey(k.id)))
@@ -834,6 +834,8 @@ pub async fn login_auth(
         && !websocket
         && (seg(&path, crate::files::preview::PREFIX)
             || seg(&path, "/brand")
+            // The device sign-in's loopback redirect (D160): its single-use state is the proof.
+            || path == crate::sync_client::CALLBACK_PATH
             || seg(&path, "/assets")
             || path == "/favicon.ico")
     {
@@ -960,6 +962,13 @@ pub async fn login_auth(
         }
         if page_get && path == "/setup" {
             return harden(redirect("/"));
+        }
+        // A device's key (the phone app, D160): /api/auth/state says who it is.
+        if let Some(p) = principal
+            .as_ref()
+            .filter(|p| matches!(p.via, Via::ApiKey(_)))
+        {
+            req.extensions_mut().insert(p.clone());
         }
         req.extensions_mut().insert(Current {
             session,

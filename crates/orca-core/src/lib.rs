@@ -23,3 +23,4 @@ pub mod router_mode;
 pub mod session;
 pub mod slots;
 pub mod sso;
+pub mod sync;

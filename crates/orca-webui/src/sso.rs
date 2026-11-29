@@ -34,6 +34,10 @@ use orca_core::sso::{
     LINK_REQUESTS_PATH, LinkStatus, LinkTicket, REGISTER_INTERNAL_PATH, TOKEN_PATH, TokenRequest,
     TokenResponse, pkce_matches, pkce_ok, random, redirect_uri_ok, with_query,
 };
+use orca_core::sync::{
+    DEVICE_CLIENT_ID, DEVICE_TOKEN_PATH, DeviceTokenRequest, DeviceTokenResponse,
+    clean_device_name, device_redirect_ok,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -59,6 +63,7 @@ const MAX_REDIRECTS: usize = 16;
 /// link requests and their poll, a linked router's registration (its link token).
 pub fn is_public(path: &str) -> bool {
     path == TOKEN_PATH
+        || path == DEVICE_TOKEN_PATH
         || path == LINK_REQUESTS_PATH
         || path == LINK_POLL_PATH
         || path == REGISTER_INTERNAL_PATH
@@ -189,6 +194,7 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(AUTHORIZE_API, get(ask).post(answer))
         .route(TOKEN_PATH, post(token))
+        .route(DEVICE_TOKEN_PATH, post(device_token))
         .route(REGISTER_INTERNAL_PATH, post(register_internal))
         .route(LINK_REQUESTS_PATH, post(link_create))
         .route(LINK_POLL_PATH, post(link_poll))
@@ -309,17 +315,42 @@ struct AuthorizeParams {
     code_challenge: String,
     #[serde(default)]
     code_challenge_method: String,
+    /// Device sign-in (D160): what the device calls itself, shown on the consent page.
+    #[serde(default)]
+    device_name: String,
+}
+
+/// The built-in device client (D160): public (no secret), loopback redirects only.
+fn device_client() -> SsoClient {
+    SsoClient {
+        id: DEVICE_CLIENT_ID.into(),
+        name: format!("{} app", orca_core::brand::PRODUCT_NAME),
+        redirect_uris: vec![],
+        created: 0,
+        created_by: None,
+    }
 }
 
 /// The client and its exact redirect URI, or why not. Nothing redirects on a failure here (a
 /// redirect URI that is not the client's own would be an open redirect).
 fn check_ask(state: &AppState, p: &AuthorizeParams) -> Result<SsoClient, &'static str> {
-    let Some((client, _)) = state.login.db.sso_client(&p.client_id) else {
-        return Err("This router is not registered here (unknown client_id).");
+    let client = if p.client_id == DEVICE_CLIENT_ID {
+        if !device_redirect_ok(&p.redirect_uri) {
+            return Err("A device signs in through its own loopback address only (redirect_uri).");
+        }
+        if clean_device_name(&p.device_name).is_none() {
+            return Err("The device did not say what it is called (device_name).");
+        }
+        device_client()
+    } else {
+        let Some((client, _)) = state.login.db.sso_client(&p.client_id) else {
+            return Err("This router is not registered here (unknown client_id).");
+        };
+        if !client.redirect_uris.iter().any(|u| u == &p.redirect_uri) {
+            return Err("This router's address is not registered here (redirect_uri).");
+        }
+        client
     };
-    if !client.redirect_uris.iter().any(|u| u == &p.redirect_uri) {
-        return Err("This router's address is not registered here (redirect_uri).");
-    }
     if p.response_type != "code" {
         return Err("Only response_type=code is supported.");
     }
@@ -375,6 +406,19 @@ async fn ask(
         Ok(c) => c,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+    // A device key carries the user's own rights: anyone may sign a device in, every time
+    // through the consent screen (each sign-in makes a new key).
+    if client.id == DEVICE_CLIENT_ID {
+        return no_store(json!({
+            "client": {"id": client.id, "name": client.name},
+            "redirectOrigin": origin_of(&q.redirect_uri),
+            "user": p.username,
+            "admin": true,
+            "refused": Value::Null,
+            "consented": false,
+            "device": clean_device_name(&q.device_name),
+        }));
+    }
     if !p.admin {
         state.login.record(
             "sso.refused",
@@ -420,7 +464,8 @@ async fn answer(State(state): State<Arc<AppState>>, req: Request<Body>) -> Respo
             &[("error", "access_denied"), ("state", &q.state)],
         )}));
     }
-    if !p.admin {
+    let device = client.id == DEVICE_CLIENT_ID;
+    if !p.admin && !device {
         state.login.record(
             "sso.refused",
             Some(&p),
@@ -434,7 +479,7 @@ async fn answer(State(state): State<Arc<AppState>>, req: Request<Body>) -> Respo
         );
     }
     let now = state.login.now();
-    if !state.login.db.sso_consented(&client.id, p.user_id) {
+    if !device && !state.login.db.sso_consented(&client.id, p.user_id) {
         state.login.db.add_sso_consent(&client.id, p.user_id, now);
         state.login.record(
             "sso.consent",
@@ -585,6 +630,121 @@ async fn token(State(state): State<Arc<AppState>>, req: Request<Body>) -> Respon
     no_store(
         serde_json::to_value(TokenResponse {
             sub: u.id,
+            username: u.username,
+            admin: u.admin,
+        })
+        .unwrap_or(Value::Null),
+    )
+}
+
+/// Device keys one user may hold at once.
+const MAX_DEVICE_KEYS: usize = 20;
+
+/// `POST /api/oauth/device-token` ([`DeviceTokenRequest`]) → [`DeviceTokenResponse`]: a new
+/// device key for whoever signed in (D160). Public: the single-use code, issued to the device
+/// client for exactly this loopback redirect, and the PKCE verifier are the proof.
+async fn device_token(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    let ip = ip_of(&state, &req);
+    sweep(&state);
+    let now = state.login.now();
+    if state.sso.too_many(&ip) {
+        return oauth_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "slow_down",
+            "Too many failed exchanges from this address; wait a few minutes.",
+        );
+    }
+    let bytes = axum::body::to_bytes(req.into_body(), 8 * 1024)
+        .await
+        .unwrap_or_default();
+    let Ok(t) = serde_json::from_slice::<DeviceTokenRequest>(&bytes) else {
+        state.sso.failed(&ip, now);
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON device token request.",
+        );
+    };
+    // The code goes first: whatever is wrong below, it never works again.
+    let code = state.sso.take(&t.code);
+    let fail = |what: &str, why: &str| {
+        state.sso.failed(&ip, now);
+        state.login.record(
+            "sso.exchange-refused",
+            None,
+            Some(DEVICE_CLIENT_ID),
+            Some(&ip),
+            json!({"why": why}),
+        );
+        oauth_error(StatusCode::BAD_REQUEST, what, why)
+    };
+    let Some(c) = code.filter(|c| c.expires > now) else {
+        return fail("invalid_grant", "unknown, used or expired code");
+    };
+    if c.client_id != DEVICE_CLIENT_ID || c.redirect_uri != t.redirect_uri {
+        return fail(
+            "invalid_grant",
+            "the code was issued to another client or address",
+        );
+    }
+    if !pkce_matches(&t.code_verifier, &c.challenge) {
+        return fail("invalid_grant", "the code verifier does not match");
+    }
+    let Some(name) = clean_device_name(&t.device_name) else {
+        return fail("invalid_request", "name the device");
+    };
+    let Some(u) = state.login.db.user(c.user_id).filter(|u| !u.disabled) else {
+        return fail("invalid_grant", "the account is gone or disabled");
+    };
+    let db = &state.login.db;
+    let devices = db
+        .api_keys_of(u.id)
+        .iter()
+        .filter(|k| k.kind == crate::login::db::KEY_DEVICE)
+        .count();
+    if devices >= MAX_DEVICE_KEYS {
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "This account has 20 device keys; revoke some in Account > API keys first.",
+        );
+    }
+    let platform: String = t
+        .platform
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    let key = format!(
+        "{}{}",
+        crate::login::API_KEY_PREFIX,
+        crate::login::store_token()
+    );
+    let prefix: String = key
+        .chars()
+        .take(crate::login::API_KEY_PREFIX.len() + 6)
+        .collect();
+    let Some(k) = db.create_device_key(
+        u.id,
+        &name,
+        &key,
+        &prefix,
+        now,
+        (!platform.is_empty()).then_some(platform.as_str()),
+    ) else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save the key.");
+    };
+    state.login.record(
+        "sso.device-key",
+        None,
+        Some(&u.username),
+        Some(&ip),
+        json!({"key": k.id, "name": name, "platform": platform}),
+    );
+    no_store(
+        serde_json::to_value(DeviceTokenResponse {
+            key,
+            key_id: k.id,
             username: u.username,
             admin: u.admin,
         })

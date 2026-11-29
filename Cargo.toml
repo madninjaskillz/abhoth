@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# The Android app has its own workspace and lock (mobile/src-tauri).
+exclude = ["mobile"]
 members = [
     "crates/orca-abstractions",
     "crates/orca-core",
@@ -131,7 +133,10 @@ toml = { version = "=1.2.3", features = ["preserve_order"] }
 toml_edit = "=0.25.21"
 # The desktop app calls its in-process router (D155) as a service; already in the tree via axum.
 tower-service = "=0.3.3"
-tokio-tungstenite = "=0.29.0"
+# TLS (wss://) with rustls: the desktop's session sync link to an HTTPS web UI host (D160).
+tokio-tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+webpki-roots = "=1.0.12"
 # Supervisor HA (SUPERVISOR.md 11): the MQTT client; rumqttd is the in-process broker for tests only.
 rumqttc = { version = "=0.25.1", default-features = false, features = ["use-rustls"] }
 rumqttd = { version = "=0.20.0", default-features = false }

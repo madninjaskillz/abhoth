@@ -87,11 +87,22 @@ async fn verify_password(pw: String, stored: String) -> bool {
 
 async fn auth_state(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
     let c = current(&req);
-    no_store(
-        state
-            .login
-            .state_json(c.session.as_ref(), c.setup_cookie.is_some()),
-    )
+    let mut v = state
+        .login
+        .state_json(c.session.as_ref(), c.setup_cookie.is_some());
+    // An API key (a device's, D160: the phone app's proxy adds it): signed in as its owner,
+    // with no CSRF token (a bearer request needs none).
+    if c.session.is_none()
+        && let Some(p) = principal(&req).filter(|p| matches!(p.via, super::Via::ApiKey(_)))
+    {
+        v["stage"] = json!("ok");
+        v["user"] = json!(p.username);
+        v["userId"] = json!(p.user_id);
+        v["admin"] = json!(p.admin);
+        v["csrf"] = json!("");
+        v["apiKey"] = json!(true);
+    }
+    no_store(v)
 }
 
 /// The signed-in principal (the middleware sets it for `/api/account`).

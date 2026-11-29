@@ -471,6 +471,11 @@ pub async fn run_with(
     }
     // --hostui-glance: the Glance page (SUPERVISOR.md 12); parse() already checked the flags.
     options.glance = args.glance_options().ok().flatten();
+    // Shared sessions (D160): the desktop app syncs its sessions to the web UI host (the hub),
+    // by default in router mode, to the web UI that issues the router's keys.
+    if hooks.is_some() {
+        options.sync = Some(sync_options(primary.clone()));
+    }
     // The desktop app makes its own local admin on the first start (D142).
     options.login.local_admin = hooks.is_some();
     options.desktop = hooks;
@@ -762,5 +767,50 @@ mod tests {
             activity_line(&ev(types::NOTICE, json!({"level": "warning", "text": "x"}))).is_none()
         );
         assert!(activity_line(&ev(types::ASSISTANT_DELTA, json!({"text": "x"}))).is_none());
+    }
+}
+
+/// How the desktop app syncs its sessions (D160): named after this machine; the hub is found
+/// from the router the app is connected to (its `keyUrl`, the web UI that issues its keys).
+fn sync_options(
+    primary: Arc<orca_webui::native::AgentLiveSession>,
+) -> orca_webui::sync_client::SyncOptions {
+    use orca_webui::sync_client::{HubGuess, SyncOptions, origin};
+    let host = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "this computer".into());
+    SyncOptions {
+        device_name: format!("{} desktop on {host}", orca_core::brand::PRODUCT_NAME),
+        platform: std::env::consts::OS.into(),
+        version: crate::version().to_string(),
+        find_hub: Some(Arc::new(move || {
+            let lm = primary.config().lm_studio;
+            Box::pin(async move {
+                if !lm.is_router() {
+                    return HubGuess::default();
+                }
+                let key = lm
+                    .api_key_env
+                    .as_deref()
+                    .filter(|e| !e.trim().is_empty())
+                    .and_then(|e| std::env::var(e).ok())
+                    .unwrap_or_else(|| lm.api_key.clone());
+                let root = orca_core::router_mode::root_of(&lm.base_url);
+                let info = orca_core::router_mode::identify(
+                    &root,
+                    &orca_core::router_mode::probe_client(),
+                )
+                .await
+                .ok()
+                .flatten();
+                HubGuess {
+                    hub: info.and_then(|i| i.auth.key_url).and_then(|u| origin(&u)),
+                    router_mode: true,
+                    router_key: orca_core::router_mode::is_router_key(&key).then_some(key),
+                }
+            })
+        })),
     }
 }

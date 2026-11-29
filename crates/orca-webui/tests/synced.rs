@@ -1,0 +1,649 @@
+//! Shared sessions (D160), end to end over HTTP and websockets: a fake desktop app (a second web
+//! UI server with the sync client on) signs in at the hub with "Sign in with Abhoth" (the device
+//! client, PKCE, its loopback callback), links, and uploads its session; its agent asks a
+//! question and wants a tool approved; a second client answers both at the hub, and the answers
+//! reach the agent on the desktop. Another user sees nothing; a revoked device key stops working.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::{ADMIN, ADMIN_PASSWORD, Host, TOKEN};
+use orca_core::live::{LiveEventBus, LivePermission, LiveQuestion, LiveSnapshot, types};
+use orca_core::sso::{pkce_challenge, random};
+use orca_core::sync::{DEVICE_CLIENT_ID, DEVICE_TOKEN_PATH};
+use orca_webui::live::LiveSession;
+use orca_webui::login::CSRF_HEADER;
+use orca_webui::sync_client::SyncOptions;
+use reqwest::{Method, StatusCode};
+use serde_json::{Value, json};
+
+/// A session with a pending question and approval the test raises.
+struct AgentSession {
+    bus: Arc<LiveEventBus>,
+    cwd: String,
+    questions: Mutex<Vec<LiveQuestion>>,
+    permissions: Mutex<Vec<LivePermission>>,
+    answers: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl AgentSession {
+    fn new(cwd: &std::path::Path) -> Arc<Self> {
+        Arc::new(Self {
+            bus: Arc::new(LiveEventBus::new()),
+            cwd: cwd.to_string_lossy().into(),
+            questions: Mutex::new(vec![]),
+            permissions: Mutex::new(vec![]),
+            answers: Mutex::new(vec![]),
+            prompts: Mutex::new(vec![]),
+        })
+    }
+
+    fn ask(&self, id: &str, question: &str, options: &[&str]) {
+        let q = LiveQuestion {
+            id: id.into(),
+            question: question.into(),
+            options: options.iter().map(|s| s.to_string()).collect(),
+        };
+        self.questions.lock().unwrap().push(q.clone());
+        self.bus.publish(
+            types::QUESTION,
+            json!({"id": q.id, "question": q.question, "options": q.options}),
+        );
+    }
+
+    fn want(&self, id: &str, tool: &str) {
+        self.permissions.lock().unwrap().push(LivePermission {
+            id: id.into(),
+            tool: tool.into(),
+            risk: "high".into(),
+        });
+        self.bus.publish(
+            types::PERMISSION,
+            json!({"id": id, "tool": tool, "risk": "high"}),
+        );
+    }
+}
+
+#[async_trait]
+impl LiveSession for AgentSession {
+    fn bus(&self) -> Arc<LiveEventBus> {
+        self.bus.clone()
+    }
+    fn working_directory(&self) -> String {
+        self.cwd.clone()
+    }
+    fn mode(&self) -> String {
+        "headless".into()
+    }
+    async fn get_snapshot(&self) -> Result<LiveSnapshot, String> {
+        let (turn, seq, _, in_turn) = self.bus.capture_turn();
+        let questions = self.questions.lock().unwrap().clone();
+        Ok(LiveSnapshot {
+            session_id: Some("s1".into()),
+            title: None,
+            working_directory: self.cwd.clone(),
+            mode: "headless".into(),
+            model: Some("fake-model".into()),
+            busy: in_turn,
+            queued: 0,
+            last_seq: seq,
+            history: vec![],
+            current_turn: turn,
+            agents: vec![],
+            slots: None,
+            pending_permissions: self.permissions.lock().unwrap().clone(),
+            engine: Some("native".into()),
+            pending_questions: (!questions.is_empty()).then_some(questions),
+            uncensored: false,
+        })
+    }
+    async fn submit_prompt(&self, text: &str, source: &str) -> Option<String> {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push(format!("{source}: {text}"));
+        None
+    }
+    async fn cancel(&self) -> bool {
+        false
+    }
+    async fn resolve_permission(&self, id: &str, decision: &str) -> bool {
+        let mut p = self.permissions.lock().unwrap();
+        let before = p.len();
+        p.retain(|x| x.id != id);
+        if p.len() == before {
+            return false;
+        }
+        drop(p);
+        self.answers
+            .lock()
+            .unwrap()
+            .push(format!("permission {id}: {decision}"));
+        self.bus.publish(
+            types::PERMISSION_RESOLVED,
+            json!({"id": id, "decision": decision}),
+        );
+        true
+    }
+    async fn answer_question(&self, id: &str, answer: &str) -> bool {
+        let mut q = self.questions.lock().unwrap();
+        let before = q.len();
+        q.retain(|x| x.id != id);
+        if q.len() == before {
+            return false;
+        }
+        drop(q);
+        self.answers
+            .lock()
+            .unwrap()
+            .push(format!("question {id}: {answer}"));
+        self.bus
+            .publish(types::QUESTION_RESOLVED, json!({"id": id}));
+        true
+    }
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+async fn json_of(r: reqwest::RequestBuilder) -> (StatusCode, Value) {
+    let r = r.send().await.unwrap();
+    let st = r.status();
+    (st, r.json().await.unwrap_or(Value::Null))
+}
+
+fn keyed(host: &Host, key: &str, method: Method, path: &str) -> reqwest::RequestBuilder {
+    http()
+        .request(method, host.url(path))
+        .header("Authorization", format!("Bearer {key}"))
+}
+
+/// The query parameters of a URL.
+fn params(url: &str) -> Vec<(String, String)> {
+    reqwest::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect()
+}
+
+fn param(url: &str, k: &str) -> String {
+    params(url)
+        .into_iter()
+        .find(|(a, _)| a == k)
+        .map(|(_, v)| v)
+        .unwrap_or_default()
+}
+
+/// The user consents on the hub's page (launch token: the bootstrap admin) → the redirect.
+async fn consent(hub: &Host, authorize_url: &str) -> String {
+    let mut body = serde_json::Map::new();
+    for (k, v) in params(authorize_url) {
+        body.insert(k, json!(v));
+    }
+    let query = reqwest::Url::parse(authorize_url).unwrap();
+    let (st, ask) = json_of(hub.api(
+        Method::GET,
+        &format!("/api/oauth/authorize?{}", query.query().unwrap()),
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ask}");
+    assert_eq!(ask["client"]["id"], DEVICE_CLIENT_ID);
+    assert_eq!(ask["consented"], false, "a device always asks");
+    body.insert("allow".into(), json!(true));
+    let (st, v) = json_of(hub.api(Method::POST, "/api/oauth/authorize").json(&body)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    v["redirect"].as_str().unwrap().to_string()
+}
+
+async fn eventually<T>(what: &str, f: impl AsyncFnMut() -> Option<T>) -> T {
+    eventually_for(what, 100, f).await
+}
+
+/// [`eventually`] for up to `tries` tenths of a second.
+async fn eventually_for<T>(what: &str, tries: u32, mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    for _ in 0..tries {
+        if let Some(v) = f().await {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_asked_on_the_desktop_is_answered_from_another_client() {
+    let hub_work = tempfile::tempdir().unwrap();
+    let hub = Host::start(common::FakeSession::new(hub_work.path())).await;
+    let hub_url = hub.url("");
+
+    // The desktop app: its own server, the sync client on, pointed at the hub by hand.
+    let desk_work = tempfile::tempdir().unwrap();
+    let agent = AgentSession::new(desk_work.path());
+    let desk = Host::start_with(agent.clone(), |o| {
+        o.sync = Some(SyncOptions {
+            device_name: "Desktop on TESTPC".into(),
+            platform: "windows".into(),
+            version: "test".into(),
+            find_hub: None,
+        });
+    })
+    .await;
+    let (st, v) = json_of(
+        desk.api(Method::PUT, "/api/settings/sync")
+            .json(&json!({"hubUrl": hub_url, "enabled": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["signedIn"], false);
+
+    // Sign in with Abhoth: the desktop hands out the hub's authorize URL, the user consents at
+    // the hub, the browser comes back to the desktop's loopback callback.
+    let (st, v) = json_of(desk.api(Method::POST, "/api/settings/sync/sign-in")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let url = v["url"].as_str().unwrap().to_string();
+    assert!(
+        url.starts_with(&format!("{hub_url}/oauth/authorize?")),
+        "{url}"
+    );
+    let back = consent(&hub, &url).await;
+    assert!(
+        back.starts_with(&desk.url("/sso/device-callback?code=")),
+        "{back}"
+    );
+    // No cookie, no token: the callback's state is the proof.
+    let r = http().get(&back).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.text().await.unwrap().contains("Signed in"));
+    // The same callback again does nothing.
+    let again = http()
+        .get(&back)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(again.contains("Not signed in"), "{again}");
+    let (_, v) = json_of(desk.api(Method::GET, "/api/settings/sync")).await;
+    assert_eq!(v["signedIn"], true, "{v}");
+    assert_eq!(v["username"], ADMIN);
+    assert!(
+        v.to_string().find("abk_").is_none(),
+        "the key never reaches the page"
+    );
+
+    // The device key is listed with the admin's keys (kind "device").
+    let (_, keys) = json_of(hub.api(Method::GET, "/api/account/keys")).await;
+    let device_key = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "device")
+        .cloned()
+        .expect("a device key");
+    assert_eq!(device_key["name"], "Desktop on TESTPC");
+    assert_eq!(device_key["note"], "windows");
+
+    // The link comes up and the session is uploaded.
+    let sessions = eventually("the session at the hub", async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced")).await;
+        let list = v["sessions"].as_array().cloned().unwrap_or_default();
+        (!list.is_empty() && list[0]["online"] == true).then_some(list)
+    })
+    .await;
+    assert_eq!(sessions.len(), 1);
+    let key = sessions[0]["key"].as_str().unwrap().to_string();
+    assert_eq!(sessions[0]["deviceName"], "Desktop on TESTPC");
+    assert_eq!(sessions[0]["model"], "fake-model");
+
+    // The agent asks; the hub hears about it (a notification would say only this much).
+    agent.ask("q1", "Which colour?", &["Red", "Blue"]);
+    agent.want("p1", "bash");
+    let pending = eventually("the pending items", async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced/pending")).await;
+        let p = v["pending"].as_array().cloned().unwrap_or_default();
+        (p.len() == 2).then_some(p)
+    })
+    .await;
+    assert!(pending.iter().all(|p| p["session"] == key.as_str()));
+    assert!(
+        !Value::Array(pending.clone()).to_string().contains("colour"),
+        "no session content in the pending list"
+    );
+
+    // A second client (a browser session of the same user) reads it and answers both.
+    let mut cookie = String::new();
+    let mut csrf = String::new();
+    {
+        let r = http()
+            .post(hub.url("/api/auth/login"))
+            .header("Origin", hub.url(""))
+            .json(&json!({"username": ADMIN, "password": ADMIN_PASSWORD}))
+            .send()
+            .await
+            .unwrap();
+        for v in r.headers().get_all("set-cookie") {
+            let first = v.to_str().unwrap().split(';').next().unwrap();
+            if first.contains("abhoth_session") {
+                cookie = first.to_string();
+            }
+        }
+        let v: Value = r.json().await.unwrap();
+        csrf = v["csrf"].as_str().unwrap_or(&csrf).to_string();
+    }
+    assert!(!cookie.is_empty() && !csrf.is_empty());
+    let browser = |m: Method, path: &str| {
+        http()
+            .request(m, hub.url(path))
+            .header("Cookie", &cookie)
+            .header("Origin", hub.url(""))
+            .header(CSRF_HEADER, &csrf)
+    };
+    let (st, one) = json_of(browser(Method::GET, &format!("/api/synced/{key}"))).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(one["session"]["pendingQuestions"], 1);
+
+    // The live stream opens with the snapshot.
+    let mut stream = browser(Method::GET, &format!("/api/synced/{key}/stream"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let first = stream.chunk().await.unwrap().unwrap();
+    let first = String::from_utf8_lossy(&first);
+    assert!(first.starts_with("data: {"), "{first}");
+    assert!(first.contains("\"type\":\"snapshot\""), "{first}");
+
+    // Without the CSRF header a cookie request is refused.
+    let st = http()
+        .post(hub.url(&format!("/api/synced/{key}/relay")))
+        .header("Cookie", &cookie)
+        .header("Origin", hub.url(""))
+        .json(&json!({"kind": "answer", "id": "q1", "answer": "Blue"}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // From another site, too.
+    let st = http()
+        .post(hub.url(&format!("/api/synced/{key}/relay")))
+        .header("Cookie", &cookie)
+        .header("Origin", "http://evil.example")
+        .header(CSRF_HEADER, &csrf)
+        .json(&json!({"kind": "answer", "id": "q1", "answer": "Blue"}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, v) = json_of(
+        browser(Method::POST, &format!("/api/synced/{key}/relay"))
+            .json(&json!({"kind": "answer", "id": "q1", "answer": "Blue"})),
+    )
+    .await;
+    assert_eq!((st, &v["ok"]), (StatusCode::OK, &json!(true)), "{v}");
+    let (st, v) = json_of(
+        browser(Method::POST, &format!("/api/synced/{key}/relay"))
+            .json(&json!({"kind": "permission", "id": "p1", "decision": "yes"})),
+    )
+    .await;
+    assert_eq!((st, &v["ok"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert_eq!(
+        *agent.answers.lock().unwrap(),
+        vec!["question q1: Blue", "permission p1: yes"],
+        "the answers reached the agent on the desktop"
+    );
+    // Answered twice: the device says so.
+    let (_, v) = json_of(
+        browser(Method::POST, &format!("/api/synced/{key}/relay"))
+            .json(&json!({"kind": "answer", "id": "q1", "answer": "Red"})),
+    )
+    .await;
+    assert_eq!(v["ok"], false);
+    assert!(v["error"].as_str().unwrap().contains("already"), "{v}");
+    // A prompt from the phone queues on the desktop.
+    let (_, v) = json_of(
+        browser(Method::POST, &format!("/api/synced/{key}/relay"))
+            .json(&json!({"kind": "prompt", "text": "carry on"})),
+    )
+    .await;
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(*agent.prompts.lock().unwrap(), vec!["sync: carry on"]);
+    eventually("nothing pending", async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced/pending")).await;
+        v["pending"].as_array().unwrap().is_empty().then_some(())
+    })
+    .await;
+
+    // Another user sees none of it and can't answer.
+    let (st, v) = json_of(
+        hub.api(Method::POST, "/api/admin/users")
+            .json(&json!({"username": "bob", "password": "bob password 123", "admin": false})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r = http()
+        .post(hub.url("/api/auth/login"))
+        .header("Origin", hub.url(""))
+        .json(&json!({"username": "bob", "password": "bob password 123"}))
+        .send()
+        .await
+        .unwrap();
+    let bob_cookie = r
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+        .find(|c| c.contains("abhoth_session"))
+        .unwrap();
+    let bob_csrf = r.json::<Value>().await.unwrap()["csrf"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob = |m: Method, path: &str| {
+        http()
+            .request(m, hub.url(path))
+            .header("Cookie", &bob_cookie)
+            .header("Origin", hub.url(""))
+            .header(CSRF_HEADER, &bob_csrf)
+    };
+    let (_, v) = json_of(bob(Method::GET, "/api/synced")).await;
+    assert_eq!(v["sessions"], json!([]));
+    let (st, _) = json_of(bob(Method::GET, &format!("/api/synced/{key}"))).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = json_of(
+        bob(Method::POST, &format!("/api/synced/{key}/relay")).json(&json!({"kind": "cancel"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // A browser session can't pretend to be a device.
+    let (st, _) = json_of(bob(Method::GET, "/api/synced/link")).await;
+    assert!(st.is_client_error(), "{st}");
+
+    // The audit trail has the link and the relays, never the answers.
+    let audit = std::fs::read_to_string(hub.state_dir.path().join("webui").join("audit.log"))
+        .unwrap_or_default();
+    assert!(audit.contains("\"synced.link\""), "{audit}");
+    assert!(audit.contains("\"synced.relay\""));
+    assert!(!audit.contains("Blue") && !audit.contains("carry on"));
+
+    // Revoking the device key ends the link and the key.
+    let id = device_key["id"].as_i64().unwrap();
+    let (st, _) = json_of(hub.api(Method::DELETE, &format!("/api/account/keys/{id}"))).await;
+    assert_eq!(st, StatusCode::OK);
+    // The link rechecks its key every 20 s.
+    eventually_for("the device offline", 400, async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced")).await;
+        (v["sessions"][0]["online"] == false).then_some(())
+    })
+    .await;
+    drop(desk);
+    let _ = TOKEN;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn device_sign_in_needs_a_loopback_redirect_the_verifier_and_a_name() {
+    let work = tempfile::tempdir().unwrap();
+    let hub = Host::start(common::FakeSession::new(work.path())).await;
+    let verifier = random(48);
+    let redirect = "http://127.0.0.1:5555/sso/device-callback";
+    let mut q = json!({
+        "response_type": "code",
+        "client_id": DEVICE_CLIENT_ID,
+        "redirect_uri": redirect,
+        "state": "st",
+        "code_challenge": pkce_challenge(&verifier),
+        "code_challenge_method": "S256",
+        "device_name": "Pixel 8",
+        "allow": true,
+    });
+    // Elsewhere than loopback: refused on the page, no redirect.
+    let mut bad = q.clone();
+    bad["redirect_uri"] = json!("http://evil.example:80/sso/device-callback");
+    let (st, _) = json_of(hub.api(Method::POST, "/api/oauth/authorize").json(&bad)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let mut bad = q.clone();
+    bad["device_name"] = json!("  ");
+    let (st, _) = json_of(hub.api(Method::POST, "/api/oauth/authorize").json(&bad)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let code = |v: &Value| param(v["redirect"].as_str().unwrap(), "code");
+    let (st, v) = json_of(hub.api(Method::POST, "/api/oauth/authorize").json(&q)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let c = code(&v);
+    // The wrong verifier burns the code.
+    let (st, _) = json_of(http().post(hub.url(DEVICE_TOKEN_PATH)).json(&json!({
+        "code": c, "redirectUri": redirect, "codeVerifier": random(48), "deviceName": "Pixel 8", "platform": "android"
+    })))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = json_of(http().post(hub.url(DEVICE_TOKEN_PATH)).json(&json!({
+        "code": c, "redirectUri": redirect, "codeVerifier": verifier, "deviceName": "Pixel 8", "platform": "android"
+    })))
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "a code works once");
+
+    q["state"] = json!("st2");
+    let (_, v) = json_of(hub.api(Method::POST, "/api/oauth/authorize").json(&q)).await;
+    let (st, t) = json_of(http().post(hub.url(DEVICE_TOKEN_PATH)).json(&json!({
+        "code": code(&v), "redirectUri": redirect, "codeVerifier": verifier, "deviceName": "Pixel 8", "platform": "android"
+    })))
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    let key = t["key"].as_str().unwrap();
+    assert!(key.starts_with("abk_"));
+    assert_eq!(t["username"], ADMIN);
+    // It works at the hub as its owner.
+    let (st, _) = json_of(keyed(&hub, key, Method::GET, "/api/synced")).await;
+    assert_eq!(st, StatusCode::OK);
+    // The phone app's client asks who it is: its owner, signed in, no CSRF needed.
+    let (_, who) = json_of(keyed(&hub, key, Method::GET, "/api/auth/state")).await;
+    assert_eq!(
+        (&who["stage"], &who["user"]),
+        (&json!("ok"), &json!(ADMIN)),
+        "{who}"
+    );
+    let (_, keys) = json_of(keyed(&hub, key, Method::GET, "/api/account/keys")).await;
+    let id = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["kind"] == "device")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    // Revoked: refused.
+    let (st, _) = json_of(keyed(
+        &hub,
+        key,
+        Method::DELETE,
+        &format!("/api/account/keys/{id}"),
+    ))
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = json_of(keyed(&hub, key, Method::GET, "/api/synced")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+/// Not a test: a hub with a synced desktop session waiting for answers, for screenshots of the
+/// Shared page (`cargo test --test synced -- --ignored screenshot_fixture --nocapture`; the hub
+/// listens on all addresses and prints its launch URL, then waits 15 minutes).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn screenshot_fixture() {
+    let hub_work = tempfile::tempdir().unwrap();
+    let port: u16 = std::env::var("FIXTURE_PORT")
+        .ok()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    let hub = Host::start_with(common::FakeSession::new(hub_work.path()), |o| {
+        o.host = "0.0.0.0".into();
+        o.port = port;
+    })
+    .await;
+    let desk_work = tempfile::tempdir().unwrap();
+    let agent = AgentSession::new(desk_work.path());
+    let desk = Host::start_with(agent.clone(), |o| {
+        o.sync = Some(SyncOptions {
+            device_name: "Abhoth desktop on WORKSTATION".into(),
+            platform: "windows".into(),
+            version: "0.16.44".into(),
+            find_hub: None,
+        });
+    })
+    .await;
+    json_of(
+        desk.api(Method::PUT, "/api/settings/sync")
+            .json(&json!({"hubUrl": hub.url(""), "enabled": true})),
+    )
+    .await;
+    let (_, v) = json_of(desk.api(Method::POST, "/api/settings/sync/sign-in")).await;
+    let back = consent(&hub, v["url"].as_str().unwrap()).await;
+    http().get(&back).send().await.unwrap();
+    agent.bus.publish_turn_start(0, "tui");
+    agent.bus.publish(
+        types::USER,
+        json!({"text": "Add a dark mode toggle to the settings page"}),
+    );
+    agent.bus.publish_text(types::ASSISTANT_DELTA, "I'll add a **dark mode** toggle. First I'll look at how the settings page stores its preferences.");
+    let id = agent.bus.publish_tool_call(
+        "read_file",
+        "{\"path\": \"client/src/features/settings/SettingsDialog.tsx\"}",
+    );
+    let _ = id;
+    agent.bus.publish_tool_result(
+        "read_file",
+        "import { useState } from \"react\";\n…",
+        false,
+        Some(12),
+    );
+    agent.bus.publish_text(
+        types::ASSISTANT_DELTA,
+        "\n\nThe preferences live in `localStorage`. Before I change it:",
+    );
+    agent.want("p1", "bash");
+    agent.ask(
+        "q1",
+        "Should the toggle follow the system theme by default?",
+        &["Yes, follow the system", "No, default to light"],
+    );
+    let key = eventually("the session", async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced")).await;
+        let s = v["sessions"][0].clone();
+        (s["pendingQuestions"] == 1).then(|| s["key"].as_str().unwrap().to_string())
+    })
+    .await;
+    println!("FIXTURE {}/?token={TOKEN}#shared/{key}", hub.url(""));
+    tokio::time::sleep(Duration::from_secs(900)).await;
+}
