@@ -279,7 +279,12 @@ pub fn resolve(
         return Ok(legacy());
     };
     let kind = orca_core::engine_prefs::kinds::IMAGE;
-    if lm.is_router() {
+    // Router mode: "Send images to" (Settings, Tools → generate_image): a custom server
+    // (`imageGen` on, at an address of its own), a Local Engine (`local:<id>`), or the router.
+    let local_pick = |lm: &LmStudioConfig| {
+        lm.is_router() && orca_core::engine_prefs::local_engine(kind).is_some()
+    };
+    if lm.is_router() && !local_pick(lm) {
         if own_server(config, lm) {
             return Ok(legacy());
         }
@@ -295,7 +300,7 @@ pub fn resolve(
         });
     }
     match media_route::local() {
-        Some(l) if l.available(kind) => {
+        Some(l) if l.available(kind) || local_pick(lm) => {
             let e = l.resolve(kind, None)?;
             if e.api != "openai-images" {
                 return Err(format!(
@@ -319,6 +324,9 @@ pub fn resolve(
                 uncensored_model: e.uncensored_model,
             })
         }
+        _ if local_pick(lm) => Err(
+            "The image tool is set to send to a Local Engine, but Local Engines don't run here. Pick Sothoth Router in Settings, Tools, generate_image (Send images to).".into(),
+        ),
         _ => Ok(legacy()),
     }
 }

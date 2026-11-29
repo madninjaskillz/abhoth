@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cpu } from "lucide-react";
 import { csrfHeaders, sessionEnded } from "@/lib/auth";
+import type { ImageTarget } from "@/features/tools/imageSendTo";
 import { cn } from "@/lib/utils";
 import {
   ROUTER_CHOSEN,
@@ -35,6 +36,11 @@ export const engineChoicesKey = ["engine-choices"];
 /** Save one kind's engine preference ("" = Router chosen); the Tools settings tab uses it too. */
 export function putEnginePreference(kind: string, value: string) {
   return call<{ preferences: Record<string, string> }>("PUT", "/api/engine-preferences", preferenceChange(kind, value));
+}
+
+/** Where generate_image sends its work now ("Send images to"; GET /api/image-target). */
+export function getImageTarget() {
+  return call<ImageTarget>("GET", "/api/image-target");
 }
 
 export function useEngineChoices(live: boolean) {
