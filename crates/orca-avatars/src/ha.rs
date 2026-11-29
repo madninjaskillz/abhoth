@@ -618,6 +618,6 @@ mod tests {
 
     #[test]
     fn norm_drops_apostrophes() {
-        assert_eq!(norm("Loki's  Bedroom!"), "lokis bedroom");
+        assert_eq!(norm("Sam's  Bedroom!"), "sams bedroom");
     }
 }

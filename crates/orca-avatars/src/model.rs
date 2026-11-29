@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn slugs_and_ids() {
         assert_eq!(slug("Den Avatar"), "den-avatar");
-        assert_eq!(slug("  Loki's Room!! "), "loki-s-room");
+        assert_eq!(slug("  Sam's Room!! "), "sam-s-room");
         assert!(valid_id("den"));
         assert!(!valid_id("-den"));
         assert!(!valid_id("Den"));
