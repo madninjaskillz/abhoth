@@ -123,6 +123,10 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
         (Method::POST, "/v1/chat/completions" | "/chat/completions") => {
             proxy::chat(st, ctx, headers, raw).await
         }
+        // what a client may prefer per media kind (media/choices.rs, media/prefer.rs)
+        (Method::GET, orca_core::router_mode::ENGINES_PATH) => {
+            crate::media::engines(&st, &path_q, &headers, peer.map(|p| p.ip())).await
+        }
         (Method::GET, "/v1/models" | "/models") => match media_kind(&path_q) {
             // D153: `?kind=image|tts|stt|music|video|media` lists the inventory's media models
             Some(k) if st.bridges.get().is_some() => {

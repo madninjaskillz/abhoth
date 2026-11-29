@@ -30,12 +30,12 @@ async fn serve(app: Router) -> SocketAddr {
 }
 
 /// A port nothing listens on.
-fn dead_port() -> u16 {
+pub(super) fn dead_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().port()
 }
 
-fn config(toml_text: &str) -> ControlConfig {
+pub(super) fn config(toml_text: &str) -> ControlConfig {
     toml::from_str(toml_text).unwrap()
 }
 
@@ -111,7 +111,7 @@ fn nas_descriptor() -> Descriptor {
     .unwrap()
 }
 
-fn keys(v: &[place::Target]) -> Vec<String> {
+pub(super) fn keys(v: &[place::Target]) -> Vec<String> {
     v.iter().map(|t| t.key()).collect()
 }
 
@@ -409,7 +409,7 @@ fn media_models_list_recipes_not_components() {
 
 // ── over HTTP: the router's dispatcher, fake engines ────────────────────────────────────────
 
-async fn router_for(c: ControlConfig, dir: &std::path::Path) -> (SocketAddr, Arc<Hub>) {
+pub(super) async fn router_for(c: ControlConfig, dir: &std::path::Path) -> (SocketAddr, Arc<Hub>) {
     let st = crate::state::AppState::new(
         Snapshot::build(RouterConfig::default(), None).unwrap(),
         None,
@@ -433,7 +433,7 @@ async fn synth_engine() -> SocketAddr {
     .await
 }
 
-async fn openai_speech_engine(tag: &'static str) -> SocketAddr {
+pub(super) async fn openai_speech_engine(tag: &'static str) -> SocketAddr {
     serve(Router::new().route(
         "/v1/audio/speech",
         post(move |h: HeaderMap, body: Bytes| async move {
@@ -940,7 +940,7 @@ async fn transcription_falls_back_to_wyoming_on_the_bridge() {
 
 // ── phase 4: images in the router ───────────────────────────────────────────────────────────
 
-fn image_config(comfy_a: u16, comfy_b: u16) -> String {
+pub(super) fn image_config(comfy_a: u16, comfy_b: u16) -> String {
     format!(
         r#"
         version = 1
@@ -1064,7 +1064,7 @@ fn history(id: String, fail: bool) -> Value {
 }
 
 /// A ComfyUI that renders a fixed PNG, or fails every job.
-async fn fake_comfy(fail: bool) -> SocketAddr {
+pub(super) async fn fake_comfy(fail: bool) -> SocketAddr {
     serve(
         Router::new()
             .route(

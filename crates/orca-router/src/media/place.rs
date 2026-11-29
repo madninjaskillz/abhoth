@@ -135,6 +135,8 @@ pub fn candidates(
         }
     }
     order(&mut out);
+    // a request's `x-abhoth-prefer` (prefer.rs): its targets first, never new ones
+    super::prefer::apply(&mut out, super::prefer::pinned_elsewhere(w.server));
     out
 }
 

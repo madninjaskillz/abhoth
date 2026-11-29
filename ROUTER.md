@@ -1066,6 +1066,27 @@ is inventory only:
   and that client's `/ws` reach the server that took it.
 - `GET /v1/models?kind=image|tts|stt|music|video|media` lists the inventory's media models (not
   components); without `kind` the list is the chat models', as before.
+
+**Preferring an engine (soft hint):** a media request may carry
+`x-abhoth-prefer: <server>[/<card>][/<engine>]` (`deepthought`, `deepthought/C/comfyui`,
+`nas//kokoro`; `*` or an empty segment matches any card or engine). The matching targets are
+tried first, then normal failover. A hint only reorders the candidates the request already has:
+it never adds an engine the key, kind, model, an `@server` pin or an offline bridge rules out.
+`name@server` stays the hard pin. A malformed hint is ignored, never an error. A preferred
+ComfyUI that is busy is waited for (`/v1/images/*`); once it fails it cools and the others are
+used. The answer says what happened in `x-abhoth-preferred`: `hit`, or `miss(down)` (tried and
+failed), `miss(cooling)` (it failed in the last 30 s, so it was not tried first),
+`miss(pinned)`, `miss(unavailable)` (nothing for this request matches) or `miss(invalid)`.
+
+`GET /v1/abhoth/engines[?kind=image|video|tts|stt|music]` (anyone who may use the media API)
+lists what may be preferred, per kind, in the router's order:
+`{"object": "engine_choices", "header": "x-abhoth-prefer", "kinds": [{"kind": "image",
+"label": "Image", "choices": [{"id": "deepthought/C/comfyui", "label": "ComfyUI on DeepThought
+(card C)", "server", "card", "engine", "bridge": false, "status": "up"}]}]}`. `id` is the hint
+value. `status` is live: `up` (it takes a TCP connection, or its Migo Bridge is connected),
+`down` (refused, or its bridge is offline or disabled) or `cooling`. The web UI's composer has an
+"Engines" menu built from it (one dropdown per kind with two or more engines, "Router chosen"
+by default); the agent's media tools send the user's pick (`orca_core::engine_prefs`).
 **Images in the router (phase 4, 0.16.29):** `POST /v1/images/generations` and `/edits` are
 rendered by the router on the ComfyUI engines (the image API shim's logic), whenever a recipe
 and a ComfyUI engine are configured (else they go to an `openai-images` engine as before):

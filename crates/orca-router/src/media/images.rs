@@ -353,6 +353,18 @@ async fn acquire(
             .filter(|t| !place::is_cooled(t))
             .collect();
         let pool = if warm.is_empty() { left } else { warm };
+        // a preferred ComfyUI (x-abhoth-prefer) is waited for while it answers; once it fails
+        // (and cools) the others are tried as usual
+        let preferred: Vec<&Target> = pool
+            .iter()
+            .copied()
+            .filter(|t| super::prefer::is_preferred(t))
+            .collect();
+        let pool = if preferred.is_empty() {
+            pool
+        } else {
+            preferred
+        };
         let mut reachable = 0;
         for t in pool {
             let k = t.key();

@@ -10,11 +10,13 @@
 //! before the bridges, and to the next one when an engine does not answer (place.rs). Answers
 //! stream back; request bodies have a limit per route.
 
+pub mod choices;
 pub mod comfy;
 pub mod images;
 pub mod multipart;
 pub mod music;
 pub mod place;
+pub mod prefer;
 pub mod send;
 pub mod speech;
 pub mod stt;
@@ -22,6 +24,8 @@ pub mod wav;
 pub mod wyoming;
 pub mod wyoming_listen;
 
+#[cfg(test)]
+mod prefer_tests;
 #[cfg(test)]
 mod tests;
 
@@ -194,8 +198,36 @@ fn is_ws(req: &Request) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
-/// Handle a media request (before any body is read).
+/// Handle a media request (before any body is read), with its `x-abhoth-prefer` hint
+/// (prefer.rs) in scope and its outcome in `x-abhoth-preferred`.
 pub async fn handle(st: Arc<AppState>, ctx: RequestCtx, route: Route, req: Request) -> Response {
+    let raw = req
+        .headers()
+        .get(prefer::HEADER)
+        .map(|v| v.to_str().unwrap_or("\u{0}").to_string());
+    let hint = Arc::new(prefer::Hint::new(raw.as_deref()));
+    let mut r = prefer::HINT
+        .scope(hint.clone(), handle_hinted(st, ctx, route, req))
+        .await;
+    let h = r.headers();
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    let served = match (
+        get("x-abhoth-server"),
+        get("x-abhoth-card"),
+        get("x-abhoth-engine"),
+    ) {
+        (Some(s), Some(c), Some(e)) => Some((s, c, e)),
+        _ => None,
+    };
+    if let Some(o) = hint.outcome(served)
+        && let Ok(v) = axum::http::HeaderValue::from_str(&o)
+    {
+        r.headers_mut().insert(prefer::RESULT_HEADER, v);
+    }
+    r
+}
+
+async fn handle_hinted(st: Arc<AppState>, ctx: RequestCtx, route: Route, req: Request) -> Response {
     let started = ctx.started.unwrap_or_else(Instant::now);
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -380,6 +412,38 @@ fn log(
     );
     st.log.write(&Value::Object(rec));
     r
+}
+
+/// `GET /v1/abhoth/engines[?kind=]` (choices.rs): who may use the media API may list them.
+pub async fn engines(
+    st: &AppState,
+    path_q: &str,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+) -> Response {
+    let path = path_q.split('?').next().unwrap_or(path_q);
+    if let Some(r) = refusal(st, Route::Images, &Method::GET, path, headers, peer).await {
+        return r;
+    }
+    let Some(hub) = st.bridges.get().cloned() else {
+        return error(503, "the engine list needs the control plane");
+    };
+    let c = hub.config();
+    let kind = path_q.split_once('?').and_then(|(_, q)| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix("kind="))
+            .filter(|k| !k.is_empty())
+    });
+    let kinds = choices::kinds(kind);
+    let all = {
+        let cx = Cx {
+            http: client(),
+            hub: Some(&hub),
+            c: &c,
+        };
+        choices::list(&c, &kinds, &cx.bridge_priority())
+    };
+    crate::proxy::json_response(200, &choices::view(&c, &kinds, all).await)
 }
 
 /// `GET /v1/models?kind=<kind>|media`: the inventory's media models (recipes and whole models,
