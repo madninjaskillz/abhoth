@@ -418,7 +418,7 @@ impl Default for Briefing {
             avatar: String::new(),
             start: "06:00".into(),
             end: "11:00".into(),
-            prompt: "Good morning. Give a short spoken morning briefing from the context: today's weather, then the three AI news headlines. Under 40 seconds, no lists read out as lists.".into(),
+            prompt: "Good morning. Give a short spoken morning briefing from the context: today's weather, then the three AI news headlines. Say only what the context gives: no calendar, reminders or anything else. Under 40 seconds, no lists read out as lists.".into(),
             areas: Vec::new(),
             weather: "weather.forecast_home".into(),
             news_dir: String::new(),
