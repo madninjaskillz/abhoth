@@ -91,8 +91,8 @@ are disabled with a note.
 The app's window shows **the web UI host's own client** through a local proxy in the app
 (`mobile/src-tauri/src/proxy.rs`, axum on `127.0.0.1:<random port>`): every request goes to the
 hub with the device key added (and the hub's cookies, Origin and Referer removed), websockets
-and server-sent events included. So chat with the router's models, the shared sessions, media
-tools and Sothoth admin are the host's pages at phone width, always the host's version.
+and server-sent events included. The client is always the host's version; in the app it shows
+its **phone layout** (below).
 
 - **Gate:** a per-launch secret in an HttpOnly cookie (`/local/enter?t=…`); requests without it
   are refused, so other apps on the phone cannot use the proxy.
@@ -101,7 +101,44 @@ tools and Sothoth admin are the host's pages at phone width, always the host's v
   is kept in the app's private data folder (`device.json`). A key the hub refuses signs the app
   out; Sign out revokes it at the hub.
 - **Links** to other sites open in the system browser. **Updates:** the app checks the latest
-  GitHub release for an `.apk` newer than itself (`/local/update`) and offers it.
+  GitHub release for the signed `abhoth-<v>-android-arm64.apk` newer than itself
+  (`/local/update`): a prompt above the bottom bar once per start, and Check for updates in the
+  account sheet.
+- **Hub unreachable:** a page load the hub does not answer gets the proxy's offline page (it
+  tries again every 10 s, or signs out to pick another host); inside the app a banner says it
+  is reconnecting. **Key revoked:** the hub's "Not a valid API key" signs the app out and a page
+  load goes to the connect page.
+
+### 5.1 The phone layout (`client/src/features/mobile`)
+
+The client shows `MobileApp` instead of the desktop layout when `window.abhothApp` is set (the
+app's init script) or with `?mobile=1` in a browser (remembered; `?mobile=0` undoes it).
+
+- **Bottom bar:** Chat (a project's chat with its engine picker; the project picked at the
+  top), Shared (the shared sessions with their inline answers and approvals; a waiting badge),
+  Voice and Media (when a router is linked) and, for admins, Sothoth. Screens stay mounted once
+  shown; one that fails shows its error in place. Touch targets are 44 px or more.
+- **Back button:** tabs and overlays go through the history (`nav.ts`): back closes a viewer or
+  sheet, then returns to Chat, then leaves the app. `#shared/<key>` (a notification) opens Shared.
+- **System bars:** the Android side pads the webview by the status bar, the navigation bar, a
+  cutout and the keyboard (`AbhothBridge.kt`), on the app's dark background.
+- **Voice:** push to talk (hold, or tap to start and stop) in the chat's composer and on the
+  Voice screen, which talks to a router chat model and speaks the answer; **talk mode** listens
+  again after each answer, a pause ending each turn. The microphone gives 16 kHz mono WAV (what
+  the router's whisper takes); Android asks for the microphone on first use (`RECORD_AUDIO`).
+  Speech plays through the media output, so a Bluetooth headset or headphones get it.
+- **Media:** an image, music or a video from the router; each result is kept in the app's files
+  (`/local/media`, `mobile/src-tauri/src/media.rs`, newest 300) and opens fullscreen with Share
+  (Android's share sheet, through a FileProvider) and Save (the gallery: Pictures, Music or
+  Movies / Abhoth, Android 10+). No video engine yet shows as such.
+- **Sothoth:** Servers (the supervisor's Glance feed, when configured), Sothoth (the router's
+  state, cards and engines), Jobs (jobs, audit, leases) and Approvals (key requests).
+- **The router's API for the phone:** `/api/router/v1/*` on the hub (`router_user.rs`) passes a
+  short list of the router's routes (models, chat, speech, transcription, music, images, video)
+  with **the caller's own key**, for API-key callers only; the router checks the key with the hub
+  as for any app. POSTs are audited (`router.media`), never their content.
+- **Screens:** the Android workflow's `screens` input runs the app on the emulator against a
+  fixture hub (`synced.rs` `phone_fixture`) and keeps a screenshot of every screen.
 - **Build:** `mobile/` is its own Cargo workspace (Tauri stays out of the main lock); the
   `app` feature is the Tauri app, `--no-default-features` builds and tests the proxy alone. CI
   builds the APK on a GitHub-hosted runner (it has the Android SDK and NDK): `tauri android init`,

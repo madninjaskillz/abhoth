@@ -1067,6 +1067,11 @@ Sizes are rough (S < 1 day, M 1-3 days, L 3-7 days, XL > 1 week of agent time).
   - **Web UI:** the Shared sessions page (header button with a waiting badge, `#shared`).
   - **Phone** (`mobile/`, Tauri 2, its own workspace): the hub's own client through a local proxy
     that adds the device key; connect page, update check; APK built in `android.yml`.
+  - **Phone layout** (2026-11-29, `SESSION-SYNC.md` 5.1): bottom bar (Chat, Shared, Voice, Media,
+    Sothoth), back button through the history, system bars from the Android side; push to talk
+    and talk mode over the router's speech to text and text to speech; media kept on the phone,
+    fullscreen with share and save to the gallery; offline page and revoked-key sign-out; the
+    router's model and media API for key holders at `/api/router/v1` (`router_user.rs`).
   - **Notifications** (user decisions 2026-11-29, `SESSION-SYNC.md` 6): FCM HTTP v1 from the
     hub, data-only `{kind, id, session, title, device}` with generic titles; off until the
     service account's JSON is at `$ABHOTH_FCM_CREDENTIALS`; phones register with their device
