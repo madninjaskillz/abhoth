@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/misc";
 import { EndpointForm, LOCAL_ENGINES_KEY } from "./EndpointForm";
-import { API_LABELS, KIND_LABELS, addEngineTitle, foundOfKind, localEnginesApi, type EngineKind, type Found } from "./localEngines";
+import { API_LABELS, KIND_LABELS, addEngineTitle, foundOfKind, localEnginesApi, movingPortNote, type EngineKind, type Found } from "./localEngines";
 
 export type AddHow = "choose" | "store" | "unmanaged" | "detect";
 
@@ -69,7 +69,7 @@ export function AddEngineDialog({ how, onClose, onStore, kind }: { how: AddHow; 
         </DialogTitle>
         <DialogDescription>
           {step === "detect"
-            ? "Looked for well-known engines on this PC (LM Studio, Ollama, llama.cpp, ComfyUI, KoboldCpp, Whisper…) and your LLM server setting. Only asked them what they are: nothing was started or stopped."
+            ? "Looked for well-known engines on this PC (LM Studio, Ollama, llama.cpp, ComfyUI, KoboldCpp, Whisper…) on their usual ports and on any port an engine app listens on (found by its process), and your LLM server setting. Only asked them what they are: nothing was started or stopped."
             : step === "unmanaged"
               ? "Abhoth only sends it requests; it keeps running however you run it now."
               : kind
@@ -120,7 +120,7 @@ export function DetectList({ onUnmanaged, onStore, kind }: { onUnmanaged?: () =>
           <p>
             {hidden > 0 && kind
               ? `No ${(KIND_LABELS[kind] ?? kind).toLowerCase()} engine answered (${hidden} of other kinds did). Start yours and look again, add it by its URL, or install one from the engine store.`
-              : `Nothing answered on the usual ports (${(q.data?.checked ?? []).join(", ")}). Start your engine and look again, or add it by its URL.`}
+              : `Nothing answered on the usual ports or the ports engine apps listen on (${(q.data?.checked ?? []).join(", ")}). Start your engine and look again, or add it by its URL.`}
           </p>
           <div className="flex flex-wrap justify-center gap-2">
             <Button size="sm" variant="outline" onClick={() => q.refetch()} data-testid="detect-again">
@@ -142,12 +142,17 @@ export function DetectList({ onUnmanaged, onStore, kind }: { onUnmanaged?: () =>
       {found.map((f) => (
         <div key={f.id} className="flex flex-wrap items-center gap-2 rounded-md border p-2.5" data-testid="detect-found" data-id={f.id}>
           <Server className="size-4 text-muted-foreground" />
-          <span className="font-medium">{f.endpoint.title}</span>
+          <span className="font-medium" data-testid="detect-label">{f.label || f.endpoint.title}</span>
           <Badge variant="secondary">{KIND_LABELS[f.endpoint.kind] ?? f.endpoint.kind}</Badge>
           <span className="text-xs text-muted-foreground">{API_LABELS[f.endpoint.api] ?? f.endpoint.api}</span>
           {f.source === "setting" && <Badge variant="outline">from your LLM server setting</Badge>}
           <span className="w-full font-mono text-xs text-muted-foreground sm:w-auto">{f.endpoint.url}</span>
           {f.seenModels.length > 0 && <span className="w-full truncate text-xs text-muted-foreground">{f.seenModels.slice(0, 6).join(", ")}{f.seenModels.length > 6 ? "…" : ""}</span>}
+          {movingPortNote(f) && (
+            <span className="w-full text-xs text-amber-600 dark:text-amber-400" data-testid="detect-port-may-move">
+              {movingPortNote(f)}
+            </span>
+          )}
           <span className="ml-auto">
             {added[f.id] ? (
               <Badge variant="success">

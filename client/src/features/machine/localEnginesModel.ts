@@ -25,6 +25,8 @@ export interface Endpoint {
   models: string[];
   timeoutSeconds?: number | null;
   uncensoredModel?: string | null;
+  /** Found by Detect: its process, so "Find again" follows it to a new port. */
+  findBy?: { process: string; needle?: string | null; path: string; needs?: string | null } | null;
 }
 
 export interface EndpointView extends Endpoint {
@@ -60,7 +62,25 @@ export interface LocalEngines {
 }
 
 /** An engine found running on this PC (or in the LLM server setting), ready to add. */
-export interface Found { id: string; endpoint: Endpoint; seenModels: string[]; source: "probe" | "setting" }
+export interface Found {
+  id: string;
+  endpoint: Endpoint;
+  seenModels: string[];
+  source: "probe" | "setting";
+  /** "ComfyUI (Comfy Desktop) on port 7791". */
+  label?: string;
+  /** The process listening there. */
+  process?: string | null;
+  /** On a port the app picked: it may change when the app restarts. */
+  portMayMove?: boolean;
+}
+
+/** The line under a find whose app picked its port. */
+export function movingPortNote(f: Found): string | null {
+  if (!f.portMayMove) return null;
+  const who = f.process ? ` (${f.process})` : "";
+  return `The app picked this port, so it may change when the app restarts. Abhoth remembers the process${who}: Find again on its row follows it to the new port.`;
+}
 
 export interface CheckResult { ok: boolean; models?: string[]; status?: number; error?: string }
 

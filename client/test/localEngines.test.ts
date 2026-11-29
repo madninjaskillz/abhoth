@@ -1,7 +1,7 @@
 // Local Engines' model (LOCAL-ENGINES.md, D156): ids, models, local URLs and tool choices.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CLOUD_PRESETS, KIND_LABELS, addEngineTitle, foundOfKind, idFrom, isLocalUrl, parseModels, sothothLine, toolChoices, type Found, type LocalEngines } from "../src/features/machine/localEnginesModel.ts";
+import { CLOUD_PRESETS, KIND_LABELS, addEngineTitle, foundOfKind, movingPortNote, idFrom, isLocalUrl, parseModels, sothothLine, toolChoices, type Found, type LocalEngines } from "../src/features/machine/localEnginesModel.ts";
 
 test("ids are made from names as the server makes them", () => {
   assert.equal(idFrom("LM Studio", new Set()), "lm-studio");
@@ -68,4 +68,13 @@ test("Add engine for a kind: its title, and Detect shows that kind's finds", () 
   assert.deepEqual(foundOfKind(found, "tts"), { shown: [found[1]], hidden: 2 });
   assert.deepEqual(foundOfKind(found, "video"), { shown: [], hidden: 3 });
   assert.deepEqual(foundOfKind(found, null), { shown: found, hidden: 0 });
+});
+
+test("a find on a port its app picked says it may move, and how to follow it", () => {
+  const f = { id: "comfyui", endpoint: {} as Found["endpoint"], seenModels: [], source: "probe" as const, label: "ComfyUI (Comfy Desktop) on port 7791", process: "python.exe", portMayMove: true };
+  const note = movingPortNote(f) ?? "";
+  assert.match(note, /may change when the app restarts/);
+  assert.match(note, /\(python\.exe\)/);
+  assert.match(note, /Find again/);
+  assert.equal(movingPortNote({ ...f, portMayMove: false }), null);
 });

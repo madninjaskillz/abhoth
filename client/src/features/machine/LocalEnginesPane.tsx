@@ -2,7 +2,7 @@
 // (This Machine's inventory) or not (a kind, a name and a URL), and the Cloud providers.
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Cloud, Cpu, Pencil, Plus, Radar, Server, Trash2 } from "lucide-react";
+import { Cloud, Cpu, Pencil, Plus, Radar, Search, Server, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/misc";
@@ -202,6 +202,13 @@ function EndpointRow({ e, le, onEdit }: { e: EndpointView; le: LocalEngines; onE
   const qc = useQueryClient();
   const [confirm, setConfirm] = useState(false);
   const remove = useMutation({ mutationFn: () => localEnginesApi.remove(e.id), onSettled: () => qc.invalidateQueries({ queryKey: QK }) });
+  const [findNote, setFindNote] = useState("");
+  const find = useMutation({
+    mutationFn: () => localEnginesApi.find(e.id),
+    onSuccess: (r) => setFindNote(r.ok ? (r.moved ? `Found it on port ${r.port}: saved.` : "Still on the same port.") : (r.error ?? "Not found.")),
+    onError: (err) => setFindNote((err as Error).message),
+    onSettled: () => qc.invalidateQueries({ queryKey: QK }),
+  });
   const tool = le.tools[e.kind];
   const relayed = !isLocalUrl(e.url);
   return (
@@ -212,6 +219,11 @@ function EndpointRow({ e, le, onEdit }: { e: EndpointView; le: LocalEngines; onE
         <span className="text-xs text-muted-foreground">{API_LABELS[e.api] ?? e.api}</span>
         {e.keySet && <Badge variant="outline">key set</Badge>}
         <span className="ml-auto flex gap-1">
+          {e.findBy && (
+            <Button size="sm" variant="ghost" onClick={() => find.mutate()} disabled={find.isPending} title={`Look for ${e.findBy.process} on whatever port it listens on now`} data-testid="le-find-again">
+              <Search /> Find again
+            </Button>
+          )}
           <Button size="icon-sm" variant="ghost" aria-label={`Edit ${e.title}`} onClick={onEdit} data-testid="le-edit">
             <Pencil />
           </Button>
@@ -221,6 +233,11 @@ function EndpointRow({ e, le, onEdit }: { e: EndpointView; le: LocalEngines; onE
         </span>
       </div>
       <div className="mt-1 break-all font-mono text-xs text-muted-foreground">{e.url}</div>
+      {findNote && (
+        <div className="mt-1 text-xs text-muted-foreground" data-testid="le-find-note">
+          {findNote}
+        </div>
+      )}
       <div className="mt-1 text-xs text-muted-foreground">{e.models.length ? e.models.join(", ") : "Engine default"}</div>
       <div className="mt-2 flex flex-wrap gap-4">
         {e.group !== "cloud" && (
