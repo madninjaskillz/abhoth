@@ -311,9 +311,20 @@ WebSocket):
    (`audio-start`, PCM, `audio-end`, then `turn` with its timings). `stream.turn` in the audit
    holds timings only.
 
-**Rollback:** flash the stock firmware back by OTA. The stock build is kept ready, along with
-the exact commands; see the report for each flash. Before that, turning the Avatar mode switch
-off returns the device to stock behaviour without flashing anything.
+**Installing from the HA ESPHome add-on** (how the Den device is managed):
+
+1. Keep the device's own config as it is: its `api: encryption: key:`, its `wifi` `!secret`
+   names and its name.
+2. Paste `firmware/voice-pe/avatar-addon-snippet.yaml` at the end of the config. The snippet
+   pulls `avatar_stream` from this repo, pinned to one commit.
+3. Add `avatar_stream_url` (the avatar's stream URL with its key) to the add-on's Secrets.
+4. Install it wirelessly.
+
+The Avatar mode switch comes up off.
+
+**Rollback:** turn the Avatar mode switch off; nothing is flashed, and the device is back to
+stock behaviour. Otherwise delete the pasted block in the add-on and install again, which
+rebuilds the previous config. The stock 26.9.0 OTA image is kept too.
 
 ## 11. Open questions
 
@@ -396,3 +407,19 @@ once the hookup is made.
 - **Morning briefing** (`briefing`): runs once a day, the first time someone walks into a room
   with a speaker between `start` and `end` (local `timeZone`).
 - **Defaults:** every rule and the briefing are off and in dry run until changed.
+- **The briefing's facts:** the briefing is given two things.
+  - The weather now and today's forecast (`briefing.weather`; `weather.get_forecasts`, which
+    reads only).
+  - The first three stories of today's news pipeline script (`briefing.newsDir`,
+    `<dir>/<YYYY-MM-DD>/script.json`).
+  - `POST /admin/api/avatars/briefing` runs it once, as a dry run unless `dryRun` is false.
+
+## 14. Kokoro for HA's pipeline (a Wyoming port made by Sothoth)
+
+`--wyoming speech=ADDR@MODEL@VOICES` (`crates/orca-router/src/media/wyoming_speech.rs`) is a
+Wyoming TTS service whose voices are made by the router's own `/v1/audio/speech` with MODEL
+(Kokoro).
+
+- It supports streaming synthesis: each sentence is spoken as soon as it is complete, so HA's
+  streamed agent replies start playing on the first sentence.
+- The Den Avatar pipeline uses it, through a Wyoming entry in HA for the router's port.

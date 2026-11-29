@@ -1,0 +1,80 @@
+# Paste this at the end of the device's existing config in the ESPHome add-on (after its
+# api/wifi blocks, which stay as they are, with their own encryption key and !secret names).
+# It adds the avatar thin client (docs/design/AVATARS.md 10). The "Avatar mode" switch is off
+# after the install, so the device behaves exactly as before until it is turned on.
+# Needs one new secret in the add-on's secrets.yaml: avatar_stream_url.
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/madninjaskillz/abhoth
+      ref: ec800a8485abf057ba6bff6b8edf4736a86adf64
+      path: firmware/voice-pe/components
+    components: [avatar_stream]
+    refresh: 0s
+
+avatar_stream:
+  id: avatar
+  url: !secret avatar_stream_url
+  microphone:
+    microphone: i2s_mics
+    channels: 0
+  speaker: announcement_resampling_speaker
+  on_state:
+    - lambda: |-
+        // the server's state on the stock LED animations
+        if (x == "listening") id(voice_assistant_phase) = ${voice_assist_listening_for_command_phase_id};
+        else if (x == "thinking") id(voice_assistant_phase) = ${voice_assist_thinking_phase_id};
+        else if (x == "speaking") id(voice_assistant_phase) = ${voice_assist_replying_phase_id};
+        else if (x == "followup") id(voice_assistant_phase) = ${voice_assist_waiting_for_command_phase_id};
+        else if (x == "offline") id(voice_assistant_phase) = ${voice_assist_not_ready_phase_id};
+        else id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+    - script.execute: control_leds
+  on_connected:
+    - lambda: id(avatar).set_muted(id(hardware_mute_switch).state || id(i2s_mics).get_mute_state());
+  on_disconnected:
+    - script.execute: control_leds
+
+switch:
+  - platform: template
+    id: avatar_mode
+    name: Avatar mode
+    icon: "mdi:account-voice"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - voice_assistant.stop:
+      - micro_wake_word.stop:
+      - lambda: id(avatar).set_enabled(true);
+    on_turn_off:
+      - lambda: id(avatar).set_enabled(false);
+      - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+      - micro_wake_word.start:
+      - script.execute: control_leds
+  - id: !extend master_mute_switch
+    on_turn_on:
+      - lambda: id(avatar).set_muted(true);
+    on_turn_off:
+      - lambda: id(avatar).set_muted(id(hardware_mute_switch).state);
+
+binary_sensor:
+  - id: !extend hardware_mute_switch
+    on_press:
+      - lambda: id(avatar).set_muted(true);
+    on_release:
+      - lambda: id(avatar).set_muted(id(i2s_mics).get_mute_state());
+  - id: !extend center_button
+    on_press:
+      # a press while the avatar speaks stops it (barge-in by hand)
+      - lambda: if (id(avatar).is_enabled() && id(avatar).is_playing()) id(avatar).stop_reply();
+
+interval:
+  # the stock config restarts the wake word when HA reconnects; in avatar mode it stays off
+  - interval: 2s
+    then:
+      - if:
+          condition:
+            lambda: return id(avatar_mode).state && id(mww).is_running();
+          then:
+            - micro_wake_word.stop:

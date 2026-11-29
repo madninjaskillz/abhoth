@@ -14,7 +14,9 @@ packages:
   voice_pe: github://esphome/home-assistant-voice-pe/home-assistant-voice.yaml@c16a4d010f39b06e6b14ef9aea85e2f5f280e20a
 
 esphome:
-  # the name the device has now in HA (the MAC suffix keeps it home-assistant-voice-092508)
+  # the Den device's name in the add-on (no MAC suffix)
+  name: home-assistant-voice-den
+  name_add_mac_suffix: false
   friendly_name: Den Home Assistant Voice
   project:
     name: abhoth.avatar-voice-pe
