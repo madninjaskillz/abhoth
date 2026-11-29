@@ -59,8 +59,8 @@ export function ToolsPane() {
   return (
     <div className="space-y-5 p-4 text-sm" data-testid="tools-pane">
       <p className="text-xs text-muted-foreground">
-        Each model uses a <b>tool set</b>: Off (the model never sees the tool), Ask (you approve each call) or Always allow, for every tool. A project can use another set (<code>project.toolSet</code> in its
-        settings). Tool settings below apply in every set.
+        Each model uses a <b>tool set</b>: Off (the model never sees the tool), Ask (you approve each call) or Always allow, for every tool. A project can use another set
+        (below, or in This project). Tool settings below apply in every set.
       </p>
       {error && (
         <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive" data-testid="tools-error">
@@ -244,7 +244,7 @@ function ModelsOfSet({ doc, set, run }: { doc: ToolsDoc; set: ToolSet; run: (f: 
   );
 }
 
-/** Projects that override their tool set with this one (`project.toolSet`). */
+/** Projects that override their tool set with this one (the This project `toolSet` override). */
 function ProjectsOfSet({ doc, set, run }: { doc: ToolsDoc; set: ToolSet; run: (f: () => Promise<unknown>) => void }) {
   const [pick, setPick] = useState("");
   const using = doc.projects.filter((p) => p.set?.toLowerCase() === set.name.toLowerCase());
