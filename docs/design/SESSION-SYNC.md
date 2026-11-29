@@ -108,11 +108,53 @@ tools and Sothoth admin are the host's pages at phone width, always the host's v
   cleartext allowed (the window loads `http://127.0.0.1`; home hubs are often plain HTTP), then
   `tauri android build --apk`.
 
-## Not yet (needs the user)
+## 6. Notifications (FCM) and machine changes
 
-- **Notifications (FCM):** agent questions, tool approvals, Migo Bridge config approvals and
-  key requests notify the phone with an id and a short title only (`/api/synced/pending` already
-  has that shape); the phone fetches the rest. Needs a Firebase project, `google-services.json`
-  and the server credentials as CI secrets.
-- **A signed APK** in each release: needs the signing keystore (kept outside the repo, its
-  password and the keystore in GitHub Actions secrets).
+**Push** (`orca-webui` `push.rs`): Firebase Cloud Messaging, HTTP v1, with a service account
+(RS256 JWT signed with rustls' aws-lc provider, no extra crates). **Off** unless the JSON exists
+at `$ABHOTH_FCM_CREDENTIALS` (checked again every minute, so it lights up without a restart;
+`GET /api/push/status` says `enabled` and any problem with the file).
+
+- The phone registers its FCM token with its device key: `POST /api/push/register {token,
+  platform}` (a browser session or the launch token is refused), `DELETE` to stop. Kept in
+  `<state>/push.json` (0600) by key: a revoked key's phone is skipped and forgotten; at most 20
+  per user; a token FCM says is gone is dropped.
+- What is sent is FCM **data** only: `{kind, id, session, title, device}` with a generic title
+  ("A question is waiting", "An approval is waiting", "A config change is waiting", "A client
+  asks for a key"), never the question, the tool, the change or the session's title. Each item
+  once per user until it is resolved.
+- Kinds and who hears: `question` and `permission` (a synced session's: its owner),
+  `config` (a Migo Bridge change waiting on the owner's desktop), `keyRequest` (a client asks
+  Sothoth for a key: every admin).
+
+**Machine changes:** the desktop's link also reports its machine's remote changes waiting for
+approval (`machine {pending: [{id, title}]}`, looked at every 5 s), which join the user's
+pending items (kind `config`, `session` = the device id); `POST
+/api/synced/devices/{device}/config/{id} {approve}` relays the decision (`request {kind:
+"config", id, approve}`, empty `sid`) to the desktop's own machine handler
+(`/api/machine/pending/{id}`), audited (`synced.config`, `sync.relayed`).
+
+**Android side** (`mobile/android/`): `patch.py` adds the FCM service, the notification actions
+and the start-up call (channel, the Android 13 permission, the token) to the generated project.
+The notification's actions answer the hub directly with the device key (Allow / Deny,
+Answer with a reply box, Approve / Reject, key requests Approve / Deny). The token reaches the
+Rust side through `files/fcm-token`, which registers it at the hub
+(`proxy.rs` `push_loop`); `files/abhoth-device-dir` tells the Kotlin side where `device.json`
+is. CI uses the project's `google-services.json` from the `GOOGLE_SERVICES_JSON` secret
+(base64), or a placeholder that builds the same code and never receives.
+
+**Release APK:** each `abhoth-v*` tag builds the release APK (arm64), signs it with the release
+key (GitHub secrets `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_PASSWORD`,
+`ANDROID_KEY_ALIAS`; RSA 4096, alias `abhoth`; the offline backup is the owner's) and attaches
+it to the release as `abhoth-<version>-android-arm64.apk`, which the app's update check
+prefers.
+
+**Turning notifications on (once):** the Firebase project's `google-services.json` as the
+`GOOGLE_SERVICES_JSON` secret (base64) for the APK; its service account's JSON on the web UI host
+(DeepThought: `/mnt/Storage/ai/orca/secrets/firebase/service-account.json`, 0600, owner 568,
+mounted read-only with `ABHOTH_FCM_CREDENTIALS` pointing at it).
+
+## Not yet
+
+- Notifications go live when the Firebase project's files arrive (section 6, "Turning
+  notifications on").

@@ -1067,4 +1067,9 @@ Sizes are rough (S < 1 day, M 1-3 days, L 3-7 days, XL > 1 week of agent time).
   - **Web UI:** the Shared sessions page (header button with a waiting badge, `#shared`).
   - **Phone** (`mobile/`, Tauri 2, its own workspace): the hub's own client through a local proxy
     that adds the device key; connect page, update check; APK built in `android.yml`.
-    Notifications (FCM) and a signed APK wait for the user's Firebase project and signing key.
+  - **Notifications** (user decisions 2026-11-29, `SESSION-SYNC.md` 6): FCM HTTP v1 from the
+    hub, data-only `{kind, id, session, title, device}` with generic titles; off until the
+    service account's JSON is at `$ABHOTH_FCM_CREDENTIALS`; phones register with their device
+    key; Migo Bridge changes waiting on a desktop join the pending items (kind `config`) and are
+    approved from the phone; key requests notify admins. A signed release APK (the user's
+    release key, in GitHub secrets) on every release.
