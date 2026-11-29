@@ -420,10 +420,16 @@ mod imp {
             if ports.is_empty() {
                 continue;
             }
-            let name = std::fs::read_to_string(p.path().join("comm"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            // the executable's file name (`comm` is cut at 15 characters), else `comm`
+            let name = std::fs::read_link(p.path().join("exe"))
+                .ok()
+                .and_then(|x| x.file_name().map(|n| n.to_string_lossy().to_string()))
+                .unwrap_or_else(|| {
+                    std::fs::read_to_string(p.path().join("comm"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string()
+                });
             let cmdline = std::fs::read(p.path().join("cmdline"))
                 .map(|b| {
                     String::from_utf8_lossy(&b)
