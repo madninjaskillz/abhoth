@@ -1,0 +1,517 @@
+//! End to end: Nyarlathotep against the fake Home Assistant (a real WebSocket) and the fake
+//! Sothoth (streamed chat with tool calls, TTS, STT), through the HTTP handlers HA and the
+//! admin page use.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderValue, Method};
+use orca_avatars::Nyarlathotep;
+use orca_avatars::fake::{FakeHa, FakeSothoth, HA_TOKEN};
+use orca_avatars::http;
+use orca_avatars::model::{Avatar, Camera, Settings};
+use serde_json::{Value, json};
+
+struct World {
+    n: Arc<Nyarlathotep>,
+    ha: Arc<FakeHa>,
+    llm: Arc<FakeSothoth>,
+    key: String,
+    _dir: tempfile::TempDir,
+}
+
+async fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let ha = FakeHa::house();
+    let ha_url = ha.serve().await;
+    let llm = Arc::new(FakeSothoth::default());
+    let llm_url = llm.serve().await;
+    std::fs::write(dir.path().join("ha-token"), HA_TOKEN).unwrap();
+    std::fs::write(dir.path().join("sothoth-key"), "svc-test-key\n").unwrap();
+    let n = Nyarlathotep::open(Some(&dir.path().join("avatars")), &llm_url).unwrap();
+    n.store
+        .set_settings(Settings {
+            ha_url: ha_url.clone(),
+            ha_token_file: dir.path().join("ha-token").display().to_string(),
+            ha_env_file: String::new(),
+            sothoth_key_file: dir.path().join("sothoth-key").display().to_string(),
+            public_url: "http://router.test:8010".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    n.apply_settings();
+    let (_, key) = n
+        .store
+        .create(Avatar {
+            id: "den".into(),
+            name: "Den".into(),
+            area: "den".into(),
+            camera: Camera {
+                kind: "ha".into(),
+                entity: "camera.den_camera".into(),
+                url: String::new(),
+            },
+            brain: orca_avatars::model::Brain {
+                model: "fast".into(),
+                big_model: "big".into(),
+                filler: "Let me think.".into(),
+                ..Default::default()
+            },
+            audio: orca_avatars::model::AudioSource {
+                kind: "ha_assist".into(),
+                satellite: "assist_satellite.den_voice".into(),
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    for _ in 0..100 {
+        if n.ha().view().connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        n.ha().view().connected,
+        "the fake HA connects: {:?}",
+        n.ha().view().error
+    );
+    World {
+        n,
+        ha,
+        llm,
+        key,
+        _dir: dir,
+    }
+}
+
+fn auth(key: &str) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {key}")).unwrap(),
+    );
+    h
+}
+
+async fn body(r: axum::response::Response) -> (u16, String) {
+    let s = r.status().as_u16();
+    let b = axum::body::to_bytes(r.into_body(), 10 << 20).await.unwrap();
+    (s, String::from_utf8_lossy(&b).into_owned())
+}
+
+async fn converse(w: &World, text: &str, conv: &str) -> Value {
+    let r = http::public(
+        &w.n,
+        &Method::POST,
+        "/avatars/den/converse",
+        &auth(&w.key),
+        Bytes::from(json!({"text": text, "conversationId": conv}).to_string()),
+        "test",
+    )
+    .await;
+    let (s, b) = body(r).await;
+    assert_eq!(s, 200, "{b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+#[tokio::test]
+async fn fast_path_turns_on_the_room_lights_without_a_model() {
+    let w = world().await;
+    let v = converse(&w, "Turn on the lights", "c1").await;
+    assert_eq!(v["timings"]["path"], "fast", "{v}");
+    assert!(v["text"].as_str().unwrap().contains("lights on"), "{v}");
+    let calls = w.ha.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["service"], "turn_on");
+    let ids = calls[0]["target"]["entity_id"].as_array().unwrap();
+    assert_eq!(ids.len(), 2, "both den lights, not the kitchen's");
+    assert!(w.llm.chats.lock().unwrap().is_empty(), "no model call");
+    // the cache follows HA's state_changed events
+    for _ in 0..50 {
+        if w.n.ha().view().entities["light.den_lamp"].state == "on" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(w.n.ha().view().entities["light.den_lamp"].state, "on");
+    // a timer by the fast path
+    let v = converse(&w, "set a timer for 10 minutes", "c1").await;
+    assert_eq!(v["text"], "Timer set for 10 minutes.");
+    assert_eq!(w.n.timers_of("den").len(), 1);
+    let v = converse(&w, "cancel the timer", "c1").await;
+    assert_eq!(v["text"], "Timer cancelled.");
+}
+
+#[tokio::test]
+async fn the_model_answers_through_sothoth_with_the_key() {
+    let w = world().await;
+    let v = converse(&w, "hello there", "c2").await;
+    assert_eq!(v["timings"]["path"], "model");
+    assert!(
+        v["text"].as_str().unwrap().starts_with("Hello from fast."),
+        "{v}"
+    );
+    assert!(v["timings"]["firstTextMs"].as_u64().is_some());
+    let chats = w.llm.chats.lock().unwrap().clone();
+    assert_eq!(chats[0]["model"], "fast");
+    assert_eq!(chats[0]["stream"], true);
+    assert_eq!(chats[0]["chat_template_kwargs"]["enable_thinking"], false);
+    let sys = chats[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys.contains("Den lamp") && sys.contains("20.5"),
+        "the room's cached state is in the prompt"
+    );
+    assert_eq!(
+        w.llm.keys.lock().unwrap()[0].as_deref(),
+        Some("Bearer svc-test-key")
+    );
+    // the conversation remembers the turn
+    converse(&w, "and again", "c2").await;
+    let chats = w.llm.chats.lock().unwrap().clone();
+    let m = chats[1]["messages"].as_array().unwrap();
+    assert_eq!(m[1]["content"], "hello there");
+}
+
+#[tokio::test]
+async fn locks_ask_first_and_other_rooms_are_read_only() {
+    let w = world().await;
+    let v = converse(&w, "unlock the door", "c3").await;
+    assert_eq!(v["timings"]["path"], "ask", "{v}");
+    assert!(v["text"].as_str().unwrap().contains("Den door?"), "{v}");
+    assert!(w.ha.calls().is_empty(), "nothing unlocked yet");
+    let v = converse(&w, "yes please", "c3").await;
+    assert_eq!(v["timings"]["path"], "confirm");
+    let calls = w.ha.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        (calls[0]["domain"].as_str(), calls[0]["service"].as_str()),
+        (Some("lock"), Some("unlock"))
+    );
+    // a no is a no
+    converse(&w, "unlock the door", "c3").await;
+    let v = converse(&w, "no", "c3").await;
+    assert_eq!(v["text"], "Okay, I won't.");
+    assert_eq!(w.ha.calls().len(), 1);
+    // the kitchen light is another room's: the model's call is refused
+    let v = converse(&w, "turn off the kitchen light", "c3").await;
+    assert_eq!(v["tools"][0]["name"], "ha_control");
+    assert!(
+        v["tools"][0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("in the Kitchen"),
+        "{v}"
+    );
+    assert_eq!(w.ha.calls().len(), 1, "no call to another room");
+    // reading another room is fine
+    let r = orca_avatars::tools::run(
+        &w.n,
+        &w.n.store.get("den").unwrap(),
+        &w.n.store.settings().find_set("Avatar"),
+        "ha_state",
+        &json!({"room": "kitchen"}),
+    )
+    .await;
+    assert!(matches!(r, orca_avatars::tools::Outcome::Result(t) if t.contains("Kitchen light")));
+}
+
+#[tokio::test]
+async fn trigger_looks_through_the_camera_and_speaks_on_the_satellite() {
+    let w = world().await;
+    let r = http::public(
+        &w.n,
+        &Method::POST,
+        "/avatars/den/trigger",
+        &auth(&w.key),
+        Bytes::from(json!({"prompt": "The doorbell was pressed. Tell them who is there.", "context": {"camera": "front"}}).to_string()),
+        "ha",
+    )
+    .await;
+    let (s, b) = body(r).await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(v["text"].as_str().unwrap().contains("parcel"), "{v}");
+    assert_eq!(v["spoken"], true);
+    assert_eq!(v["timings"]["source"], "trigger");
+    let chats = w.llm.chats.lock().unwrap().clone();
+    assert!(
+        chats.iter().any(|c| c["model"] == "vision-model"),
+        "the frame went to the vision model"
+    );
+    let calls = w.ha.calls();
+    let ann = calls
+        .iter()
+        .find(|c| c["service"] == "announce")
+        .expect("announced");
+    assert_eq!(ann["target"]["entity_id"], "assist_satellite.den_voice");
+    let url = ann["service_data"]["media_id"].as_str().unwrap();
+    assert!(url.starts_with("http://router.test:8010/avatars/den/clips/"));
+    // HA fetches the clip without a key (the token is in the URL)
+    let path = url.trim_start_matches("http://router.test:8010");
+    let (s, wav) = body(
+        http::public(
+            &w.n,
+            &Method::GET,
+            path,
+            &HeaderMap::new(),
+            Bytes::new(),
+            "ha",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(wav.starts_with("RIFF"));
+    let audit = w.n.store.audit_rows(Some("den"), 50);
+    assert!(audit.iter().any(|r| r["action"] == "look"));
+    assert!(audit.iter().any(|r| r["action"] == "trigger"));
+}
+
+#[tokio::test]
+async fn escalation_says_the_filler_then_the_big_model_answers() {
+    let w = world().await;
+    let v = converse(&w, "this one is hard", "c5").await;
+    let t = v["text"].as_str().unwrap();
+    assert!(t.starts_with("Let me think."), "{t}");
+    assert!(t.contains("Hello from big."), "{t}");
+    assert_eq!(v["timings"]["models"], json!(["fast", "big"]));
+}
+
+#[tokio::test]
+async fn keys_are_checked() {
+    let w = world().await;
+    for h in [HeaderMap::new(), auth("nya_wrong")] {
+        let r = http::public(
+            &w.n,
+            &Method::POST,
+            "/avatars/den/converse",
+            &h,
+            Bytes::from("{}"),
+            "x",
+        )
+        .await;
+        assert_eq!(r.status().as_u16(), 401);
+    }
+    let r = http::public(
+        &w.n,
+        &Method::GET,
+        "/avatars/den/ollama/nya_wrong/api/tags",
+        &HeaderMap::new(),
+        Bytes::new(),
+        "x",
+    )
+    .await;
+    assert_eq!(r.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn ollama_shim_streams_like_ollama() {
+    let w = world().await;
+    let base = format!("/avatars/den/ollama/{}", w.key);
+    let (s, b) = body(
+        http::public(
+            &w.n,
+            &Method::GET,
+            &format!("{base}/api/tags"),
+            &HeaderMap::new(),
+            Bytes::new(),
+            "ha",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["models"][0]["model"], "den");
+    let req = json!({"model": "den", "stream": true, "messages": [
+        {"role": "system", "content": "HA's own prompt"},
+        {"role": "user", "content": "hello"}]});
+    let (s, b) = body(
+        http::public(
+            &w.n,
+            &Method::POST,
+            &format!("{base}/api/chat"),
+            &HeaderMap::new(),
+            Bytes::from(req.to_string()),
+            "ha",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let lines: Vec<Value> = b
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(lines.len() > 3);
+    let text: String = lines
+        .iter()
+        .filter_map(|l| l["message"]["content"].as_str())
+        .collect();
+    assert!(text.starts_with("Hello from fast."), "{text}");
+    assert_eq!(lines.last().unwrap()["done"], true);
+    assert!(lines[..lines.len() - 1].iter().all(|l| l["done"] == false));
+    // the fast path through the shim too
+    let req = json!({"model": "den", "messages": [{"role": "user", "content": "lights off"}], "stream": false});
+    let (_, b) = body(
+        http::public(
+            &w.n,
+            &Method::POST,
+            &format!("{base}/api/chat"),
+            &HeaderMap::new(),
+            Bytes::from(req.to_string()),
+            "ha",
+        )
+        .await,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["message"]["content"], "Den lights off.");
+}
+
+#[tokio::test]
+async fn openai_shim_streams_chunks() {
+    let w = world().await;
+    let req =
+        json!({"model": "den", "stream": true, "messages": [{"role": "user", "content": "hello"}]});
+    let (s, b) = body(
+        http::public(
+            &w.n,
+            &Method::POST,
+            "/avatars/den/v1/chat/completions",
+            &auth(&w.key),
+            Bytes::from(req.to_string()),
+            "x",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(
+        b.contains("chat.completion.chunk") && b.trim_end().ends_with("data: [DONE]"),
+        "{b}"
+    );
+}
+
+#[tokio::test]
+async fn admin_test_box_streams_transcript_tools_audio_and_timings() {
+    let w = world().await;
+    let r = http::admin(
+        &w.n,
+        &Method::POST,
+        "/admin/api/avatars/den/test",
+        None,
+        Bytes::from(
+            json!({"text": "turn on the lights", "asSpeech": true, "speak": true}).to_string(),
+        ),
+        "admin",
+    )
+    .await;
+    let (s, b) = body(r).await;
+    assert_eq!(s, 200);
+    let events: Vec<Value> = b
+        .split("\n\n")
+        .filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")))
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds[0], "transcript", "{kinds:?}");
+    assert!(kinds.contains(&"audio"), "{kinds:?}");
+    let done = events.last().unwrap();
+    assert_eq!(done["type"], "done");
+    let t = &done["timings"];
+    assert!(
+        t["sttMs"].as_u64().is_some() && t["firstAudioMs"].as_u64().is_some(),
+        "{t}"
+    );
+    assert!(t["firstAudioMs"].as_u64() >= t["firstSentenceMs"].as_u64());
+    // admin CRUD and pickers
+    let (_, b) = body(
+        http::admin(
+            &w.n,
+            &Method::GET,
+            "/admin/api/avatars/ha",
+            None,
+            Bytes::new(),
+            "admin",
+        )
+        .await,
+    )
+    .await;
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["areas"].as_array().unwrap().len(), 3);
+    let den = v["detected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["area"] == "den")
+        .unwrap()
+        .clone();
+    assert_eq!(den["video"]["id"], "media_player.den_tv");
+    let (s, b) = body(
+        http::admin(
+            &w.n,
+            &Method::POST,
+            "/admin/api/avatars",
+            None,
+            Bytes::from(json!({"name": "Kitchen", "area": "kitchen"}).to_string()),
+            "admin",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["avatar"]["id"], "kitchen");
+    assert!(v["key"].as_str().unwrap().starts_with("nya_"));
+    assert!(v["avatar"].get("keyHash").is_none());
+    let (_, b) = body(
+        http::admin(
+            &w.n,
+            &Method::GET,
+            "/admin/api/avatars",
+            None,
+            Bytes::new(),
+            "admin",
+        )
+        .await,
+    )
+    .await;
+    assert!(!b.contains("keyHash") && !b.contains(HA_TOKEN));
+    let (s, _) = body(
+        http::admin(
+            &w.n,
+            &Method::DELETE,
+            "/admin/api/avatars/kitchen",
+            None,
+            Bytes::new(),
+            "admin",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200);
+}
+
+#[tokio::test]
+async fn media_goes_to_the_rooms_tv_and_other_rooms_ask() {
+    let w = world().await;
+    let v = converse(&w, "play some jazz", "c9").await;
+    assert_eq!(v["tools"][0]["name"], "media_play");
+    let calls = w.ha.calls();
+    assert_eq!(calls[0]["service"], "play_media");
+    assert_eq!(
+        calls[0]["target"]["entity_id"], "media_player.den_tv",
+        "the den has no speaker; music goes to its TV"
+    );
+    let r = orca_avatars::tools::run(
+        &w.n,
+        &w.n.store.get("den").unwrap(),
+        &w.n.store.settings().find_set("Avatar"),
+        "media_play",
+        &json!({"kind": "music", "query": "jazz", "room": "kitchen"}),
+    )
+    .await;
+    assert!(matches!(r, orca_avatars::tools::Outcome::Ask(q) if q.contains("Kitchen")));
+}

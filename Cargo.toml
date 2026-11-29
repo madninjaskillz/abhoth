@@ -28,6 +28,7 @@ members = [
     "crates/orca-calendar",
     "crates/orca-alerts",
     "crates/orca-homeassistant",
+    "crates/orca-avatars",
     "crates/orca-supervisor",
     "crates/orca-engines",
     "crates/orca-bridge",
@@ -70,6 +71,7 @@ orca-calendar = { path = "crates/orca-calendar" }
 orca-alerts = { path = "crates/orca-alerts" }
 orca-hostd = { path = "crates/orca-hostd" }
 orca-homeassistant = { path = "crates/orca-homeassistant" }
+orca-avatars = { path = "crates/orca-avatars" }
 orca-bridge = { path = "crates/orca-bridge" }
 
 anyhow = "=1.0.105"

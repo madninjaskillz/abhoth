@@ -3220,6 +3220,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "orca-avatars"
+version = "0.16.43"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "getrandom 0.4.3",
+ "orca-core",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "orca-bridge"
 version = "0.16.44"
 dependencies = [
@@ -3458,6 +3481,7 @@ dependencies = [
  "mime_guess",
  "orca-abstractions",
  "orca-alerts",
+ "orca-avatars",
  "orca-bridge",
  "orca-calendar",
  "orca-core",
