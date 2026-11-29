@@ -3221,7 +3221,7 @@ dependencies = [
 
 [[package]]
 name = "orca-avatars"
-version = "0.16.43"
+version = "0.16.44"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
