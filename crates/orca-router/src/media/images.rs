@@ -400,6 +400,28 @@ pub(super) async fn acquire(
     }
 }
 
+/// Ask a ComfyUI to unload its models and free the card (`POST /free`): a video model is
+/// loaded for its job only, so the card's other engines (images, speech) get the memory back.
+/// Best effort: a ComfyUI that does not answer keeps what it has.
+pub(super) async fn free(cx: &super::Cx<'_>, t: &Target) {
+    let body = Bytes::from_static(br#"{"unload_models": true, "free_memory": true}"#);
+    match call(
+        cx,
+        t,
+        "POST",
+        "/free",
+        Some("application/json"),
+        body,
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok((s, _)) if s < 300 => tracing::info!("media: freed {} after its job", t.key()),
+        Ok((s, _)) => tracing::info!("media: {} did not free its models ({s})", t.key()),
+        Err(e) => tracing::info!("media: {} did not free its models: {e}", t.key()),
+    }
+}
+
 /// One call to a ComfyUI: `(status, body)`, or why it could not be reached.
 async fn call(
     cx: &super::Cx<'_>,

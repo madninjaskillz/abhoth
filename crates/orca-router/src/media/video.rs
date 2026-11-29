@@ -4,10 +4,17 @@
 //! recipe (`x-abhoth-model: auto(<name>)`); `name@server` pins; the `x-abhoth-prefer` hint, the
 //! idle-ComfyUI wait and the failover are the image route's; who may call is the media API's.
 //!
-//! The workflow the router builds is Wan 2.2 TI2V 5B's (`recipe.workflow = "wan22"`, ComfyUI's
-//! template node for node: `Wan22ImageToVideoLatent`, `ModelSamplingSD3`, `KSampler`,
-//! `CreateVideo`, `SaveVideo` as MP4). With no video recipe, or no ComfyUI that has its files,
-//! the answer is a 503 of type `no_video_engine`, which clients show as "add a video engine".
+//! The workflows the router builds:
+//! - `ltxv`: LTX-Video 2B distilled (one checkpoint with its VAE, a T5 text encoder):
+//!   `LTXVConditioning`, `EmptyLTXVLatentVideo`, the distilled model's 8-step `ManualSigmas`
+//!   with `SamplerCustomAdvanced` at cfg 1, a tiled VAE decode (so a 16 GB card has room);
+//!   frames 8k+1, 768x512.
+//! - `wan22`: Wan 2.2 TI2V 5B (ComfyUI's template node for node: `Wan22ImageToVideoLatent`,
+//!   `ModelSamplingSD3`, `KSampler`); frames 4k+1, 832x480.
+//!
+//! Both end in `CreateVideo`, `SaveVideo` as MP4. With no video recipe, or no ComfyUI that has
+//! its files, the answer is a 503 of type `no_video_engine`, which clients show as "add a video
+//! engine".
 //!
 //! Body: `{"prompt", "model"?, "size"? ("832x480"), "seconds"? (default 5), "negative"?}`.
 //! Answer: `{"created", "model", "backend", "data": [{"b64_json", "mime_type": "video/mp4"}]}`.
@@ -28,15 +35,45 @@ const JOB_TIMEOUT: Duration = Duration::from_secs(1800);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
 /// Sizes (multiples of 32, Wan's latent grid): landscape, portrait, square.
 pub const SIZES: [(u32, u32); 3] = [(832, 480), (480, 832), (640, 640)];
+/// LTX-Video's (multiples of 32; it was trained at 768x512).
+pub const LTXV_SIZES: [(u32, u32); 3] = [(768, 512), (512, 768), (640, 640)];
+/// LTX-Video 2B 0.9.8 distilled's sigma schedule (its config's first pass, then 0).
+pub const LTXV_SIGMAS: &str = "1.0, 0.9937, 0.9875, 0.9812, 0.975, 0.9094, 0.725, 0.4219, 0.0";
 const MAX_SECONDS: f64 = 10.0;
 /// Wan 2.2's usual negative prompt (the template's, shortened).
 const NEGATIVE: &str = "static, blurry, low quality, jpeg artifacts, worst quality, deformed, \
                         disfigured, extra fingers, watermark, subtitles, text";
 
+/// The workflow a recipe builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Wan22,
+    Ltxv,
+}
+
+impl Family {
+    /// Frames are `step`k+1.
+    pub fn frame_step(self) -> u32 {
+        match self {
+            Family::Wan22 => 4,
+            Family::Ltxv => 8,
+        }
+    }
+
+    pub fn sizes(self) -> &'static [(u32, u32); 3] {
+        match self {
+            Family::Wan22 => &SIZES,
+            Family::Ltxv => &LTXV_SIZES,
+        }
+    }
+}
+
 /// A video recipe resolved to its files.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub model: String,
+    pub family: Family,
+    /// The diffusion model (`ltxv`: the checkpoint, which has the VAE too).
     pub unet: String,
     pub clip: String,
     pub vae: String,
@@ -46,6 +83,8 @@ pub struct Plan {
     pub fps: u32,
     /// The default length in frames (4k+1).
     pub frames: u32,
+    /// `ltxv`: the sampler's sigmas.
+    pub sigmas: String,
     pub files: Vec<String>,
     pub needs: Vec<String>,
 }
@@ -95,11 +134,15 @@ pub fn plan(c: &ControlConfig, id: &str) -> Result<Plan, String> {
         .clone()
         .or_else(|| m.arch.clone())
         .unwrap_or_else(|| "wan22".into());
-    if !matches!(family.as_str(), "wan22" | "wan2.2" | "wan") {
-        return Err(format!(
-            "{id}: video workflow {family} is not one the router builds (it builds wan22)"
-        ));
-    }
+    let family = match family.to_ascii_lowercase().as_str() {
+        "wan22" | "wan2.2" | "wan" => Family::Wan22,
+        "ltxv" | "ltx-video" | "ltx" => Family::Ltxv,
+        _ => {
+            return Err(format!(
+                "{id}: video workflow {family} is not one the router builds (it builds ltxv and wan22)"
+            ));
+        }
+    };
     let by_role = |role: &str| -> Option<String> {
         m.needs.iter().find_map(|n| {
             let cm = c.models.get(n)?;
@@ -112,21 +155,42 @@ pub fn plan(c: &ControlConfig, id: &str) -> Result<Plan, String> {
             })?
         })
     };
-    let unet = by_role("diffusion").ok_or_else(|| format!("{id} needs a diffusion model"))?;
+    let unet = by_role("diffusion")
+        .or_else(|| by_role("checkpoint"))
+        .ok_or_else(|| format!("{id} needs a diffusion model"))?;
     let clip = by_role("text_encoder").ok_or_else(|| format!("{id} needs a text encoder"))?;
-    let vae = by_role("vae").ok_or_else(|| format!("{id} needs a VAE"))?;
+    // LTX-Video's checkpoint carries its VAE
+    let vae = match (by_role("vae"), family) {
+        (Some(v), _) => v,
+        (None, Family::Ltxv) => unet.clone(),
+        (None, Family::Wan22) => return Err(format!("{id} needs a VAE")),
+    };
     let fps = r.fps.unwrap_or(24).clamp(8, 60);
+    let mut files = vec![unet.clone(), clip.clone()];
+    if vae != unet {
+        files.push(vae.clone());
+    }
+    let (steps, cfg) = match family {
+        Family::Wan22 => (20, 5.0),
+        Family::Ltxv => (8, 1.0),
+    };
     Ok(Plan {
         model: id.to_string(),
-        files: vec![unet.clone(), clip.clone(), vae.clone()],
+        family,
+        files,
         unet,
         clip,
         vae,
-        steps: r.steps.unwrap_or(20).clamp(1, 100),
-        cfg: r.cfg.unwrap_or(5.0),
+        steps: r.steps.unwrap_or(steps).clamp(1, 100),
+        cfg: r.cfg.unwrap_or(cfg),
         shift: r.shift.unwrap_or(8.0),
         fps,
-        frames: frames_for(r.frames.map(|f| f as f64 / fps as f64).unwrap_or(5.0), fps),
+        frames: frames_in(
+            r.frames.map(|f| f as f64 / fps as f64).unwrap_or(5.0),
+            fps,
+            family.frame_step(),
+        ),
+        sigmas: r.sigmas.clone().unwrap_or_else(|| LTXV_SIGMAS.into()),
         needs: m.needs.clone(),
     })
 }
@@ -138,8 +202,25 @@ pub fn frames_for(seconds: f64, fps: u32) -> u32 {
     ((n + 1) / 4) * 4 + 1
 }
 
+/// `seconds` at `fps` as `step`k+1 frames (Wan: [`frames_for`]; LTX-Video: 8k+1), the
+/// nearest such count, from 1 s to 10 s.
+pub fn frames_in(seconds: f64, fps: u32, step: u32) -> u32 {
+    if step == 4 {
+        return frames_for(seconds, fps);
+    }
+    let s = if seconds.is_finite() { seconds } else { 5.0 };
+    let n = (s.clamp(1.0, MAX_SECONDS) * fps as f64).round() as u32;
+    let k = (n.saturating_sub(1) as f64 / step as f64).round() as u32;
+    k.max(1) * step + 1
+}
+
 /// The size with the nearest aspect ratio to `WxH` (landscape when unreadable).
 pub fn size(asked: Option<&str>) -> (u32, u32) {
+    size_in(asked, &SIZES)
+}
+
+/// [`size`] from `sizes` (the first is the default).
+pub fn size_in(asked: Option<&str>, sizes: &[(u32, u32); 3]) -> (u32, u32) {
     let ar = asked
         .and_then(|s| {
             let (w, h) = s
@@ -149,8 +230,8 @@ pub fn size(asked: Option<&str>) -> (u32, u32) {
             Some(w? / h?)
         })
         .filter(|a| a.is_finite() && *a > 0.0)
-        .unwrap_or(832.0 / 480.0);
-    *SIZES
+        .unwrap_or(sizes[0].0 as f64 / sizes[0].1 as f64);
+    *sizes
         .iter()
         .min_by(|a, b| {
             let d = |x: &(u32, u32)| ((x.0 as f64 / x.1 as f64) / ar).ln().abs();
@@ -167,7 +248,7 @@ fn unet_loader(file: &str) -> Value {
     }
 }
 
-/// Wan 2.2 TI2V 5B text to video (ComfyUI's template).
+/// The recipe's text-to-video workflow.
 pub fn workflow(
     p: &Plan,
     prompt: &str,
@@ -176,6 +257,51 @@ pub fn workflow(
     frames: u32,
     seed: u64,
 ) -> Value {
+    match p.family {
+        Family::Wan22 => wan22(p, prompt, negative, wh, frames, seed),
+        Family::Ltxv => ltxv(p, prompt, negative, wh, frames, seed),
+    }
+}
+
+/// LTX-Video 2B distilled text to video: the checkpoint (model and VAE), T5, the distilled
+/// sigmas at cfg 1, and a tiled decode (spatial and temporal) to keep the card's peak down.
+fn ltxv(p: &Plan, prompt: &str, negative: &str, wh: (u32, u32), frames: u32, seed: u64) -> Value {
+    let mut wf = json!({
+        "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": p.unet}},
+        "2": {"class_type": "CLIPLoader",
+              "inputs": {"clip_name": p.clip, "type": "ltxv", "device": "default"}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": prompt}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 0], "text": negative}},
+        "5": {"class_type": "LTXVConditioning",
+              "inputs": {"positive": ["3", 0], "negative": ["4", 0], "frame_rate": p.fps as f64}},
+        "6": {"class_type": "EmptyLTXVLatentVideo",
+              "inputs": {"width": wh.0, "height": wh.1, "length": frames, "batch_size": 1}},
+        "7": {"class_type": "CFGGuider",
+              "inputs": {"model": ["1", 0], "positive": ["5", 0], "negative": ["5", 1],
+                         "cfg": p.cfg}},
+        "8": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
+        "9": {"class_type": "ManualSigmas", "inputs": {"sigmas": p.sigmas}},
+        "10": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "11": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["10", 0], "guider": ["7", 0], "sampler": ["8", 0],
+                          "sigmas": ["9", 0], "latent_image": ["6", 0]}},
+        "12": {"class_type": "VAEDecodeTiled",
+               "inputs": {"samples": ["11", 0], "vae": ["1", 2], "tile_size": 512,
+                          "overlap": 64, "temporal_size": 64, "temporal_overlap": 8}},
+        "13": {"class_type": "CreateVideo", "inputs": {"images": ["12", 0], "fps": p.fps}},
+        "14": {"class_type": "SaveVideo",
+               "inputs": {"video": ["13", 0], "filename_prefix": "abhoth-video/video",
+                          "format": "mp4", "codec": "h264"}},
+    });
+    if p.vae != p.unet {
+        wf["15"] = json!({"class_type": "VAELoader", "inputs": {"vae_name": p.vae}});
+        wf["12"]["inputs"]["vae"] = json!(["15", 0]);
+    }
+    wf
+}
+
+/// Wan 2.2 TI2V 5B text to video (ComfyUI's template).
+fn wan22(p: &Plan, prompt: &str, negative: &str, wh: (u32, u32), frames: u32, seed: u64) -> Value {
     json!({
         "1": unet_loader(&p.unet),
         "2": {"class_type": "CLIPLoader",
@@ -244,7 +370,7 @@ pub fn no_engine(why: &str) -> Tried {
         response: crate::proxy::error(
             503,
             &format!(
-                "no video engine: {why}. Add a video model (e.g. Wan 2.2 TI2V 5B) on a ComfyUI in the router's Engine store."
+                "no video engine: {why}. Add a video model (e.g. LTX-Video 2B distilled) on a ComfyUI in the router's Engine store."
             ),
             NO_ENGINE,
             None,
@@ -346,8 +472,10 @@ pub async fn run(cx: &super::Cx<'_>, raw: &Bytes) -> Tried {
             p.files.join(", ")
         ));
     }
-    let wh = size(a.size.as_deref());
-    let frames = a.seconds.map_or(p.frames, |s| frames_for(s, p.fps));
+    let wh = size_in(a.size.as_deref(), p.family.sizes());
+    let frames = a
+        .seconds
+        .map_or(p.frames, |s| frames_in(s, p.fps, p.family.frame_step()));
     let negative = a.negative.as_deref().unwrap_or(NEGATIVE);
     let deadline = Instant::now() + WAIT_TIMEOUT;
     let mut tried: Vec<String> = Vec::new();
@@ -374,9 +502,13 @@ pub async fn run(cx: &super::Cx<'_>, raw: &Bytes) -> Tried {
                 };
             }
         };
+        // the card's cached image models out first: the video model needs the room
+        images::free(cx, &t).await;
         let started = Instant::now();
         let wf = workflow(&p, &a.prompt, negative, wh, frames, seed());
         let out = images::run_prompt(cx, &t, wf, JOB_TIMEOUT, &["images", "videos", "gifs"]).await;
+        // loaded for this job only: the card's image and speech engines get the memory back
+        images::free(cx, &t).await;
         drop(claim);
         match out {
             Ok(mp4) => {

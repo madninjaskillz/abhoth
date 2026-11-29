@@ -251,3 +251,72 @@ async fn video_renders_fails_over_takes_auto_and_a_preference() {
         .unwrap();
     assert_eq!(r.status(), 400);
 }
+
+/// LTX-Video 2B distilled: one checkpoint (model and VAE) and T5; 8 steps at cfg 1, 8k+1
+/// frames, 768x512, a tiled decode.
+#[test]
+fn an_ltx_video_recipe_builds_its_workflow() {
+    let toml = r#"
+        version = 1
+        [servers.deepthought]
+        host = "127.0.0.1"
+        [cards.C]
+        server = "deepthought"
+        gpu_uuid = "GPU-c"
+        engines = { image = ["comfyui"], video = ["comfyui"] }
+        [engines.comfyui]
+        driver = "external"
+        port = { C = 1 }
+        [models.ltxv-2b-distilled]
+        kind = "video"
+        arch = "ltxv"
+        primary = "comfyui"
+        needs = ["ltxv-2b-ckpt", "t5xxl-fp8"]
+        aliases = ["ltx-video"]
+        recipe = { default = true }
+        [models.ltxv-2b-ckpt]
+        kind = "video"
+        role = "checkpoint"
+        artifacts.comfyui = { file = "ltxv-2b-0.9.8-distilled.safetensors" }
+        [models.t5xxl-fp8]
+        kind = "video"
+        role = "text_encoder"
+        artifacts.comfyui = { file = "t5xxl_fp8_e4m3fn.safetensors" }
+    "#;
+    let c = config(toml);
+    assert!(video::handles(&c));
+    assert_eq!(
+        video::default_recipe(&c).map(String::as_str),
+        Some("ltxv-2b-distilled")
+    );
+    let p = plan(&c, "ltxv-2b-distilled").unwrap();
+    assert_eq!(p.family, video::Family::Ltxv);
+    assert_eq!(p.vae, p.unet, "the checkpoint's VAE");
+    assert_eq!(
+        p.files,
+        vec![
+            "ltxv-2b-0.9.8-distilled.safetensors",
+            "t5xxl_fp8_e4m3fn.safetensors"
+        ]
+    );
+    assert_eq!((p.steps, p.cfg, p.fps), (8, 1.0, 24));
+    assert_eq!(p.frames, 121, "5 s at 24 fps, 8k+1");
+    assert_eq!(video::frames_in(1.0, 24, 8), 25);
+    assert_eq!(video::frames_in(60.0, 24, 8), 241);
+    assert_eq!(video::size_in(None, p.family.sizes()), (768, 512));
+    assert_eq!(
+        video::size_in(Some("1080x1920"), p.family.sizes()),
+        (512, 768)
+    );
+    let wf = workflow(&p, "a fox in snow", "blurry", (768, 512), 121, 7);
+    assert_eq!(wf["1"]["class_type"], "CheckpointLoaderSimple");
+    assert_eq!(wf["2"]["inputs"]["type"], "ltxv");
+    assert_eq!(wf["5"]["class_type"], "LTXVConditioning");
+    assert_eq!(wf["6"]["inputs"]["length"], 121);
+    assert_eq!(wf["7"]["inputs"]["cfg"], 1.0);
+    assert_eq!(wf["9"]["inputs"]["sigmas"], video::LTXV_SIGMAS);
+    assert_eq!(wf["12"]["class_type"], "VAEDecodeTiled");
+    assert_eq!(wf["12"]["inputs"]["vae"], json!(["1", 2]));
+    assert_eq!(wf["14"]["class_type"], "SaveVideo");
+    assert!(wf.get("15").is_none());
+}
