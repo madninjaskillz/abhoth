@@ -115,6 +115,8 @@ export function rows(view: SessionView): Row[] {
         break;
     }
   }
+  // Only the text still being written shows the caret.
+  out.forEach((r, i) => { if (i < out.length - 1) r.live = false; });
   return out;
 }
 

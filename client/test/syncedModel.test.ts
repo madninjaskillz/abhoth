@@ -21,9 +21,11 @@ test("history and the live turn become rows; deltas merge and tool results pair"
   const r = rows(view);
   assert.deepEqual(r.map((x) => x.kind), ["user", "assistant", "tool", "user", "assistant", "tool"]);
   assert.equal(r[4].text, "Working", "a repeated seq is skipped");
-  assert.equal(r[4].live, true);
+  assert.equal(r[4].live, false, "text before a tool call is finished");
   assert.equal(r[5].result, "x");
   assert.equal(r[5].isError, true);
+  const more = rows({ ...view, events: [...view.events, ev(10, "assistantDelta", { text: "Then" })] });
+  assert.deepEqual(more.map((x) => !!x.live), [false, false, false, false, false, false, true], "only the last text has the caret");
   const done = rows({ ...view, events: [...view.events, ev(10, "turnEnd")] });
   assert.ok(done.every((x) => !x.live));
 });
