@@ -487,8 +487,21 @@ pub struct Plan {
     pub port: u16,
 }
 
-/// The default store's manifest for a package reference.
-fn manifest_of(id: &str, version: &str) -> Result<Manifest, String> {
+/// The manifest for a package reference: the default store's, or one of My packages
+/// (`store = "my"`, `<state_dir>/my-packages/<id>/`, validated as private when it is read).
+pub fn manifest_of(
+    id: &str,
+    version: &str,
+    store: Option<&str>,
+    state_dir: &Path,
+) -> Result<Manifest, String> {
+    if store == Some("my") {
+        return super::engine_store::my_packages(state_dir)
+            .into_iter()
+            .map(|p| p.manifest)
+            .find(|m| m.id == id && m.version == version)
+            .ok_or_else(|| format!("package {id}@{version} is not in My packages"));
+    }
     orca_engines::store::embedded::packages()
         .into_iter()
         .map(|p| p.manifest)
@@ -523,7 +536,7 @@ pub fn plan(c: &ControlConfig, engine: &str, card: &str, state_dir: &Path) -> Re
         return Err("a standing engine is an engine package".into());
     }
     let pr = e.package.as_ref().ok_or("no package = { id, version }")?;
-    let m = manifest_of(&pr.id, &pr.version)?;
+    let m = manifest_of(&pr.id, &pr.version, pr.store.as_deref(), state_dir)?;
     let cd = c
         .cards
         .get(card)
