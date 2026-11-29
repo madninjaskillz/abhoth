@@ -68,6 +68,25 @@ pub struct Endpoint {
     /// Image engines: the model used while /uncensored is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncensored_model: Option<String>,
+    /// Found by Detect on this PC: the process behind it, so "Find again" re-detects its port
+    /// when the app picks another one ([`find_again`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub find_by: Option<FindBy>,
+}
+
+/// How to find a local engine again when its port moves: its process and its signature GET.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FindBy {
+    /// The executable's file name (`python.exe`, `ollama`).
+    pub process: String,
+    /// A piece of its name or command line that tells this app from others (`comfyui`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needle: Option<String>,
+    /// The GET that answers on its port, and the JSON key the answer has.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -618,6 +637,206 @@ pub struct Found {
     pub seen_models: Vec<String>,
     /// `probe` (found running here) or `setting` (the LLM server setting).
     pub source: String,
+    /// What to show: `ComfyUI (Comfy Desktop) on port 7791`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The process listening there (`python3.12.exe`), when it could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process: Option<String>,
+    /// Found on a port the app picked (not its usual one): it may move when the app restarts.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub port_may_move: bool,
+}
+
+/// How each kind of engine answers on a port nobody told us about, most specific first
+/// (Ollama and KoboldCpp also answer `/v1/models`). The port in these is unused.
+pub const SIGNATURES: &[Probe] = &[
+    p(
+        0,
+        "ComfyUI",
+        "image",
+        "comfyui",
+        Some("/system_stats"),
+        "",
+        Some("system"),
+    ),
+    p(
+        0,
+        "Ollama",
+        "llm",
+        "ollama",
+        Some("/api/tags"),
+        "",
+        Some("models"),
+    ),
+    p(
+        0,
+        "KoboldCpp",
+        "llm",
+        "openai",
+        Some("/api/v1/model"),
+        "/v1",
+        Some("result"),
+    ),
+    p(
+        0,
+        "llama.cpp server",
+        "llm",
+        "openai",
+        Some("/props"),
+        "/v1",
+        Some("default_generation_settings"),
+    ),
+    p(
+        0,
+        "OpenAI-compatible server",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+];
+
+/// At most this many ports are probed by process.
+pub const MAX_SCANNED: usize = 24;
+
+/// The engine's title with its app: `ComfyUI (Comfy Desktop)`; an app named by an OpenAI-style
+/// answer is just the app (`LM Studio`).
+fn titled(sig: &Probe, app: Option<crate::listeners::App>) -> String {
+    match app {
+        Some(a) if a.label == sig.title => sig.title.to_string(),
+        Some(a) if sig.title == "OpenAI-compatible server" => a.label.to_string(),
+        Some(a) => format!("{} ({})", sig.title, a.label),
+        None => sig.title.to_string(),
+    }
+}
+
+fn find_by(l: &crate::listeners::Listener, pr: &Probe) -> Option<FindBy> {
+    (!l.name.is_empty() && pr.path.is_some()).then(|| FindBy {
+        process: l.name.clone(),
+        needle: crate::listeners::app_of(l).map(|a| a.needle.to_string()),
+        path: pr.path.unwrap_or_default().to_string(),
+        needs: pr.needs.map(String::from),
+    })
+}
+
+/// Detect by process: probe the ports `listeners` hold (known engine apps first, then runtimes
+/// engines run under; never system processes, never `skip` ports, at most [`MAX_SCANNED`])
+/// with [`SIGNATURES`], read-only GETs with short timeouts. Each answer is labelled by its
+/// process and marked as a port that may move.
+pub async fn detect_listeners(
+    http: &reqwest::Client,
+    host: &str,
+    listeners: &[crate::listeners::Listener],
+    skip: &BTreeSet<u16>,
+    taken: &BTreeSet<String>,
+) -> Vec<Found> {
+    use crate::listeners::{app_of, worth_probing};
+    let me = std::process::id();
+    let mut cands: Vec<&crate::listeners::Listener> = listeners
+        .iter()
+        .filter(|l| l.pid != me && l.port >= 1024 && !skip.contains(&l.port) && worth_probing(l))
+        .collect();
+    cands.sort_by_key(|l| (app_of(l).is_none(), l.port));
+    cands.truncate(MAX_SCANNED);
+    let tries = cands.into_iter().map(|l| async move {
+        for sig in SIGNATURES {
+            let pr = Probe {
+                port: l.port,
+                ..sig.clone()
+            };
+            if let Some(models) = try_probe(http, host, &pr).await {
+                return Some((l, sig, models));
+            }
+        }
+        None
+    });
+    let mut taken = taken.clone();
+    let mut out = Vec::new();
+    for (l, sig, models) in futures_util::future::join_all(tries)
+        .await
+        .into_iter()
+        .flatten()
+    {
+        let app = app_of(l);
+        let mut kind = sig.kind;
+        let mut api = sig.api;
+        if app.is_some_and(|a| a.label == "Kokoro") && sig.api == "openai" {
+            (kind, api) = ("tts", "openai-speech");
+        }
+        let title = titled(sig, app);
+        let id = id_from(&title, &taken);
+        taken.insert(id.clone());
+        let pr = Probe {
+            port: l.port,
+            ..sig.clone()
+        };
+        out.push(Found {
+            id,
+            label: format!("{title} on port {}", l.port),
+            endpoint: Endpoint {
+                title,
+                group: "unmanaged".into(),
+                kind: kind.into(),
+                url: format!("http://{host}:{}{}", l.port, sig.base),
+                api: api.into(),
+                find_by: find_by(l, &pr),
+                ..Default::default()
+            },
+            seen_models: models,
+            source: "probe".into(),
+            process: Some(l.name.clone()).filter(|n| !n.is_empty()),
+            port_may_move: true,
+        });
+    }
+    out
+}
+
+/// "Find again": the port the engine's process listens on now, if it answers its signature
+/// there. `Ok(None)`: it is where it was. Read-only, like Detect.
+pub async fn find_again(
+    http: &reqwest::Client,
+    host: &str,
+    e: &Endpoint,
+    listeners: &[crate::listeners::Listener],
+) -> Result<Option<u16>, String> {
+    let fb = e
+        .find_by
+        .as_ref()
+        .ok_or("This engine was not found by Detect, so there is no process to look for.")?;
+    let now = loopback_port(&e.url);
+    let mut ports: Vec<u16> = listeners
+        .iter()
+        .filter(|l| crate::listeners::matches(l, &fb.process, fb.needle.as_deref()))
+        .map(|l| l.port)
+        .collect();
+    // where it was first, then the others
+    ports.sort_by_key(|p| Some(*p) != now);
+    ports.dedup();
+    for port in ports.into_iter().take(MAX_SCANNED) {
+        if signature_get(http, host, port, &fb.path, fb.needs.as_deref())
+            .await
+            .is_some()
+        {
+            return Ok((Some(port) != now).then_some(port));
+        }
+    }
+    Err(format!(
+        "{} is not answering on any port now: start it and try again.",
+        fb.process
+    ))
+}
+
+/// `url` with its port changed.
+pub fn with_port(url: &str, port: u16) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_port(Some(port));
+            u.to_string().trim_end_matches('/').to_string()
+        }
+        Err(_) => url.to_string(),
+    }
 }
 
 async fn try_probe(http: &reqwest::Client, host: &str, pr: &Probe) -> Option<Vec<String>> {
@@ -630,7 +849,18 @@ async fn try_probe(http: &reqwest::Client, host: &str, pr: &Probe) -> Option<Vec
         .await;
         return matches!(r, Ok(Ok(_))).then(Vec::new);
     };
-    let url = format!("http://{host}:{}{path}", pr.port);
+    signature_get(http, host, pr.port, path, pr.needs).await
+}
+
+/// GET `path` on `host:port`; the models it lists when it answers 2xx JSON with `needs`.
+async fn signature_get(
+    http: &reqwest::Client,
+    host: &str,
+    port: u16,
+    path: &str,
+    needs: Option<&str>,
+) -> Option<Vec<String>> {
+    let url = format!("http://{host}:{port}{path}");
     let r = http
         .get(&url)
         .timeout(Duration::from_millis(1500))
@@ -641,7 +871,7 @@ async fn try_probe(http: &reqwest::Client, host: &str, pr: &Probe) -> Option<Vec
         return None;
     }
     let body: Value = r.json().await.unwrap_or(Value::Null);
-    if let Some(k) = pr.needs
+    if let Some(k) = needs
         && body.get(k).is_none()
     {
         return None;
@@ -696,9 +926,35 @@ pub async fn detect_on(
             },
             seen_models: models,
             source: "probe".into(),
+            label: format!("{} on port {}", pr.title, pr.port),
+            process: None,
+            port_may_move: false,
         });
     }
     out
+}
+
+/// Fixed-port finds labelled by the process on their port (`LM Studio on port 1234 (LM
+/// Studio.exe)`), with what it takes to find them again if the port moves.
+pub fn label_by_process(found: &mut [Found], listeners: &[crate::listeners::Listener]) {
+    for f in found.iter_mut() {
+        let Some(port) = loopback_port(&f.endpoint.url) else {
+            continue;
+        };
+        let Some(l) = listeners.iter().find(|l| l.port == port) else {
+            continue;
+        };
+        if l.name.is_empty() {
+            continue;
+        }
+        f.process = Some(l.name.clone());
+        let pr = PROBES
+            .iter()
+            .find(|p| p.port == port && p.title == f.endpoint.title);
+        if let Some(pr) = pr {
+            f.endpoint.find_by = find_by(l, pr);
+        }
+    }
 }
 
 /// The port of a loopback URL (`http://127.0.0.1:1234/v1` -> 1234).

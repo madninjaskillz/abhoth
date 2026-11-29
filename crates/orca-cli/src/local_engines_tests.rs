@@ -771,3 +771,191 @@ fn local_engines_edits_are_mirrored_into_the_old_config_keys() {
         ("http://gpu-host.lan:9000/v1", "")
     );
 }
+
+// ── Detect by process (engines on a port their app picked) ──────────────────────────────────
+
+fn listener(port: u16, name: &str, cmdline: &str) -> crate::listeners::Listener {
+    crate::listeners::Listener {
+        port,
+        // never this process (Detect skips its own ports)
+        pid: std::process::id() + 1,
+        name: name.into(),
+        cmdline: cmdline.into(),
+    }
+}
+
+#[tokio::test]
+async fn detect_by_process_finds_engines_on_any_port_with_signature_gets() {
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // a Comfy Desktop backend on a random port
+    let comfy = serve(axum::Router::new().route(
+        "/system_stats",
+        get(|| async { axum::Json(json!({"system": {"os": "nt"}, "devices": []})) }),
+    ))
+    .await;
+    // an Ollama on a random port (it answers /v1/models too: its own signature wins)
+    let ollama = serve(
+        axum::Router::new()
+            .route(
+                "/api/tags",
+                get(|| async { axum::Json(json!({"models": [{"name": "qwen3:8b"}]})) }),
+            )
+            .route(
+                "/v1/models",
+                get(|| async { axum::Json(json!({"data": []})) }),
+            ),
+    )
+    .await;
+    // a python web app that is no engine: every GET is counted, none answers
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let h2 = hits.clone();
+    let plain = serve(axum::Router::new().fallback(move |m: axum::http::Method| {
+        assert_eq!(m, axum::http::Method::GET, "Detect only GETs");
+        h2.fetch_add(1, Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_FOUND }
+    }))
+    .await;
+    // a system service on a port: never probed
+    let sys_hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let s2 = sys_hits.clone();
+    let system = serve(axum::Router::new().fallback(move || {
+        s2.fetch_add(1, Ordering::SeqCst);
+        async { axum::http::StatusCode::NOT_FOUND }
+    }))
+    .await;
+    let ls = vec![
+        listener(
+            comfy,
+            "python.exe",
+            r"C:\Apps\Comfy Desktop\ComfyUI\.venv\python.exe main.py --port 7791",
+        ),
+        listener(ollama, "ollama.exe", "ollama serve"),
+        listener(plain, "python3.12.exe", "python tools/site.py"),
+        listener(system, "svchost.exe", ""),
+        listener(80, "httpd.exe", ""),
+    ];
+    let http = reqwest::Client::new();
+    let found = detect_listeners(&http, "127.0.0.1", &ls, &BTreeSet::new(), &BTreeSet::new()).await;
+    let by_port = |p: u16| {
+        found
+            .iter()
+            .find(|f| loopback_port(&f.endpoint.url) == Some(p))
+    };
+    let c = by_port(comfy).expect("the Comfy Desktop backend");
+    assert_eq!(c.label, format!("ComfyUI (Comfy Desktop) on port {comfy}"));
+    assert_eq!(c.endpoint.kind, "image");
+    assert_eq!(c.endpoint.api, "comfyui");
+    assert_eq!(c.endpoint.url, format!("http://127.0.0.1:{comfy}"));
+    assert!(c.port_may_move);
+    assert_eq!(c.process.as_deref(), Some("python.exe"));
+    let fb = c.endpoint.find_by.clone().unwrap();
+    assert_eq!(
+        (fb.process.as_str(), fb.needle.as_deref(), fb.path.as_str()),
+        ("python.exe", Some("comfy desktop"), "/system_stats")
+    );
+    let o = by_port(ollama).expect("Ollama");
+    assert_eq!(o.endpoint.api, "ollama");
+    assert_eq!(o.seen_models, vec!["qwen3:8b".to_string()]);
+    assert_eq!(o.label, format!("Ollama on port {ollama}"));
+    assert!(by_port(plain).is_none());
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        SIGNATURES.len(),
+        "one GET per signature"
+    );
+    assert_eq!(
+        sys_hits.load(Ordering::SeqCst),
+        0,
+        "system processes are not probed"
+    );
+    assert_eq!(found.len(), 2);
+    // ports already known are skipped
+    let skip = BTreeSet::from([comfy, ollama]);
+    assert!(
+        detect_listeners(&http, "127.0.0.1", &ls, &skip, &BTreeSet::new())
+            .await
+            .is_empty()
+    );
+    // the saved endpoint keeps how it was found
+    let saved = check(&c.id, &c.endpoint, &BTreeSet::new()).unwrap();
+    let back: Endpoint = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+    assert_eq!(back.find_by, Some(fb));
+}
+
+#[tokio::test]
+async fn find_again_follows_the_process_to_its_new_port() {
+    use axum::routing::get;
+    let comfy = serve(axum::Router::new().route(
+        "/system_stats",
+        get(|| async { axum::Json(json!({"system": {}})) }),
+    ))
+    .await;
+    let other = serve(axum::Router::new()).await;
+    let old_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let e = Endpoint {
+        title: "ComfyUI (Comfy Desktop)".into(),
+        kind: "image".into(),
+        api: "comfyui".into(),
+        url: format!("http://127.0.0.1:{old_port}"),
+        find_by: Some(FindBy {
+            process: "python.exe".into(),
+            needle: Some("comfy desktop".into()),
+            path: "/system_stats".into(),
+            needs: Some("system".into()),
+        }),
+        ..Default::default()
+    };
+    let http = reqwest::Client::new();
+    let ls = vec![
+        // the same runtime, another app: not it
+        listener(other, "python.exe", "python other_app.py"),
+        listener(comfy, "python.exe", r"C:\Comfy Desktop\ComfyUI\main.py"),
+    ];
+    assert_eq!(
+        find_again(&http, "127.0.0.1", &e, &ls).await,
+        Ok(Some(comfy))
+    );
+    assert_eq!(
+        with_port(&e.url, comfy),
+        format!("http://127.0.0.1:{comfy}")
+    );
+    assert_eq!(
+        with_port("http://127.0.0.1:1234/v1", 4321),
+        "http://127.0.0.1:4321/v1"
+    );
+    // where it was: no move
+    let here = Endpoint {
+        url: format!("http://127.0.0.1:{comfy}"),
+        ..e.clone()
+    };
+    assert_eq!(find_again(&http, "127.0.0.1", &here, &ls).await, Ok(None));
+    // not running: says so
+    assert!(find_again(&http, "127.0.0.1", &e, &ls[..1]).await.is_err());
+    // not found by Detect: nothing to follow
+    let typed = Endpoint { find_by: None, ..e };
+    assert!(find_again(&http, "127.0.0.1", &typed, &ls).await.is_err());
+}
+
+/// By hand: `cargo test -p orca-cli --lib detect_here -- --ignored --nocapture` lists what
+/// Detect finds by process on this PC (read-only GETs to loopback).
+#[tokio::test]
+#[ignore]
+async fn detect_here() {
+    let ls = crate::listeners::listening();
+    let found = detect_listeners(
+        &reqwest::Client::new(),
+        "127.0.0.1",
+        &ls,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+    )
+    .await;
+    println!("{} listening ports", ls.len());
+    for f in found {
+        println!("{} [{}]", f.label, f.process.unwrap_or_default());
+    }
+}

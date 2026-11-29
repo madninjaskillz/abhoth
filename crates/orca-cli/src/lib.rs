@@ -16,6 +16,7 @@ pub mod file_log;
 pub mod hostui;
 pub mod hostui_password;
 pub mod input_preprocessor;
+pub mod listeners;
 #[cfg(all(feature = "bridge", feature = "router"))]
 pub mod local_engines;
 #[cfg(all(feature = "bridge", feature = "router"))]

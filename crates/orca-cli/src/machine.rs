@@ -1942,6 +1942,27 @@ impl Machine {
             }
         }
         let mut found = le::detect_on(&self.http, "127.0.0.1", le::PROBES, &skip, &taken).await;
+        // then any other port an engine app (or a runtime engines run under) listens on: apps
+        // like Comfy Desktop pick their own port
+        let listeners = tokio::task::spawn_blocking(crate::listeners::listening)
+            .await
+            .unwrap_or_default();
+        le::label_by_process(&mut found, &listeners);
+        skip.extend(
+            found
+                .iter()
+                .filter_map(|f| le::loopback_port(&f.endpoint.url)),
+        );
+        skip.extend(le::PROBES.iter().map(|p| p.port));
+        for f in &found {
+            taken.insert(f.id.clone());
+        }
+        let scanned =
+            le::detect_listeners(&self.http, "127.0.0.1", &listeners, &skip, &taken).await;
+        for f in &scanned {
+            taken.insert(f.id.clone());
+        }
+        found.extend(scanned);
         if let Some((e, _)) = le::llm_setting(&self.config_json()) {
             let url = e.url.trim_end_matches('/').to_string();
             let have = eps.endpoints.values().any(|x| x.url == url)
@@ -1952,10 +1973,48 @@ impl Machine {
                     endpoint: e,
                     seen_models: Vec::new(),
                     source: "setting".into(),
+                    label: String::new(),
+                    process: None,
+                    port_may_move: false,
                 });
             }
         }
-        json!({"found": found, "checked": le::PROBES.iter().map(|p| p.port).collect::<BTreeSet<_>>()})
+        json!({"found": found, "checked": le::PROBES.iter().map(|p| p.port).collect::<BTreeSet<_>>(),
+               "listening": listeners.len()})
+    }
+
+    /// `POST /api/machine/endpoints/<id>/find`: "Find again": the port the engine's process
+    /// (as Detect found it) listens on now; a moved port is saved. Read-only probing.
+    pub async fn find_endpoint(&self, id: &str) -> (u16, Value) {
+        let eps = le::Endpoints::load(&self.paths.endpoints).unwrap_or_default();
+        let Some(e) = eps.endpoints.get(id).cloned() else {
+            return (
+                404,
+                json!({"error": format!("No engine `{id}` in Local Engines.")}),
+            );
+        };
+        let listeners = tokio::task::spawn_blocking(crate::listeners::listening)
+            .await
+            .unwrap_or_default();
+        match le::find_again(&self.http, "127.0.0.1", &e, &listeners).await {
+            Ok(None) => (200, json!({"ok": true, "moved": false, "url": e.url})),
+            Ok(Some(port)) => {
+                let mut moved = e.clone();
+                moved.url = le::with_port(&e.url, port);
+                let url = moved.url.clone();
+                let (s, v) = self
+                    .save_endpoint(id, &json!({"endpoint": moved, "rev": eps.rev()}))
+                    .await;
+                if s != 200 {
+                    return (s, v);
+                }
+                (
+                    200,
+                    json!({"ok": true, "moved": true, "port": port, "url": url, "rev": v["rev"]}),
+                )
+            }
+            Err(err) => (200, json!({"ok": false, "error": err})),
+        }
     }
 
     /// `GET /api/machine/local-engines`.
@@ -2033,6 +2092,10 @@ impl Machine {
             Ok(e) => e,
             Err(err) => return (422, json!({"error": err})),
         };
+        // the form does not send how Detect found it: keep that
+        if e.find_by.is_none() {
+            e.find_by = eps.endpoints.get(id).and_then(|o| o.find_by.clone());
+        }
         let mut next = eps.clone();
         next.endpoints.insert(id.to_string(), e.clone());
         if let Ok(c) = self.config() {
@@ -2418,6 +2481,14 @@ impl Machine {
             (Method::POST, "endpoints/detect") => json_response(200, &self.detect().await),
             (Method::POST, "endpoints/check") => {
                 let (s, v) = self.check_endpoint(&jbody()).await;
+                json_response(s, &v)
+            }
+            (Method::POST, p) if p.starts_with("endpoints/") && p.ends_with("/find") => {
+                let id = p.trim_start_matches("endpoints/").trim_end_matches("/find");
+                let (s, v) = self.find_endpoint(id).await;
+                if v["moved"] == true {
+                    self.sothoth_refresh().await;
+                }
                 json_response(s, &v)
             }
             (Method::PUT, p) if p.starts_with("endpoints/") => {

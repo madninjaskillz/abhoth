@@ -3330,6 +3330,7 @@ dependencies = [
  "tray-icon",
  "unicode-width",
  "velopack",
+ "windows-sys 0.61.2",
  "wry",
 ]
 

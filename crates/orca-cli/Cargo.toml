@@ -69,6 +69,10 @@ velopack = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 
+# Detect: listening ports and their processes (listeners.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading", "Wdk_System_Threading"] }
+
 [features]
 # Optional tool groups (PORTING.md "Plugins"): on by default, like the C# plugin folder.
 default = ["archive", "network", "mcp", "lsp", "image", "router", "supervisor", "bridge"]
@@ -102,5 +106,11 @@ tempfile.workspace = true
 async-trait.workspace = true
 regex.workspace = true
 
-[lints]
-workspace = true
+# The workspace lints, except `unsafe_code` is `deny` (not `forbid`) so the Windows part of
+# `src/listeners.rs` (listening ports and their processes) can allow its audited Win32 calls.
+# Keep in step with [workspace.lints].
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
