@@ -57,7 +57,7 @@ export interface TabDef {
   /** Config tabs: the groups of settings shown, in order. */
   groups?: GroupDef[];
   /** Config tabs with a panel of their own besides the settings (always shown when the tab is visible). */
-  panel?: "connection" | "migo" | "updates";
+  panel?: "connection" | "migo" | "updates" | "sync";
   /** Words the search finds the tab (and its panel) by. */
   keywords?: string[];
   visible: (c: TabContext) => boolean;
@@ -188,6 +188,17 @@ export const SETTINGS_TABS: TabDef[] = [
     blurb: "This app's version, and new releases: check now, download and restart.",
     keywords: ["updates", "update", "check for updates", "version", "release", "release notes", "upgrade", "restart", "download", "channel", "velopack"],
     groups: [{ title: "Automatic checks", blurb: "In the background at start and every 6 hours; the tray and this tab offer the restart.", keys: ["desktop.autoUpdate"] }],
+    visible: desktopAdmins,
+  },
+  {
+    id: "sync",
+    label: "Shared sessions",
+    kind: "config",
+    group: "app",
+    panel: "sync",
+    blurb: "Sync this app's sessions to your web UI host, so the web UI and your phone can follow them and answer their questions (D160).",
+    keywords: ["sync", "shared sessions", "share", "phone", "mobile", "android", "hub", "web ui host", "sign in with abhoth", "device key", "answer questions"],
+    groups: [],
     visible: desktopAdmins,
   },
   {

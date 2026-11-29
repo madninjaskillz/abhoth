@@ -23,6 +23,7 @@ import { ToolsPane } from "@/features/tools/ToolsPane";
 import { onMachineTab, takeMachineTab } from "@/features/machine/machineNav";
 import { AboutPane } from "./AboutPane";
 import { UpdatesPanel } from "./UpdatesPanel";
+import { SyncPanel } from "./SyncPanel";
 import { ProjectOverrides, ThisProjectPane, useOverrideOps, useOverridesDoc, useProjectOverrides } from "./ThisProject";
 import { overrideOf, rowOverridable } from "./overridesModel";
 import { TAB_GROUPS, groupsOfTab, nextTabIndex, pickTab, searchTabs, tabById, unsavedByTab, visibleTabs, type Group, type SearchHit, type TabDef } from "./settingsTabs";
@@ -175,6 +176,7 @@ export function SettingsDialog({ project, requested, onClose }: { project: Proje
                   {doc.isLoading && <div className="py-6 text-sm text-muted-foreground">Loading…</div>}
                   {doc.isError && <div className="py-6 text-sm text-destructive">{(doc.error as Error).message}</div>}
                   {activeTab.panel === "updates" && <UpdatesPanel />}
+                  {activeTab.panel === "sync" && <SyncPanel />}
                   {activeTab.panel === "connection" && doc.isSuccess && <ConnectionPanel key="server" pid={null} mode={mode} sections={all} />}
                   {groupsOfTab(activeTab, all).map((g) => (
                     <SettingsGroup key={g.name} group={g} hide={hide} unsaved={g.settings.some((x) => dirty.has(x.key))}>

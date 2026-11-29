@@ -109,7 +109,7 @@ test("settings go where their group says; unknown keys follow their section; unk
 
 test("admins see the app's tabs; desktop-only tabs only in the desktop app; Advanced only when a section needs it", () => {
   assert.deepEqual(ids(visibleTabs(admin, schema)), ["general", "connection", "models", "agent", "tools", "account", "users", "about"]);
-  assert.deepEqual(ids(visibleTabs(desk, schema)), ["general", "connection", "models", "agent", "tools", "desktop", "updates", "migo", "local-engines", "machine", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(desk, schema)), ["general", "connection", "models", "agent", "tools", "desktop", "updates", "sync", "migo", "local-engines", "machine", "account", "users", "about"]);
   const more = [...schema, { name: "Something New", settings: [s("x.y")] }];
   assert.ok(ids(visibleTabs(admin, more)).includes("advanced"));
   // Before the schema loads the tabs are there already (no jump when it arrives).

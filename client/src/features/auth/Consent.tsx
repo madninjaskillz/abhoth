@@ -76,6 +76,31 @@ export function Consent() {
       </AuthPage>
     );
   }
+  if (ask.device) {
+    return (
+      <AuthPage subtitle="Sign in a device">
+        <div className="space-y-4 rounded-lg border bg-card p-5 text-sm" data-testid="consent-device">
+          <div className="flex items-center gap-2 font-medium"><ShieldCheck className="size-4 text-primary" /> {ask.device}</div>
+          <p>
+            <b>{ask.device}</b> wants to sign in with your {product} account, to share your sessions and use the router as you.
+          </p>
+          <ul className="list-disc space-y-1 pl-5 text-xs text-muted-foreground">
+            <li>It gets a key of its own, named after it; revoke it any time in Account &gt; API keys.</li>
+            <li>It sees your synced sessions and can answer their questions, nothing of other people's.</li>
+            <li>You go back to <span className="font-mono">{ask.redirectOrigin}</span> (the device itself).</li>
+          </ul>
+          {error && <div className="text-sm text-destructive" role="alert">{error}</div>}
+          <div className="flex gap-2">
+            <Button variant="outline" className="flex-1" disabled={busy} onClick={() => void answer(false)} data-testid="consent-deny">Deny</Button>
+            <Button className="flex-1" disabled={busy} onClick={() => void answer(true)} data-testid="consent-allow">
+              {busy && <Loader2 className="animate-spin" />} Allow
+            </Button>
+          </div>
+          <p className="text-center text-[11px] text-muted-foreground">Signed in as {ask.user}</p>
+        </div>
+      </AuthPage>
+    );
+  }
   return (
     <AuthPage subtitle="Sign in to a router">
       <div className="space-y-4 rounded-lg border bg-card p-5 text-sm" data-testid="consent">

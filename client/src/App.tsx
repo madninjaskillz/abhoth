@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { brandName } from "@/lib/brand";
 import { authState, isAdmin, signOut } from "@/lib/auth";
-import { Check, LogOut, Menu, UserRound, Users } from "lucide-react";
+import { Check, LogOut, Menu, MonitorSmartphone, UserRound, Users } from "lucide-react";
 import { SettingsButton, SettingsHost } from "@/features/settings/SettingsDialog";
 import { openSettings } from "@/features/settings/settingsNav";
 import { setWindowTitle, useClaimTitleRow, useDesktopState } from "@/lib/desktop";
@@ -14,6 +14,7 @@ import { FlaskConical, FolderGit2, Gauge, FolderTree, MessagesSquare, Plus, Squa
 import { BenchPage, BenchStatusPill, benchStatus } from "@/features/bench/BenchPage";
 import { ServerLayoutControl } from "@/features/profiles/Profiles";
 import { GlancePage } from "@/pages/supervisor/glance/GlancePage";
+import { SyncedPage, useSyncedWaiting } from "@/features/synced/SyncedPage";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { EditorArea } from "@/features/editor/EditorArea";
 import { FileTree } from "@/features/files/FileTree";
@@ -57,6 +58,11 @@ export default function App() {
   const [benchOpen, setBenchOpen] = useState(() => location.hash === "#bench");
   // "#glance": the GPU host's live dashboard (SUPERVISOR.md 12), when the feed is configured.
   const [glanceOpen, setGlanceOpen] = useState(() => location.hash === "#glance");
+  // "#shared" (or "#shared/<key>", what a notification opens): the sessions synced from the
+  // user's devices (D160).
+  const [sharedOpen, setSharedOpen] = useState(() => location.hash.startsWith("#shared"));
+  const sharedKey = location.hash.startsWith("#shared/") ? decodeURIComponent(location.hash.slice(8)) : null;
+  const synced = useSyncedWaiting();
   const active = useWorkspace((s) => s.active);
   const mounted = useWorkspace((s) => s.mounted);
   const setActive = useWorkspace((s) => s.setActive);
@@ -98,8 +104,14 @@ export default function App() {
         bench={info.data?.bench && isAdmin() ? { open: benchOpen, toggle: () => setBenchOpen((b) => !b) } : null}
         profilesOn={!!info.data?.profiles && isAdmin()}
         glance={info.data?.glance ? { open: glanceOpen, toggle: () => setGlanceOpen((g) => !g) } : null}
+        shared={synced.any || sharedOpen ? { open: sharedOpen, waiting: synced.waiting, toggle: () => setSharedOpen((g) => !g) } : null}
       />
       <div className="relative min-h-0 flex-1">
+        {sharedOpen && (
+          <div className="absolute inset-0 z-30 bg-background">
+            <SyncedPage initial={sharedKey} onClose={() => setSharedOpen(false)} />
+          </div>
+        )}
         {glanceOpen && info.data?.glance && (
           <div className="absolute inset-0 z-20 bg-background">
             <GlancePage streamUrl="/api/glance/stream" historyUrl="/api/glance/history" admin={isAdmin()} onClose={() => setGlanceOpen(false)} />
@@ -226,6 +238,7 @@ function Header({
   bench,
   profilesOn,
   glance,
+  shared,
 }: {
   projects: Project[];
   canAdd: boolean;
@@ -235,6 +248,8 @@ function Header({
   profilesOn: boolean;
   /** The Glance page's toggle (the supervisor feed is configured). */
   glance: { open: boolean; toggle: () => void } | null;
+  /** Shared sessions from the user's devices (D160): there are some, or the page is open. */
+  shared: { open: boolean; waiting: number; toggle: () => void } | null;
 }) {
   const qc = useQueryClient();
   // The desktop app's frameless window (D144): this header is the title row, Chrome-style: the
@@ -458,6 +473,33 @@ function Header({
           </div>
         )}
         {profilesOn && <ServerLayoutControl narrow={narrow} menu={collapsed} />}
+        {shared &&
+          (collapsed ? (
+            <button role="menuitemcheckbox" aria-checked={shared.open} onClick={shared.toggle} className={menuRow} data-testid="shared-toggle">
+              <MonitorSmartphone className="size-4 shrink-0 text-muted-foreground" />
+              <span>Shared sessions</span>
+              <span className="ml-auto flex items-center gap-1.5">
+                {shared.waiting > 0 && <span className="rounded-full bg-primary px-1.5 text-[11px] text-primary-foreground">{shared.waiting}</span>}
+                {shared.open && <Check className="size-4 text-primary" aria-hidden />}
+              </span>
+            </button>
+          ) : (
+            <Tip label="Shared sessions: your devices' sessions">
+              <button
+                onClick={shared.toggle}
+                className={cn(
+                  "flex shrink-0 items-center gap-1 self-center rounded-md px-2 py-1 text-xs hover:bg-accent",
+                  shared.open ? "bg-accent text-foreground" : "text-muted-foreground",
+                )}
+                data-testid="shared-toggle"
+                aria-pressed={shared.open}
+              >
+                <MonitorSmartphone className="size-4" />
+                {!narrow && <span>Shared</span>}
+                {shared.waiting > 0 && <span className="rounded-full bg-primary px-1.5 text-[11px] text-primary-foreground" data-testid="shared-waiting">{shared.waiting}</span>}
+              </button>
+            </Tip>
+          ))}
         {glance &&
           (collapsed ? (
             <button role="menuitemcheckbox" aria-checked={glance.open} onClick={glance.toggle} className={menuRow} data-testid="glance-toggle">

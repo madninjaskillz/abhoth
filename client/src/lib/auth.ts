@@ -201,6 +201,8 @@ export interface SsoAsk {
   admin: boolean;
   refused?: string | null;
   consented: boolean;
+  /** Device sign-in (D160): the device's name; it gets a key of its own. */
+  device?: string | null;
 }
 
 /** The authorize page's query, passed on as it came. */
