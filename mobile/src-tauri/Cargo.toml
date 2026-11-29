@@ -1,7 +1,8 @@
 [package]
 name = "abhoth-mobile"
 description = "The Abhoth Android app (Tauri 2): the web UI host's client through a local proxy with this device's key (D160)."
-version = "0.16.43"
+# Set from the main workspace's version when CI builds the APK (android.yml).
+version = "0.16.46"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"

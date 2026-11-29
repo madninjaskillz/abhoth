@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Abhoth",
-  "version": "0.16.43",
   "identifier": "app.abhoth.mobile",
   "build": {
     "frontendDist": "../dist"

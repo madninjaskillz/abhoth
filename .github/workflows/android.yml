@@ -59,6 +59,11 @@ jobs:
         env:
           NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: |
+          # The app's version is the main workspace's (the update check compares it); after the
+          # --locked steps, as it changes the app's own entry in its lock.
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' ../Cargo.toml | head -1)
+          sed -i "0,/^version = .*/s//version = \"$v\"/" src-tauri/Cargo.toml
+          grep -m1 '^version' src-tauri/Cargo.toml
           export JAVA_HOME="$JAVA_HOME_17_X64"
           npx tauri android init --ci
           npx tauri icon ../assets/abhoth/icons/abhoth-512.png
