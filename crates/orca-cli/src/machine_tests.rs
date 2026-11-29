@@ -591,3 +591,57 @@ async fn local_engines_add_check_route_and_remove_an_unmanaged_engine() {
     let (s, _) = call(&m, Method::DELETE, "endpoints/lm-studio", Value::Null).await;
     assert_eq!(s, 404);
 }
+
+#[tokio::test]
+async fn the_llm_server_setting_is_migrated_once_and_detect_offers_nothing_twice() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path();
+    set_desktop(home, json!({"bridgeMode": false}));
+    // a real-shaped config.json (placeholders): server mode, a LAN server with a key
+    std::fs::write(
+        home.join("config.json"),
+        json!({"lmStudio": {"baseUrl": "http://gpu-host:8000/v1", "apiKey": "placeholder-key", "models": ["model-a"], "temperature": 0.7},
+               "imageGen": {"enabled": false}}).to_string(),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(home.join("config.json")).unwrap();
+    let m = Machine::open(home, desktop_from_file).await.unwrap();
+    let (s, v) = call(&m, Method::GET, "local-engines", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let e = &v["endpoints"][0];
+    assert_eq!(
+        (e["id"].as_str(), e["url"].as_str(), e["keySet"].as_bool()),
+        (
+            Some("llm-server"),
+            Some("http://gpu-host:8000/v1"),
+            Some(true)
+        )
+    );
+    assert_eq!(e["models"], json!(["model-a"]));
+    assert!(!v.to_string().contains("placeholder-key"));
+    // config.json keeps its copy, untouched
+    assert_eq!(
+        std::fs::read_to_string(home.join("config.json")).unwrap(),
+        before
+    );
+    // removed by the user: not migrated again
+    let (s, _) = call(&m, Method::DELETE, "endpoints/llm-server", Value::Null).await;
+    assert_eq!(s, 200);
+    let (_, v) = call(&m, Method::GET, "local-engines", Value::Null).await;
+    assert_eq!(v["endpoints"], json!([]));
+    // ...but Detect still offers it, once, as "from your LLM server setting"
+    let (s, v) = call(&m, Method::POST, "endpoints/detect", Value::Null).await;
+    assert_eq!(s, 200, "{v}");
+    let from_setting: Vec<&Value> = v["found"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["source"] == "setting")
+        .collect();
+    assert_eq!(from_setting.len(), 1, "{v}");
+    assert_eq!(
+        from_setting[0]["endpoint"]["url"],
+        "http://gpu-host:8000/v1"
+    );
+    assert!(v["checked"].as_array().unwrap().contains(&json!(1234)));
+}

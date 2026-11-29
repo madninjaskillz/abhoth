@@ -1788,8 +1788,85 @@ impl Machine {
 
     // ── Local Engines (D156) ──────────────────────────────────────────────────────────────
 
+    /// config.json as JSON (none when missing or unreadable).
+    fn config_json(&self) -> Value {
+        std::fs::read(self.home.join("config.json"))
+            .ok()
+            .and_then(|b| {
+                let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&b).to_vec();
+                serde_json::from_slice(&b).ok()
+            })
+            .unwrap_or(Value::Null)
+    }
+
+    /// The first time Local Engines are read: the LLM server setting becomes an unmanaged
+    /// (or Cloud) engine, its key moved into `secrets/` (config.json keeps its copy).
+    pub fn migrate_endpoints(&self) {
+        if self.paths.endpoints.exists() {
+            return;
+        }
+        let mut eps = le::Endpoints::default();
+        if let Some((mut e, key)) = le::llm_setting(&self.config_json()) {
+            let id = if e.api == "anthropic" {
+                "anthropic"
+            } else {
+                "llm-server"
+            };
+            if let Ok(mut clean) = le::check(id, &e, &BTreeSet::new()) {
+                clean.key = le::store_key(&self.paths.dir, id, key.as_deref()).unwrap_or(None);
+                e = clean;
+                tracing::info!("local engines: the LLM server setting is now `{id}`");
+                eps.endpoints.insert(id.to_string(), e);
+            }
+        }
+        let _ = write_atomic(
+            &self.paths.endpoints,
+            &serde_json::to_string_pretty(&eps).unwrap_or_default(),
+        );
+    }
+
+    /// `POST /api/machine/endpoints/detect`: engines already running on this PC (read-only
+    /// GETs to loopback, short timeouts) and the LLM server setting, minus what is added.
+    pub async fn detect(&self) -> Value {
+        let eps = le::Endpoints::load(&self.paths.endpoints).unwrap_or_default();
+        let c = self.config().ok();
+        let mut skip: BTreeSet<u16> = eps
+            .endpoints
+            .values()
+            .filter_map(|e| le::loopback_port(&e.url))
+            .collect();
+        let mut taken: BTreeSet<String> = eps.endpoints.keys().cloned().collect();
+        if let Some(c) = &c {
+            for (id, e) in &c.engines {
+                taken.insert(id.clone());
+                match &e.port {
+                    PerCard::All(p) => {
+                        skip.insert(*p);
+                    }
+                    PerCard::Each(m) => skip.extend(m.values().copied()),
+                }
+            }
+        }
+        let mut found = le::detect_on(&self.http, "127.0.0.1", le::PROBES, &skip, &taken).await;
+        if let Some((e, _)) = le::llm_setting(&self.config_json()) {
+            let url = e.url.trim_end_matches('/').to_string();
+            let have = eps.endpoints.values().any(|x| x.url == url)
+                || found.iter().any(|f| f.endpoint.url == url);
+            if !have && let Ok(e) = le::check("llm-server", &e, &BTreeSet::new()) {
+                found.push(le::Found {
+                    id: le::id_from("llm-server", &taken),
+                    endpoint: e,
+                    seen_models: Vec::new(),
+                    source: "setting".into(),
+                });
+            }
+        }
+        json!({"found": found, "checked": le::PROBES.iter().map(|p| p.port).collect::<BTreeSet<_>>()})
+    }
+
     /// `GET /api/machine/local-engines`.
     pub fn local_engines(&self) -> Value {
+        self.migrate_endpoints();
         let c = self.config().ok();
         let eps = match le::Endpoints::load(&self.paths.endpoints) {
             Ok(e) => e,
@@ -2156,6 +2233,7 @@ impl Machine {
                 json_response(s, &v)
             }
             (Method::GET, "local-engines") => json_response(200, &self.local_engines()),
+            (Method::POST, "endpoints/detect") => json_response(200, &self.detect().await),
             (Method::POST, "endpoints/check") => {
                 let (s, v) = self.check_endpoint(&jbody()).await;
                 json_response(s, &v)

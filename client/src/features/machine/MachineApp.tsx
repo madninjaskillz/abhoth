@@ -2,13 +2,15 @@
 // and the Engine store are the router admin's own forms over an in-process router
 // (/api/admin/machine); the rest is the machine's: its manual engines, what it shares with a
 // router when bridged, changes a router admin asks for, and what the router did.
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Cable, Cpu, Loader2, Package, Play, Server, Square, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
 import { cn } from "@/lib/utils";
 import { InventoryForms } from "@/features/router/forms/InventoryForms";
+import { AddEngineDialog, EmptyEngines, type AddHow } from "./AddEngine";
+import { machineTabOf } from "./machineNav";
 import { EngineStore } from "@/features/router/forms/EngineStore";
 import { area } from "@/features/router/forms/formKit";
 import { machineApi, type MachineStatus } from "./machineApi";
@@ -19,7 +21,21 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function MachineApp() {
   const st = useQuery({ queryKey: STATUS, queryFn: machineApi.status, refetchInterval: 4000 });
-  const [tab, setTab] = useState("inventory");
+  const [tab, setTabState] = useState<string>(() => machineTabOf(location.hash) ?? "inventory");
+  const setTab = (t: string) => {
+    setTabState(t);
+    history.replaceState(null, "", `#${t}`);
+  };
+  useEffect(() => {
+    const f = () => {
+      const t = machineTabOf(location.hash);
+      if (t) setTabState(t);
+    };
+    window.addEventListener("hashchange", f);
+    return () => window.removeEventListener("hashchange", f);
+  }, []);
+  const [adding, setAdding] = useState<AddHow | null>(null);
+  const pick = (h: Exclude<AddHow, "choose">) => (h === "store" ? setTab("store") : setAdding(h));
   const s = st.data;
   const pending = s?.pending.length ?? 0;
   return (
@@ -46,19 +62,20 @@ export function MachineApp() {
             <TabsTrigger value="sharing" data-testid="machine-tab-sharing"><Cable className="mr-1 size-3.5" />Sharing & Migo Bridge{pending > 0 && <Badge variant="warning" className="ml-1">{pending}</Badge>}</TabsTrigger>
           </TabsList>
         </div>
-        <TabsContent value="inventory" className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"><InventoryForms single /></TabsContent>
-        <TabsContent value="running" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden">{s ? <Running s={s} /> : <Spinner />}</TabsContent>
+        <TabsContent value="inventory" className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"><InventoryForms single onAddEngine={() => setAdding("choose")} /></TabsContent>
+        <TabsContent value="running" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden">{s ? <Running s={s} onPick={pick} /> : <Spinner />}</TabsContent>
         <TabsContent value="manual" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden"><ManualEngines /></TabsContent>
         <TabsContent value="store" className="flex min-h-0 flex-1 flex-col data-[state=inactive]:hidden"><EngineStore /></TabsContent>
         <TabsContent value="sharing" className="min-h-0 flex-1 overflow-y-auto p-4 data-[state=inactive]:hidden">{s ? <Sharing s={s} /> : <Spinner />}</TabsContent>
       </Tabs>
+      {adding && <AddEngineDialog how={adding} onClose={() => setAdding(null)} onStore={() => setTab("store")} />}
     </div>
   );
 }
 
 const Spinner = () => <Loader2 className="m-4 size-4 animate-spin text-muted-foreground" />;
 
-function Running({ s }: { s: MachineStatus }) {
+function Running({ s, onPick }: { s: MachineStatus; onPick: (h: Exclude<AddHow, "choose">) => void }) {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const act = useMutation({
@@ -75,7 +92,7 @@ function Running({ s }: { s: MachineStatus }) {
       </div>
       {s.problems.map((p) => <div key={p} className="text-warning">{p}</div>)}
       {error && <div className="text-destructive">{error}</div>}
-      {list.length === 0 && <div className="rounded-md border border-dashed p-4 text-center text-muted-foreground">No engines yet: add one from the Engine store, or a manual one.</div>}
+      {list.length === 0 && <EmptyEngines text="No engines yet." onPick={onPick} testid="machine-running-empty" />}
       <div className="divide-y rounded-md border">
         {list.map((e) => (
           <div key={`${e.engine}@${e.card}`} className="flex flex-wrap items-center gap-2 px-3 py-2" data-testid="machine-engine" data-engine={e.engine}>

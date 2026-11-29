@@ -18,6 +18,7 @@ import { ConnectionPanel } from "./ConnectionPanel";
 import { modeOf, visibleInMode } from "./connection";
 import { MigoPanel } from "@/features/machine/MigoSharing";
 import { LocalEnginesPane } from "@/features/machine/LocalEnginesPane";
+import { onMachineTab, takeMachineTab } from "@/features/machine/machineNav";
 import { AboutPane } from "./AboutPane";
 import { UpdatesPanel } from "./UpdatesPanel";
 import { TAB_GROUPS, groupsOfTab, nextTabIndex, pickTab, searchTabs, unsavedByTab, visibleTabs, type Group, type SearchHit, type TabDef } from "./settingsTabs";
@@ -356,7 +357,7 @@ function Pane({ id }: { id: string }) {
   if (id === "users") return <div className="flex h-full flex-col"><UsersPane /></div>;
   if (id === "about") return <AboutPane />;
   if (id === "local-engines") return <LocalEnginesPane />;
-  if (id === "machine") return <iframe src="/machine.html" title="This Machine" className="h-full min-h-[480px] w-full border-0" data-testid="settings-machine-frame" />;
+  if (id === "machine") return <MachineFrame />;
   if (id === "inference") return <div className="flex h-full flex-col"><RouterOverviewPane /></div>;
   if (id === "routes") return <div className="flex h-full flex-col"><RouterRoutesPane /></div>;
   if (id === "router-config") return <div className="flex h-full flex-col"><RouterConfigPane /></div>;
@@ -364,6 +365,13 @@ function Pane({ id }: { id: string }) {
   if (id === "calendar") return <div className="flex h-full flex-col"><CalendarPane /></div>;
   if (id === "service-keys") return <div className="flex h-full flex-col"><ServiceKeysPane /></div>;
   return null;
+}
+
+/** This Machine, framed; `openMachine(tab)` points it at a tab. */
+function MachineFrame() {
+  const [tab, setTab] = useState(() => takeMachineTab());
+  useEffect(() => onMachineTab((t) => setTab(t)), []);
+  return <iframe src={`/machine.html${tab ? `#${tab}` : ""}`} title="This Machine" className="h-full min-h-[480px] w-full border-0" data-testid="settings-machine-frame" />;
 }
 
 /** The search across all tabs: matches grouped under their tab, each with a way to open it. */

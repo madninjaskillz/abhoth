@@ -28,7 +28,7 @@ type Submit = (edits: FormEdit[], done?: () => void) => void;
 
 /** `single`: this machine's own inventory in the desktop app (MACHINE.md): one server, named
  * after the host, with no "Add server" and no bridged machines. */
-export function InventoryForms({ onBridgeTokens, single }: { onBridgeTokens?: () => void; single?: boolean } = {}) {
+export function InventoryForms({ onBridgeTokens, single, onAddEngine }: { onBridgeTokens?: () => void; single?: boolean; onAddEngine?: () => void } = {}) {
   const inv = useQuery({ queryKey: KEY, queryFn: routerApi.inventory, refetchOnWindowFocus: false });
   const doc = useQuery({ queryKey: ["router-config-json"], queryFn: routerApi.configJson, refetchOnWindowFocus: false });
   const flow = useEditFlow();
@@ -52,7 +52,7 @@ export function InventoryForms({ onBridgeTokens, single }: { onBridgeTokens?: ()
       <Tabs value={tab} onValueChange={setTab} className="flex flex-col">
         <div className="overflow-x-auto border-b px-4 py-2">
           <TabsList>
-            <TabsTrigger value="servers" data-testid="inv-servers"><Server className="mr-1 size-3.5" />Servers & cards{ownServers(i).length > 0 && <Badge variant="secondary" className="ml-1">{ownServers(i).length}</Badge>}</TabsTrigger>
+            <TabsTrigger value="servers" data-testid="inv-servers"><Server className="mr-1 size-3.5" />{single ? "This PC & cards" : "Servers & cards"}{ownServers(i).length > 0 && <Badge variant="secondary" className="ml-1">{ownServers(i).length}</Badge>}</TabsTrigger>
             {!single && <TabsTrigger value="bridged" data-testid="inv-bridged-tab"><Cable className="mr-1 size-3.5" />Migo machines{bridgedServers(i).length > 0 && <Badge variant="secondary" className="ml-1">{bridgedServers(i).length}</Badge>}</TabsTrigger>}
             <TabsTrigger value="engines" data-testid="inv-engines"><Cpu className="mr-1 size-3.5" />Engines</TabsTrigger>
             <TabsTrigger value="models" data-testid="inv-models"><HardDrive className="mr-1 size-3.5" />Models</TabsTrigger>
@@ -61,9 +61,9 @@ export function InventoryForms({ onBridgeTokens, single }: { onBridgeTokens?: ()
         </div>
         <div className="p-3 sm:p-4">
           {flow.error && !flow.pending && <div className="mb-2 text-xs text-destructive" data-testid="inventory-flow-error">{flow.error}</div>}
-          <TabsContent value="servers"><ServersPane inv={i} submit={submit} busy={flow.prepare.isPending} single={single} /></TabsContent>
+          <TabsContent value="servers"><ServersPane inv={i} submit={submit} busy={flow.prepare.isPending} single={single} onAddEngine={onAddEngine} /></TabsContent>
           <TabsContent value="bridged"><BridgedMachinesPane onTokens={onBridgeTokens} /></TabsContent>
-          <TabsContent value="engines"><EnginesPane inv={i} raw={raw} submit={submit} busy={flow.prepare.isPending} /></TabsContent>
+          <TabsContent value="engines"><EnginesPane inv={i} raw={raw} submit={submit} busy={flow.prepare.isPending} single={single} onAddEngine={onAddEngine} /></TabsContent>
           <TabsContent value="models"><ModelsPane inv={i} submit={submit} busy={flow.prepare.isPending} onDownloads={() => setTab("downloads")} /></TabsContent>
           <TabsContent value="downloads"><DownloadsPane /></TabsContent>
         </div>
@@ -111,7 +111,7 @@ function Empty({ children }: { children: React.ReactNode }) {
 
 // ── servers & cards ──────────────────────────────────────────────────────────────────────────
 
-function ServersPane({ inv, submit, busy, single }: { inv: Inventory; submit: Submit; busy: boolean; single?: boolean }) {
+function ServersPane({ inv, submit, busy, single, onAddEngine }: { inv: Inventory; submit: Submit; busy: boolean; single?: boolean; onAddEngine?: () => void }) {
   const [adding, setAdding] = useState(false);
   const [detect, setDetect] = useState<InvServer | null>(null);
   const [engines, setEngines] = useState<InvCard | null>(null);
@@ -152,7 +152,7 @@ function ServersPane({ inv, submit, busy, single }: { inv: Inventory; submit: Su
       ))}
       {adding && <AddServerDialog inv={inv} busy={busy} onClose={() => setAdding(false)} submit={submit} />}
       {detect && <DetectDialog server={detect} inv={inv} busy={busy} onClose={() => setDetect(null)} submit={submit} />}
-      {engines && <CardEnginesDialog card={engines} inv={inv} busy={busy} onClose={() => setEngines(null)} submit={submit} />}
+      {engines && <CardEnginesDialog card={engines} inv={inv} busy={busy} onClose={() => setEngines(null)} submit={submit} onAddEngine={onAddEngine} single={single} />}
       {folder && <FolderDialog server={folder} busy={busy} onClose={() => setFolder(null)} submit={submit} />}
       {naming && <TitleDialog server={naming} busy={busy} onClose={() => setNaming(null)} submit={submit} />}
     </div>
@@ -276,13 +276,32 @@ function DetectDialog({ server, inv, busy, onClose, submit }: { server: InvServe
   );
 }
 
-function CardEnginesDialog({ card, inv, busy, onClose, submit }: { card: InvCard; inv: Inventory; busy: boolean; onClose: () => void; submit: Submit }) {
+function CardEnginesDialog({ card, inv, busy, onClose, submit, onAddEngine, single }: { card: InvCard; inv: Inventory; busy: boolean; onClose: () => void; submit: Submit; onAddEngine?: () => void; single?: boolean }) {
   const [map, setMap] = useState<Record<string, string[]>>(() => ({ ...card.engines }));
   const kinds = inv.kinds.map((k) => k.id).filter((k) => enginesForKind(inv, k).length > 0 || (map[k] ?? []).length > 0);
   return (
     <FormDialog title={`What card ${card.id} may run`} description="Tick the engines allowed on this card for each kind of model. The router places a model only on a card that allows an engine able to run it." onClose={onClose} busy={busy}
       onSubmit={() => submit([cardEnginesEdit(card.id, map)], onClose)} testid="inv-card-engines-dialog">
-      {kinds.length === 0 && <Empty>No engines yet: add one under Engines.</Empty>}
+      {kinds.length === 0 && (
+        <Empty>
+          <div className="space-y-2" data-testid="inv-card-engines-empty">
+            <p>{single ? "No engines on this PC yet." : "No engines yet."}</p>
+            {onAddEngine && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onAddEngine();
+                }}
+                data-testid="inv-card-add-engine"
+              >
+                <Plus /> {single ? "Add an engine for this card" : "Add an engine (Servers & layouts → Engines)"}
+              </Button>
+            )}
+          </div>
+        </Empty>
+      )}
       {kinds.map((k) => (
         <div key={k} className="space-y-1 rounded-md border p-2" data-testid="inv-kind" data-kind={k}>
           <div className="text-xs font-medium">{KIND_LABELS[k]}</div>
@@ -300,7 +319,7 @@ function CardEnginesDialog({ card, inv, busy, onClose, submit }: { card: InvCard
 
 // ── engines ──────────────────────────────────────────────────────────────────────────────────
 
-function EnginesPane({ inv, raw, submit, busy }: { inv: Inventory; raw: Obj; submit: Submit; busy: boolean }) {
+function EnginesPane({ inv, raw, submit, busy, single, onAddEngine }: { inv: Inventory; raw: Obj; submit: Submit; busy: boolean; single?: boolean; onAddEngine?: () => void }) {
   const [show, setShow] = useState<InvEngine | null>(null);
   const [fork, setFork] = useState<InvEngine | null>(null);
   return (
@@ -309,7 +328,18 @@ function EnginesPane({ inv, raw, submit, busy }: { inv: Inventory; raw: Obj; sub
         <h3 className="text-sm font-semibold">Engines</h3>
         <p className="text-xs text-muted-foreground">What each engine can run comes from the built-in catalog, what the running engine reports about itself, and your overrides. Models never list engines by hand: a new engine runs every model it matches.</p>
       </div>
-      {inv.engines.length === 0 && <Empty>No engines yet. Add one in Servers & layouts → Engines (image, ports, profiles), then tune what it runs here.</Empty>}
+      {inv.engines.length === 0 && (
+        <Empty>
+          <div className="space-y-2" data-testid="inv-engines-empty">
+            <p>{single ? "No engines on this PC yet." : "No engines yet. An engine's image, ports and profiles are set in Servers & layouts → Engines; then tune what it runs here."}</p>
+            {onAddEngine && (
+              <Button type="button" size="sm" onClick={onAddEngine} data-testid="inv-add-engine">
+                <Plus /> {single ? "Add engine" : "Open Servers & layouts → Engines"}
+              </Button>
+            )}
+          </div>
+        </Empty>
+      )}
       <div className="grid gap-2 md:grid-cols-2">
         {inv.engines.map((e) => (
           <button key={e.id} onClick={() => setShow(e)} className="rounded-md border p-3 text-left hover:bg-accent/40" data-testid="inv-engine" data-engine={e.id}>
@@ -640,7 +670,7 @@ function HfModel({ d, inv, busy, submit, onBack, onStarted }: { d: HfDetails; in
   const go = () => {
     setErr(null);
     if (!choice) return setErr("pick a file");
-    if (!server) return setErr("set a model folder on a server first (Servers & cards → Model folder)");
+    if (!server) return setErr("set a model folder first (on the first tab, under Model folder)");
     if (!eng) return setErr(`no engine here runs ${choice.format} ${KIND_LABELS[kind].toLowerCase()}${d.arch ? ` (${d.arch})` : ""}: add or fork one under Engines`);
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id) || inv.models.some((m) => m.id === id)) return setErr("pick another model name");
     const c = cleanPath(dir);

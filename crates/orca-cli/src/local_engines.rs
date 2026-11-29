@@ -466,6 +466,297 @@ pub async fn probe(http: &reqwest::Client, e: &Endpoint, key: Option<&str>) -> V
     }
 }
 
+// ── Detect ───────────────────────────────────────────────────────────────────────────────────
+
+/// A well-known local engine: where it listens and how to tell it is there. Probing is
+/// read-only: GETs (or a TCP connect for Wyoming) to loopback, with a short timeout.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    pub port: u16,
+    pub title: &'static str,
+    pub kind: &'static str,
+    pub api: &'static str,
+    /// Path to GET (`None`: a TCP connect, for Wyoming).
+    pub path: Option<&'static str>,
+    /// The endpoint's URL is the root plus this (`/v1` for OpenAI-compatible LLMs).
+    pub base: &'static str,
+    /// The answer must be JSON with this top-level key (`None`: any 2xx).
+    pub needs: Option<&'static str>,
+}
+
+const fn p(
+    port: u16,
+    title: &'static str,
+    kind: &'static str,
+    api: &'static str,
+    path: Option<&'static str>,
+    base: &'static str,
+    needs: Option<&'static str>,
+) -> Probe {
+    Probe {
+        port,
+        title,
+        kind,
+        api,
+        path,
+        base,
+        needs,
+    }
+}
+
+/// What "Detect" looks for. Several apps share a port (8000, 8080): the first that answers wins.
+pub const PROBES: &[Probe] = &[
+    p(
+        1234,
+        "LM Studio",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+    p(
+        11434,
+        "Ollama",
+        "llm",
+        "ollama",
+        Some("/api/tags"),
+        "",
+        Some("models"),
+    ),
+    p(
+        8080,
+        "llama.cpp server",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+    p(
+        5001,
+        "KoboldCpp",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+    p(
+        5000,
+        "text-generation-webui",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+    p(
+        1337,
+        "Jan",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+    p(
+        8188,
+        "ComfyUI",
+        "image",
+        "comfyui",
+        Some("/system_stats"),
+        "",
+        Some("system"),
+    ),
+    p(
+        8000,
+        "ComfyUI Desktop",
+        "image",
+        "comfyui",
+        Some("/system_stats"),
+        "",
+        Some("system"),
+    ),
+    p(
+        8000,
+        "OpenAI-compatible server",
+        "llm",
+        "openai",
+        Some("/v1/models"),
+        "/v1",
+        Some("data"),
+    ),
+    p(
+        8880,
+        "Kokoro (FastAPI)",
+        "tts",
+        "openai-speech",
+        Some("/v1/models"),
+        "/v1",
+        None,
+    ),
+    p(10300, "Whisper (Wyoming)", "stt", "wyoming", None, "", None),
+    p(10200, "Piper (Wyoming)", "tts", "wyoming", None, "", None),
+];
+
+/// One engine found running (or in the LLM server setting).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    /// A free id for it.
+    pub id: String,
+    pub endpoint: Endpoint,
+    /// What it reported (LLMs).
+    pub seen_models: Vec<String>,
+    /// `probe` (found running here) or `setting` (the LLM server setting).
+    pub source: String,
+}
+
+async fn try_probe(http: &reqwest::Client, host: &str, pr: &Probe) -> Option<Vec<String>> {
+    let Some(path) = pr.path else {
+        let addr = format!("{host}:{}", pr.port);
+        let r = tokio::time::timeout(
+            Duration::from_millis(800),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await;
+        return matches!(r, Ok(Ok(_))).then(Vec::new);
+    };
+    let url = format!("http://{host}:{}{path}", pr.port);
+    let r = http
+        .get(&url)
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+        .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let body: Value = r.json().await.unwrap_or(Value::Null);
+    if let Some(k) = pr.needs
+        && body.get(k).is_none()
+    {
+        return None;
+    }
+    let models = body["data"]
+        .as_array()
+        .or_else(|| body["models"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(models)
+}
+
+/// Probes `probes` on `host` (loopback in the app) at once and returns what answers, minus
+/// ports in `skip` (managed engines, endpoints already added). One answer per port.
+pub async fn detect_on(
+    http: &reqwest::Client,
+    host: &str,
+    probes: &[Probe],
+    skip: &BTreeSet<u16>,
+    taken: &BTreeSet<String>,
+) -> Vec<Found> {
+    let tries = probes
+        .iter()
+        .filter(|pr| !skip.contains(&pr.port))
+        .map(|pr| async move { (pr, try_probe(http, host, pr).await) });
+    let answers = futures_util::future::join_all(tries).await;
+    let mut taken = taken.clone();
+    let mut ports = BTreeSet::new();
+    let mut out = Vec::new();
+    for (pr, got) in answers {
+        let Some(models) = got else { continue };
+        if !ports.insert(pr.port) {
+            continue; // another app on this port answered first (PROBES' order)
+        }
+        let id = id_from(pr.title, &taken);
+        taken.insert(id.clone());
+        let scheme = if pr.path.is_none() { "tcp" } else { "http" };
+        out.push(Found {
+            id,
+            endpoint: Endpoint {
+                title: pr.title.into(),
+                group: "unmanaged".into(),
+                kind: pr.kind.into(),
+                url: format!("{scheme}://{host}:{}{}", pr.port, pr.base),
+                api: pr.api.into(),
+                ..Default::default()
+            },
+            seen_models: models,
+            source: "probe".into(),
+        });
+    }
+    out
+}
+
+/// The port of a loopback URL (`http://127.0.0.1:1234/v1` -> 1234).
+pub fn loopback_port(url: &str) -> Option<u16> {
+    let u = reqwest::Url::parse(&url.replace("tcp://", "http://")).ok()?;
+    let local = matches!(u.host_str()?, "127.0.0.1" | "localhost" | "[::1]" | "::1");
+    if local {
+        u.port_or_known_default()
+    } else {
+        None
+    }
+}
+
+/// The LLM server setting (`lmStudio` in config.json, server mode) as an endpoint: the
+/// address, key and models typed there. `None` when none was ever written (the built-in
+/// default is not a server anyone set up), or in router mode with no server saved.
+pub fn llm_setting(config_json: &Value) -> Option<(Endpoint, Option<String>)> {
+    let lm = config_json.get("lmStudio")?;
+    let router = lm["connection"].as_str() == Some("router");
+    let src = if router { lm.get("serverMode")? } else { lm };
+    let url = src["baseUrl"].as_str()?.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let models: Vec<String> = src["models"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let anthropic = url.contains("anthropic.com");
+    let cloud = anthropic || !is_private(&url);
+    let e = Endpoint {
+        title: if anthropic { "Anthropic" } else { "LLM server" }.into(),
+        group: if cloud { "cloud" } else { "unmanaged" }.into(),
+        kind: "llm".into(),
+        url,
+        api: if anthropic { "anthropic" } else { "openai" }.into(),
+        models,
+        ..Default::default()
+    };
+    let key = src["apiKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "lm-studio" && *k != "not-needed")
+        .map(String::from);
+    Some((e, key))
+}
+
+/// A host on this PC or a private network (LAN addresses, single-label and .local names).
+pub fn is_private(url: &str) -> bool {
+    let Some(h) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(String::from))
+    else {
+        return false;
+    };
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_private() || ip.is_loopback() || ip.is_link_local();
+    }
+    h == "localhost" || !h.contains('.') || h.ends_with(".local") || h.ends_with(".lan")
+}
+
 #[cfg(test)]
 #[path = "local_engines_tests.rs"]
 mod tests;

@@ -49,6 +49,9 @@ export interface LocalEngines {
   error?: string;
 }
 
+/** An engine found running on this PC (or in the LLM server setting), ready to add. */
+export interface Found { id: string; endpoint: Endpoint; seenModels: string[]; source: "probe" | "setting" }
+
 export interface CheckResult { ok: boolean; models?: string[]; status?: number; error?: string }
 
 export const KIND_LABELS: Record<EngineKind, string> = {

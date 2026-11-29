@@ -309,3 +309,240 @@ async fn check_lists_an_llm_servers_models_and_reports_a_dead_one() {
     assert_eq!(v["ok"], json!(false), "{v}");
     assert!(v["error"].as_str().is_some_and(|s| !s.is_empty()));
 }
+
+// ── Detect and the LLM server setting ──────────────────────────────────────────────────────
+
+async fn serve(app: axum::Router) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    port
+}
+
+fn leak_probe(
+    port: u16,
+    title: &'static str,
+    kind: &'static str,
+    api: &'static str,
+    path: Option<&'static str>,
+    base: &'static str,
+    needs: Option<&'static str>,
+) -> Probe {
+    Probe {
+        port,
+        title,
+        kind,
+        api,
+        path,
+        base,
+        needs,
+    }
+}
+
+#[tokio::test]
+async fn detect_finds_what_answers_and_only_with_read_only_gets() {
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let posts = std::sync::Arc::new(AtomicUsize::new(0));
+    let p2 = posts.clone();
+    // an LM Studio stand-in: GET /v1/models; anything else is counted
+    let lm = serve(
+        axum::Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { axum::Json(json!({"data": [{"id": "qwen"}]})) }),
+            )
+            .fallback(move || {
+                p2.fetch_add(1, Ordering::SeqCst);
+                async { axum::http::StatusCode::NOT_FOUND }
+            }),
+    )
+    .await;
+    // a ComfyUI stand-in on a shared port, answering /system_stats
+    let comfy = serve(axum::Router::new().route(
+        "/system_stats",
+        get(|| async { axum::Json(json!({"system": {}})) }),
+    ))
+    .await;
+    // something else on a port that answers JSON without the key a probe needs
+    let other = serve(axum::Router::new().route(
+        "/v1/models",
+        get(|| async { axum::Json(json!({"hello": 1})) }),
+    ))
+    .await;
+    // a Wyoming stand-in: anything that accepts a TCP connection
+    let wy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wy_port = wy.local_addr().unwrap().port();
+    tokio::spawn(async move { while let Ok((_s, _)) = wy.accept().await {} });
+    // nothing on this one
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    let probes = vec![
+        leak_probe(
+            lm,
+            "LM Studio",
+            "llm",
+            "openai",
+            Some("/v1/models"),
+            "/v1",
+            Some("data"),
+        ),
+        leak_probe(
+            comfy,
+            "ComfyUI Desktop",
+            "image",
+            "comfyui",
+            Some("/system_stats"),
+            "",
+            Some("system"),
+        ),
+        leak_probe(
+            comfy,
+            "OpenAI-compatible server",
+            "llm",
+            "openai",
+            Some("/v1/models"),
+            "/v1",
+            Some("data"),
+        ),
+        leak_probe(
+            other,
+            "Jan",
+            "llm",
+            "openai",
+            Some("/v1/models"),
+            "/v1",
+            Some("data"),
+        ),
+        leak_probe(
+            wy_port,
+            "Whisper (Wyoming)",
+            "stt",
+            "wyoming",
+            None,
+            "",
+            None,
+        ),
+        leak_probe(
+            dead,
+            "Ollama",
+            "llm",
+            "ollama",
+            Some("/api/tags"),
+            "",
+            Some("models"),
+        ),
+    ];
+    let http = reqwest::Client::new();
+    let taken: BTreeSet<String> = ["lm-studio".to_string()].into();
+    let found = detect_on(&http, "127.0.0.1", &probes, &BTreeSet::new(), &taken).await;
+    let got: Vec<(&str, &str, &str)> = found
+        .iter()
+        .map(|f| {
+            (
+                f.endpoint.title.as_str(),
+                f.endpoint.url.as_str(),
+                f.id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(
+        got[0],
+        (
+            "LM Studio",
+            format!("http://127.0.0.1:{lm}/v1").as_str(),
+            "lm-studio-2"
+        )
+    );
+    assert_eq!(found[0].seen_models, vec!["qwen"]);
+    assert_eq!(
+        (got[1].0, found[1].endpoint.kind.as_str()),
+        ("ComfyUI Desktop", "image")
+    );
+    assert_eq!(
+        got[2],
+        (
+            "Whisper (Wyoming)",
+            format!("tcp://127.0.0.1:{wy_port}").as_str(),
+            "whisper-wyoming"
+        )
+    );
+    // every found one is a valid endpoint as it is
+    for f in &found {
+        check(&f.id, &f.endpoint, &BTreeSet::new()).unwrap();
+    }
+    // only the probe's own GET reached the server
+    assert_eq!(posts.load(Ordering::SeqCst), 0);
+    // ports already in use by managed engines or endpoints are not probed
+    let skip: BTreeSet<u16> = [lm, comfy, wy_port].into();
+    assert!(
+        detect_on(&http, "127.0.0.1", &probes, &skip, &taken)
+            .await
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_built_in_probes_are_loopback_friendly_and_valid() {
+    let mut seen = BTreeSet::new();
+    for p in PROBES {
+        let scheme = if p.path.is_none() { "tcp" } else { "http" };
+        let e = Endpoint {
+            kind: p.kind.into(),
+            api: p.api.into(),
+            url: format!("{scheme}://127.0.0.1:{}{}", p.port, p.base),
+            ..Default::default()
+        };
+        check("x", &e, &BTreeSet::new()).unwrap_or_else(|err| panic!("{}: {err}", p.title));
+        seen.insert(p.port);
+    }
+    for port in [1234, 11434, 8080, 8188, 8000, 5001, 10300] {
+        assert!(seen.contains(&port), "{port}");
+    }
+}
+
+#[test]
+fn the_llm_server_setting_becomes_an_engine() {
+    // server mode, LM Studio on this PC with no real key
+    let (e, key) = llm_setting(&json!({"lmStudio": {"baseUrl": "http://localhost:1234/v1", "apiKey": "lm-studio", "models": []}})).unwrap();
+    assert_eq!(
+        (
+            e.group.as_str(),
+            e.kind.as_str(),
+            e.api.as_str(),
+            e.title.as_str()
+        ),
+        ("unmanaged", "llm", "openai", "LLM server")
+    );
+    assert!(key.is_none());
+    // a LAN server with a key and models
+    let (e, key) = llm_setting(&json!({"lmStudio": {"baseUrl": "http://gpu-host:8000/v1", "apiKey": "placeholder-key", "models": ["a", "b"]}})).unwrap();
+    assert_eq!(
+        (e.group.as_str(), e.models.len(), key.as_deref()),
+        ("unmanaged", 2, Some("placeholder-key"))
+    );
+    // Anthropic: Cloud
+    let (e, _) = llm_setting(&json!({"lmStudio": {"baseUrl": "https://api.anthropic.com/v1", "apiKey": "placeholder-key"}})).unwrap();
+    assert_eq!(
+        (e.group.as_str(), e.api.as_str(), e.title.as_str()),
+        ("cloud", "anthropic", "Anthropic")
+    );
+    // router mode: the server saved before the switch
+    let (e, _) = llm_setting(&json!({"lmStudio": {"connection": "router", "baseUrl": "http://router.example:8010", "serverMode": {"baseUrl": "http://127.0.0.1:8080/v1", "apiKey": "", "models": []}}})).unwrap();
+    assert_eq!(e.url, "http://127.0.0.1:8080/v1");
+    // never set, or router mode with nothing saved: nothing
+    assert!(llm_setting(&json!({})).is_none());
+    assert!(
+        llm_setting(
+            &json!({"lmStudio": {"connection": "router", "baseUrl": "http://router.example:8010"}})
+        )
+        .is_none()
+    );
+    assert_eq!(loopback_port("http://127.0.0.1:1234/v1"), Some(1234));
+    assert_eq!(loopback_port("tcp://localhost:10300"), Some(10300));
+    assert_eq!(loopback_port("http://nas:8188"), None);
+}

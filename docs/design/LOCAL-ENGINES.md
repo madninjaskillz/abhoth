@@ -89,6 +89,16 @@ beside the existing ones, so a version without Local Engines still reads the fol
    in `share.json`; `/api/machine/local-engines`, `PUT|DELETE /api/machine/endpoints/<id>`,
    `POST /api/machine/endpoints/check`, `PUT /api/machine/tools`; `machine` in `/api/info`;
    the machine on every `--hostui` host (`--hostui-no-machine` turns it off).
+1b. **Add engine and Detect** (0.16.38). Every empty engine list (Local Engines, This Machine's
+   inventory, Running, a card's "what it may run") offers its action in place: install from the
+   engine store, add one that already runs, or **Detect running engines**. Detect asks the
+   well-known local ports what they are (LM Studio 1234, Ollama 11434, llama.cpp 8080, KoboldCpp
+   5001, text-generation-webui 5000, Jan 1337, ComfyUI 8188 and ComfyUI Desktop 8000, Kokoro
+   8880, Wyoming 10300/10200): read-only GETs (a TCP connect for Wyoming) to 127.0.0.1 with
+   1.5 s timeouts, skipping ports managed engines or added endpoints use; nothing is started or
+   stopped. The LLM server setting is migrated to the `llm-server` endpoint the first time Local
+   Engines are read (its key moved to `secrets/`; config.json keeps its copy), and Detect offers
+   it again if it was removed.
 2. **Cloud on the Sothoth Router.** The gateway routes `[upstreams.*]` of kind `openai` and
    `anthropic` as virtual cards (as the Claude engine's virtual card does): a deployment per
    listed model, placement, failover, `/v1/models`, leases and the request log as for any card.
