@@ -32,6 +32,11 @@ async function call<T>(method: string, url: string, body?: unknown): Promise<T> 
 
 export const engineChoicesKey = ["engine-choices"];
 
+/** Save one kind's engine preference ("" = Router chosen); the Tools settings tab uses it too. */
+export function putEnginePreference(kind: string, value: string) {
+  return call<{ preferences: Record<string, string> }>("PUT", "/api/engine-preferences", preferenceChange(kind, value));
+}
+
 export function useEngineChoices(live: boolean) {
   return useQuery({
     queryKey: engineChoicesKey,

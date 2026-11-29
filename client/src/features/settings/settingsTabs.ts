@@ -156,6 +156,15 @@ export const SETTINGS_TABS: TabDef[] = [
     visible: admins,
   },
   {
+    id: "tools",
+    label: "Tools",
+    kind: "pane",
+    group: "app",
+    blurb: "Tool sets (Off, Ask or Always allow for each tool), which models use each set, tool settings, and Add tool (MCP server, Python script, HTTP / OpenAPI).",
+    keywords: ["tools", "tool sets", "tool set", "off", "ask", "always allow", "approve", "permissions", "mcp", "mcp server", "script", "python", "openapi", "http", "add tool", "custom tool", "pi", "chat only"],
+    visible: admins,
+  },
+  {
     id: "images",
     label: "Images",
     kind: "config",
@@ -341,6 +350,8 @@ export const TAB_ALIASES: Record<string, string> = {
   permissions: "agent",
   project: "this-project",
   overrides: "this-project",
+  "tool-sets": "tools",
+  mcp: "tools",
   "sothoth-config": "router-config",
 };
 

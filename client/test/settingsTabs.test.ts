@@ -101,12 +101,12 @@ test("settings go where their group says; unknown keys follow their section; unk
 });
 
 test("admins see the app's tabs; desktop-only tabs only in the desktop app; Advanced only when a section needs it", () => {
-  assert.deepEqual(ids(visibleTabs(admin, schema)), ["general", "connection", "models", "agent", "images", "account", "users", "about"]);
-  assert.deepEqual(ids(visibleTabs(desk, schema)), ["general", "connection", "models", "agent", "images", "desktop", "updates", "migo", "local-engines", "machine", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(admin, schema)), ["general", "connection", "models", "agent", "tools", "images", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(desk, schema)), ["general", "connection", "models", "agent", "tools", "images", "desktop", "updates", "migo", "local-engines", "machine", "account", "users", "about"]);
   const more = [...schema, { name: "Something New", settings: [s("x.y")] }];
   assert.ok(ids(visibleTabs(admin, more)).includes("advanced"));
   // Before the schema loads the tabs are there already (no jump when it arrives).
-  assert.deepEqual(ids(visibleTabs(admin)), ["general", "connection", "models", "agent", "images", "account", "users", "about"]);
+  assert.deepEqual(ids(visibleTabs(admin)), ["general", "connection", "models", "agent", "tools", "images", "account", "users", "about"]);
 });
 
 test("tabs come in their groups' order, so the list's headings never repeat", () => {
@@ -149,7 +149,7 @@ test("search covers all tabs and says which tab each match is on", () => {
   // By key, by description, by the server's section name, by the group's heading.
   assert.deepEqual(ids(searchTabs(visibleTabs(desk, schema), schema, "closeToTray").map((h) => h.tab)), ["desktop"]);
   assert.deepEqual(ids(searchTabs(tabs, schema, "openai-compatible").map((h) => h.tab)), ["connection"]);
-  assert.deepEqual(ids(searchTabs(tabs, schema, "permissions").map((h) => h.tab)), ["agent"]);
+  assert.deepEqual(ids(searchTabs(tabs, schema, "permissions").map((h) => h.tab)), ["agent", "tools"]);
   assert.ok(searchTabs(tabs, schema, "failover").some((h) => h.tab.id === "models" && h.sections[0].settings[0].key === "lmStudio.backupOnRefusal"));
   // Settings in collapsed Advanced groups are found too.
   assert.ok(searchTabs(tabs, schema, "chars per token").some((h) => h.tab.id === "models"));
