@@ -1,0 +1,309 @@
+# Avatars (Nyarlathotep)
+
+**Names ([NAMES.md](../NAMES.md)):** Sothoth Router (router), Nodens Supervisor (supervisor),
+Migo Bridge (bridge), **Nyarlathotep** (the avatars). Nyarlathotep is "the messenger of a
+thousand forms"; its forms are **avatars**.
+
+An **avatar** is a smart assistant for one room, run on the server. Normally each room has one.
+Avatars aim for three things: they know their room, they can see on demand, and they answer
+very fast.
+
+Code: `crates/orca-avatars` (the part), `crates/orca-router/src/avatars.rs` (the glue in
+Sothoth's process), `client/src/features/router/forms/AvatarsForms.tsx` (the Avatars tab).
+
+## 1. Decisions (user, 2026-11-29)
+
+| Topic | Decision |
+|---|---|
+| Voice PE | Phase 1 uses the **stock firmware**, with the avatar as Home Assistant's conversation agent. Phase 2 is custom thin-client firmware; this document designs it, and nothing for it is built yet. |
+| Listening (phase 2) | The server detects the avatar's name anywhere in a sentence, then keeps a follow-up window of about 10 s. Full always-listening can be switched on per avatar. Unaddressed speech is discarded and never logged. The hardware mute is respected. |
+| Vision | **Only on demand.** A `look` tool grabs one frame from the room camera when a question needs it and sends it to a vision model through Sothoth. There are **no warm captions**. |
+| Home Assistant | An avatar **acts in its own area and only reads other rooms**. Locks, alarms and covers are always **Ask**: the avatar asks for a spoken yes first. |
+| Media | Music goes to the room's smart speaker and video to the room's TV. With neither, it plays on the Voice PE. Naming a room ("in the kitchen") overrides this. Devices are detected from HA's device class and supported features, with per-room overrides. |
+| Speed | Speed is the priority. Everything streams. A fast path handles simple commands. A fast model can escalate to a bigger one after a short filler line. Engines are standing engines. HA state is cached from its event feed. Latency is measured from the end of speech to the first audio. |
+| Routing | **Everything goes through Sothoth.** STT, TTS, LLM and vision calls all use router routes, with a key when one is set. |
+
+## 2. Where it runs
+
+Nyarlathotep runs **inside Sothoth's process**, as a sibling crate (`orca-avatars`) that the
+router mounts on its gateway port. It starts whenever the router has `--control`, and it keeps
+its files in `<state_dir>/avatars/`:
+
+- `avatars.json`: the avatars and Nyarlathotep's settings, written whole through a temp file and
+  a rename. It holds only the **hashes** of the avatars' keys.
+- `audit.jsonl`: one row per action. Each row also goes to the router's own audit as
+  `avatar.<action>`, so it appears under Jobs & audit.
+
+Model calls go to the router's own port on loopback, which `require_keys` lets in without a key.
+If `sothothKeyFile` is set, they carry that service key. Every call therefore passes Sothoth's
+placement, failover, engine preference and request log. Nothing calls an engine port directly.
+
+Older images ignore the `avatars/` folder, so a rollback leaves it in place, unused.
+
+## 3. Data model
+
+```jsonc
+{
+  "id": "den",                      // slug, in URLs
+  "name": "Den",
+  "enabled": true,
+  "area": "den",                    // HA area_id: it acts here, reads elsewhere
+  "aliases": ["Jarvis"],            // names it answers to (phase 2)
+  "audio":  {"kind": "ha_assist", "satellite": "assist_satellite.home_assistant_voice_…"},
+  "stt":    {"model": "auto", "language": "en"},        // a Sothoth STT model or auto
+  "answer": {"wakeWord": true, "trigger": true},
+  "brain":  {"model": "qwen3.8-flash-next", "bigModel": "qwen3.8-27b",
+             "toolSet": "Avatar", "filler": "One moment.", "instructions": "", "fastPath": true},
+  "camera": {"kind": "ha" | "frigate" | "rtsp" | "none", "entity": "camera.den_camera", "url": ""},
+  "tts":    {"model": "kokoro", "voice": "bm_fable"},
+  "reply":  {"kind": "source" | "media_player", "entity": ""},
+  "media":  {"speaker": "", "tv": "", "ignore": []},    // overrides of the detection
+  "listening": {"followUpSeconds": 10, "always": false}, // phase 2
+  "keyHint": "e55a"                                     // the key's last 4; the hash is never sent out
+}
+```
+
+**Settings** (one set for all avatars): `haUrl` or `haEnvFile` (the scripts' `ha.env`, which
+holds HA_URL and HA_TOKEN), `haTokenFile`, `frigateUrl`, `sothothUrl` (empty means this router),
+`sothothKeyFile`, `publicUrl` (how HA reaches this router for spoken clips), `visionModel` (empty
+means the first vision model) and `logTranscripts` (default off). Tokens stay in their files;
+the settings hold only the paths.
+
+**Tool sets** have the same shape as the app's tool sets (TOOLS.md 3.1): a mode per tool (Off,
+Ask or Always allow) and an `unlisted` mode. The built-in sets are **Avatar** (everything),
+**Avatar read-only** (no control) and **Chat only**. The avatar tools are `ha_state`,
+`ha_control`, `media_play`, `media_control`, `look`, `timer_set`, `timer_cancel` and `escalate`.
+The room policy (section 7) applies on top of the set and can only make a call stricter. Once 🟨C's
+router-side tool sets land, the picker lists them too; the shape is the same.
+
+## 4. Flows
+
+### 4.1 Stock Voice PE (phase 1)
+
+```
+Voice PE ──wake word on device──► HA Assist pipeline
+   HA: STT (stt.* entity → Sothoth's Wyoming STT port) → conversation agent
+   conversation agent = HA's Ollama integration → POST /avatars/<id>/ollama/<key>/api/chat (stream)
+   Nyarlathotep: pending Ask? → fast path? → fast model (streamed tokens) → tools → [escalate]
+   HA: streams the tokens into TTS (tts.* entity → Sothoth's Wyoming TTS port) → Voice PE
+```
+
+HA streams an agent's tokens into TTS sentence by sentence, provided both the agent and the TTS
+support streaming. The Ollama integration and Wyoming TTS both do. The pipeline's STT and TTS
+are already Sothoth's Wyoming ports (`--wyoming stt=…:10300`, `tts=…:10203`), so the whole turn
+goes through Sothoth.
+
+### 4.2 Trigger (HA automations)
+
+`POST /avatars/<id>/trigger` with `Authorization: Bearer nya_…` and
+`{"prompt": "The doorbell was pressed. Tell them who is there.", "context": {…}, "speak": true, "wait": true}`.
+
+The turn runs with the prompt marked as an event, not speech. The avatar may call `look`. The
+answer is spoken on the reply target:
+
+- `source`: the room's satellite, through `assist_satellite.announce`;
+- `media_player`: the chosen player, through `media_player.play_media` with announce.
+
+When `publicUrl` is set, Sothoth's TTS makes the audio. HA fetches it once from
+`/avatars/<id>/clips/<token>.wav`; the token is random, single-purpose and lasts two minutes.
+Without a `publicUrl`, HA's own TTS speaks the text. The HTTP answer carries the text and the
+timings (`response_variable` in a `rest_command`). With `"wait": false` the call answers 202 at
+once.
+
+Example HA `rest_command`, with the key in `secrets.yaml`:
+
+```yaml
+rest_command:
+  den_avatar:
+    url: http://<router>:8010/avatars/den/trigger
+    method: POST
+    headers: {Authorization: !secret den_avatar_key}
+    content_type: application/json
+    payload: '{"prompt": "{{ prompt }}", "context": {{ context | tojson }}}'
+```
+
+### 4.3 Converse, OpenAI and the test box
+
+- `POST /avatars/<id>/converse {text, conversationId?, stream?, speak?}` returns JSON, or SSE
+  events when `stream` is set. It keeps 12 messages of history per conversation, for 5 minutes.
+- `POST /avatars/<id>/v1/chat/completions` is OpenAI-shaped and works with Extended OpenAI
+  Conversation or any client.
+- The **Avatars tab's test box** (`POST /admin/api/avatars/<id>/test`) runs a real turn and
+  streams these events: `transcript`, `path`, `text`, `sentence`, `tool`, `escalate`, `audio`
+  (a clip that plays in the page) and `done` (the timings). With "as speech" checked, Sothoth's
+  TTS first says the text and the turn starts from that audio through Sothoth's STT. This
+  simulates the end of speech, so "STT → first audio" is measured end to end.
+
+### 4.4 One turn
+
+1. **Pending Ask.** A "yes" runs the waiting action and a "no" drops it. Anything else drops it
+   and is answered as a new question. A pending action lasts 30 s.
+2. **Fast path** (not for triggers). Simple commands are matched with no model and resolved
+   against the cached room: lights on, off and dim; switches and fans; volume; pause, resume,
+   stop and skip; timers. The fast path is used only when the tool set allows the tool and the
+   room policy says Allow; otherwise the turn goes to the model. Locks and covers never take the
+   fast path.
+3. **Fast model.** The system prompt holds the room's cached state (40 lines at most), the list
+   of rooms and the time, so most questions need no tool call. Tokens stream as they arrive.
+   Sentences are cut (chunk.rs) and sent to TTS while the model keeps writing. The first chunk
+   may end at a comma once it is 30 characters long. Thinking is switched off.
+4. **Tools.** At most four rounds. `escalate` speaks the filler at once and restarts the turn on
+   the bigger model without the `escalate` tool. An `Ask` ends the turn with the question.
+5. **Done.** The timings go to the page, the audit (with the text only when `logTranscripts` is
+   on) and the avatar's recent turns.
+
+## 5. Endpoints
+
+| Path | Auth | What |
+|---|---|---|
+| `GET,POST /avatars/<id>/ollama/<key>/api/{version,tags,ps,show,pull,chat}` | the key in the path (HA's Ollama integration sends no headers) | HA's conversation agent |
+| `POST /avatars/<id>/trigger` | `Bearer nya_…` | the trigger webhook |
+| `POST /avatars/<id>/converse` | `Bearer nya_…` | text in, text and events out |
+| `POST /avatars/<id>/v1/chat/completions`, `GET …/v1/models` | `Bearer nya_…` | OpenAI-shaped |
+| `GET /avatars/<id>/clips/<token>.wav` | the token | spoken clips for HA's players |
+| `/admin/api/avatars[/…]` | admin (session or admin key) | CRUD, `key` (rotate), `test`, `audit`, `ha` (pickers), `engines`, `settings` |
+
+Avatar keys are `nya_` followed by 40 hex characters. Each key works for its own avatar only and
+grants no Sothoth access. Only its sha256 is stored, and the key is shown once. `/avatars/` is
+outside Sothoth's keyed paths: a Sothoth service key is neither needed there nor accepted.
+
+## 6. Latency
+
+### 6.1 Budget (end of speech → first audio, stock firmware)
+
+| Step | Budget | How |
+|---|---|---|
+| VAD end of speech → HA STT done | 250–400 ms | Sothoth's standing faster-whisper small.en (Wyoming) |
+| HA → avatar, fast path | < 10 ms | regex plus the cached room, then one WS service call |
+| HA → avatar, first token (fast model) | 150–350 ms | a standing qwen3.8-flash-next, thinking off, the room state in the prompt |
+| first sentence ready | +100–300 ms | the comma rule for the first chunk |
+| TTS first audio | 150–300 ms | a standing Kokoro or Chatterbox nano (Wyoming streaming) |
+| **Total, fast path** | **~0.5–0.8 s** | |
+| **Total, model path** | **~0.8–1.4 s** | |
+| Escalation | the filler plays at about the same time as the first audio; the big model then adds 1–3 s | |
+| `look` | frame 50–300 ms + vision 0.5–1.5 s | the HA camera proxy or Frigate `latest.jpg` (no RTSP warm-up) |
+
+### 6.2 What makes it fast
+
+- **Standing engines:** the avatar's models are Sothoth routes on standing engines, so no turn
+  waits for a cold start. Point an avatar at a model that stands. The page lists only Sothoth's
+  models.
+- **No lookups at question time:** one WebSocket to HA keeps areas, devices, entities and states
+  cached. It follows `state_changed` and reloads the registries when one changes. Service calls
+  use the same socket.
+- **Streaming end to end:** tokens are cut into sentences, each sentence goes to TTS, and the
+  first chunk can end early.
+- **Fast path:** commands with no model call.
+- **Fast model first:** the bigger model only when the fast one escalates.
+
+### 6.3 Measuring
+
+Each turn records `sttMs`, `firstTextMs`, `firstSentenceMs`, `firstAudioMs` and `totalMs`, all
+from the start of the turn. For HA's pipeline, the start is when HA's request arrives (HA's own
+STT time comes before that, and HA's pipeline debug view shows it). For the test box with "as
+speech", the start is the end of the audio, before STT. The numbers appear in the test box, under
+recent turns and in the audit. Measured numbers are in section 12.
+
+## 7. Home Assistant access
+
+- **Its own area:** an avatar can act on the domains light, switch, fan, media_player, climate,
+  scene, script, input_boolean, humidifier, vacuum, water_heater, button, siren and valve.
+- **Always Ask:** `lock`, `alarm_control_panel` and `cover`. The avatar speaks "Do you want me
+  to unlock the Den door?", and only a spoken yes within 30 s runs the action.
+- **Other rooms, and entities with no area:** **read only.** The model is told why it was
+  refused: "the Kitchen light is in the Kitchen…".
+- **Media in a named other room** (for example "play jazz in the kitchen") is an action in that
+  room, so it is **Ask**. That satisfies both the routing rule and the own-area rule; see
+  section 11, open question 2.
+- A tool set can switch a tool off or make it Ask, but never loosens the policy.
+- Every HA call is audited: the service, the target, the result and the time taken.
+- The HA token is read from `haTokenFile` or `haEnvFile` (on DeepThought,
+  `/run/secrets/ha.env`, the file the bench scripts already use). It is never logged, never
+  returned by the API, and never shown on the page.
+
+## 8. Media routing
+
+1. If a room is named ("in the kitchen"), use that area; otherwise the avatar's own.
+2. In the avatar's own room, the overrides win: `media.speaker` for music, `media.tv` for video.
+3. Candidates are the area's `media_player` entities that are available, support `PLAY_MEDIA`
+   (512), are not in `media.ignore`, and are not the satellite's own player.
+4. Music goes to a `device_class: speaker` player, video to a `device_class: tv` one. A player
+   that is on beats one that is off. Music may fall back to a TV, but video never goes to a
+   speaker.
+5. With neither, the media plays on the Voice PE's media player: the player on the satellite's
+   device.
+6. If the player is a Music Assistant player, `music_assistant.play_media` is used, so a search
+   such as "jazz" works. Otherwise `media_player.play_media` is used.
+
+Playing on the speaker or TV rather than the Voice PE also avoids its half duplex ("pipeline is
+busy" while it plays). The Avatars tab shows what was detected for the room, next to the
+overrides.
+
+Some TVs report `device_class: speaker` (a DLNA renderer does). Overrides exist for cases like
+this: set the room's TV override, or ignore the player.
+
+## 9. Privacy
+
+- **Phase 1:** the avatar only ever receives text that HA's pipeline sends after a wake word,
+  plus triggers and test-box input. It never receives audio from HA.
+- **The audit** holds actions, triggers, looks and turn timings. It holds no audio, and no text
+  unless `logTranscripts` is on (default off).
+- **Clips** live in memory for two minutes and are never written to disk.
+- **Vision only on demand:** one frame per `look`, sent through Sothoth and not stored. The look
+  is audited with the camera, the model, the frame size and the timings.
+- **Phase 2 rules (design):** unaddressed speech is dropped in memory and never logged, stored or
+  sent to a model other than the local STT. The Voice PE's hardware mute switch cuts the
+  microphone stream at the device: the firmware sends nothing while it is muted, and the server
+  treats a muted device as offline.
+
+## 10. Phase 2: thin-client firmware and listening (design only)
+
+**Firmware** (ESPHome-based, as voicepe-realtime and the Gemini Live port do):
+
+- The device streams 16 kHz mono PCM to `wss://<router>/avatars/<id>/stream`, authenticated with
+  a per-device key that maps to the avatar. It receives Opus or PCM back on the same socket and
+  plays it.
+- The device keeps its LED ring, its button (push to talk, and stop) and its mute switch. The
+  mute switch stops the stream and the device sends `{"type":"mute"}`.
+- On-device wake word is optional. In "name" mode, the server's STT decides whether the avatar
+  was addressed.
+- Echo cancellation runs on the XMOS chip. While the avatar speaks, the stream is still sent but
+  marked `playing`, so barge-in ("stop") works.
+
+**Server listening loop:**
+
+1. The server runs VAD on the stream and cuts it into utterances.
+2. Streaming STT (Sothoth STT through a streaming route) produces partial transcripts.
+3. **Addressed?** The avatar's name or an alias appears anywhere in the sentence ("lights off,
+   Jarvis"), or the follow-up window (`followUpSeconds`, default 10 s after the avatar last
+   spoke) is open, or `listening.always` is on.
+4. If not addressed, the transcript is dropped. Nothing is logged, kept or sent on.
+5. If addressed, the name is stripped and the turn runs as in 4.4, with the reply streamed back
+   to the device. The first chunk can start before the utterance ends, once the partial
+   transcript is stable.
+
+**Latency target (phase 2):** about 0.4–0.7 s from end of speech to first audio. HA's pipeline
+hop is gone and STT partials overlap with speech.
+
+## 11. Open questions
+
+1. **HA hookup:** the change to HA config waits for the user's OK (see the report). The Ollama
+   integration is the lowest-friction way in. The alternative is a small custom integration
+   (`nyarlathotep`) that passes `device_id` and `satellite_id` to the avatar. That would allow
+   one agent for several rooms and an avatar chosen by the device; with Ollama, each room's
+   pipeline has its own agent.
+2. **Media in another room:** is it allowed outright (the routing rule) or Ask (the area rule)?
+   It is built as Ask.
+3. **Covers:** blinds are covers, so "close the blinds" is always Ask by the rule. Should a
+   room's own blinds be exempt?
+4. **Tool sets:** should avatars use 🟨C's router-side sets once they exist, or keep their own?
+   The shape is the same.
+5. **Timers** are in memory and do not survive a router restart. HA's own timers (through the
+   satellite) are the alternative.
+6. **RTSP** needs ffmpeg in the image, which is not there today. HA and Frigate cameras work
+   without it.
+
+## 12. Measured
+
+See the release notes in STATUS.md and the report for 0.16.44: numbers from the deployed router
+with the den avatar and the live models.

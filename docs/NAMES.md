@@ -1,10 +1,11 @@
 # Names
 
-Abhoth is named after a being in Lovecraftian lore, and three of its parts now have names from the same lore:
+Abhoth is named after a being in Lovecraftian lore, and four of its parts now have names from the same lore:
 
 - **Sothoth** (the router): from Yog-Sothoth, "the Gate and the Key". It is the gateway every request passes through.
 - **Nodens** (the supervisor): the guardian Elder God. It watches fans, thermals, clocks and GPU health.
 - **Migo** (the bridge): the Mi-Go ferry things between worlds. The bridge brings other machines in.
+- **Nyarlathotep** (the avatars): the messenger of a thousand forms; its forms are **avatars**, one smart assistant per room, run inside Sothoth's process ([design/AVATARS.md](design/AVATARS.md)). It is new, so it has no old name: its crate is `orca-avatars`, its paths `/avatars/...` and `/admin/api/avatars/...`, and its page the Avatars tab in Sothoth admin.
 
 The old plain names still work everywhere a person or a script types them. The new name wins when both are set.
 
