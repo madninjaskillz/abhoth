@@ -36,7 +36,7 @@ use axum::routing::{get, post};
 use futures_util::{SinkExt, StreamExt};
 use orca_core::live::{LiveEvent, types};
 use orca_core::sync::{
-    DeviceMsg, HubMsg, LINK_PATH, PendingItem, Relay, SESSIONS_PATH, SyncedSummary,
+    DeviceMsg, HubMsg, LINK_PATH, MachineItem, PendingItem, Relay, SESSIONS_PATH, SyncedSummary,
     clean_device_name,
 };
 use serde_json::{Value, json};
@@ -172,7 +172,13 @@ struct DeviceLink {
     conn: u64,
     name: String,
     tx: mpsc::UnboundedSender<String>,
+    /// The machine's remote changes waiting for approval (D160: Migo Bridge config).
+    machine: Vec<MachineItem>,
 }
+
+/// Told about every pending item of a user (each time something may have changed; it keeps
+/// track of what it already announced). The push notifications hang off this.
+pub type PendingHook = Arc<dyn Fn(i64, Vec<PendingItem>) + Send + Sync>;
 
 type Waiting = HashMap<String, (u64, oneshot::Sender<(bool, Option<String>)>)>;
 
@@ -191,6 +197,7 @@ pub struct Synced {
     inner: Mutex<Inner>,
     dir: Option<PathBuf>,
     next: AtomicU64,
+    hook: Mutex<Option<PendingHook>>,
 }
 
 fn now() -> i64 {
@@ -212,6 +219,7 @@ impl Synced {
             inner: Mutex::new(Inner::default()),
             dir,
             next: AtomicU64::new(1),
+            hook: Mutex::new(None),
         };
         s.load();
         s
@@ -300,10 +308,36 @@ impl Synced {
         v
     }
 
-    /// The user's pending questions and approvals, across their sessions.
+    /// Who hears about pending items (the push notifications).
+    pub fn set_hook(&self, hook: PendingHook) {
+        *self.hook.lock().unwrap() = Some(hook);
+    }
+
+    fn announce(&self, uid: i64) {
+        let hook = self.hook.lock().unwrap().clone();
+        if let Some(h) = hook {
+            h(uid, self.pending(uid));
+        }
+    }
+
+    /// The user's pending questions, approvals and machine changes, across their devices.
     pub fn pending(&self, uid: i64) -> Vec<PendingItem> {
         let inner = self.inner.lock().unwrap();
         let mut out = Vec::new();
+        for ((u, device), l) in &inner.links {
+            if *u != uid {
+                continue;
+            }
+            for m in &l.machine {
+                out.push(PendingItem {
+                    kind: "config".into(),
+                    session: device.clone(),
+                    id: m.id.clone(),
+                    title: m.title.clone(),
+                    device_name: l.name.clone(),
+                });
+            }
+        }
         for ((u, key), e) in &inner.sessions {
             if *u != uid {
                 continue;
@@ -384,6 +418,7 @@ impl Synced {
                 conn,
                 name: name.to_string(),
                 tx,
+                machine: Vec::new(),
             },
         );
         Self::presence(&inner, uid, device, true);
@@ -466,7 +501,24 @@ impl Synced {
         let saved = e.saved();
         drop(inner);
         self.persist(uid, &key, Some(saved));
+        self.announce(uid);
         true
+    }
+
+    /// The device's machine changes waiting for approval.
+    fn set_machine(&self, uid: i64, device: &str, conn: u64, mut items: Vec<MachineItem>) {
+        items.truncate(50);
+        for m in &mut items {
+            m.title = m.title.chars().take(120).collect();
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.links.get_mut(&(uid, device.to_string())) {
+                Some(l) if l.conn == conn => l.machine = items,
+                _ => return,
+            }
+        }
+        self.announce(uid);
     }
 
     fn event(&self, uid: i64, device_id: &str, sid: &str, ev: LiveEvent) {
@@ -479,8 +531,13 @@ impl Synced {
             e.events.pop_front();
         }
         let _ = e.tx.send(json!({"type": "event", "event": ev}).to_string());
+        let asks = matches!(ev.kind.as_str(), types::QUESTION | types::PERMISSION);
         e.events.push_back(ev);
         e.updated = now();
+        drop(inner);
+        if asks {
+            self.announce(uid);
+        }
     }
 
     fn reply(&self, conn: u64, req: &str, ok: bool, err: Option<String>) {
@@ -494,13 +551,51 @@ impl Synced {
 
     /// Send `relay` to the device that runs session `key` and wait for its reply.
     pub async fn relay(&self, uid: i64, key: &str, relay: Relay) -> Result<(), String> {
-        let rx = {
-            let mut inner = self.inner.lock().unwrap();
+        let (device, sid) = {
+            let inner = self.inner.lock().unwrap();
             let Some(e) = inner.sessions.get(&(uid, key.to_string())) else {
                 return Err("No such session.".into());
             };
-            let (device, sid) = (e.device_id.clone(), e.sid.clone());
-            let Some(link) = inner.links.get(&(uid, device)) else {
+            (e.device_id.clone(), e.sid.clone())
+        };
+        self.request(uid, &device, sid, relay).await
+    }
+
+    /// Approve or reject a machine change waiting on one of the user's devices.
+    pub async fn decide_config(
+        &self,
+        uid: i64,
+        device: &str,
+        id: &str,
+        approve: bool,
+    ) -> Result<(), String> {
+        {
+            let inner = self.inner.lock().unwrap();
+            let known = inner
+                .links
+                .get(&(uid, device.to_string()))
+                .is_some_and(|l| l.machine.iter().any(|m| m.id == id));
+            if !known {
+                return Err("No such change waiting.".into());
+            }
+        }
+        let relay = Relay::Config {
+            id: id.to_string(),
+            approve,
+        };
+        self.request(uid, device, String::new(), relay).await
+    }
+
+    async fn request(
+        &self,
+        uid: i64,
+        device: &str,
+        sid: String,
+        relay: Relay,
+    ) -> Result<(), String> {
+        let rx = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(link) = inner.links.get(&(uid, device.to_string())) else {
                 return Err("The device that runs this session is offline.".into());
             };
             let req = crate::util::short_id(16);
@@ -551,6 +646,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/synced/{key}", get(one).delete(forget))
         .route("/api/synced/{key}/stream", get(stream))
         .route("/api/synced/{key}/relay", post(relay))
+        .route(
+            "/api/synced/devices/{device}/config/{id}",
+            post(decide_config),
+        )
         .route("/api/admin/device-keys", get(device_keys))
         .route(
             "/api/admin/device-keys/{id}",
@@ -736,6 +835,12 @@ async fn relay(
         Relay::Permission { id, decision } => ("permission", Some(format!("{id} ({decision})"))),
         Relay::Prompt { .. } => ("prompt", None),
         Relay::Cancel => ("cancel", None),
+        Relay::Config { .. } => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Machine changes: POST /api/synced/devices/{device}/config/{id}.",
+            );
+        }
     };
     let result = state.synced.relay(p.user_id, &key, r).await;
     state.audit.write(
@@ -746,6 +851,46 @@ async fn relay(
     match result {
         Ok(()) => no_store(json!({"ok": true})),
         Err(e) if e == "No such session." => error(StatusCode::NOT_FOUND, &e),
+        Err(e) => no_store(json!({"ok": false, "error": e})),
+    }
+}
+
+/// `POST /api/synced/devices/{device}/config/{id}` `{approve}`: a machine change waiting on one
+/// of the caller's devices.
+async fn decide_config(
+    State(state): State<Arc<AppState>>,
+    Path((device, id)): Path<(String, String)>,
+    req: Request<Body>,
+) -> Response {
+    let p = match who(&req) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let ip = ip_of(&req);
+    let bytes = axum::body::to_bytes(req.into_body(), 4096)
+        .await
+        .unwrap_or_default();
+    let Some(approve) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["approve"].as_bool())
+    else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Expected {\"approve\": true|false}.",
+        );
+    };
+    let result = state
+        .synced
+        .decide_config(p.user_id, &device, &id, approve)
+        .await;
+    state.audit.write(
+        Some(&p.caller(ip)),
+        "synced.config",
+        json!({"device": device, "id": id, "approve": approve, "ok": result.is_ok(), "error": result.as_ref().err()}),
+    );
+    match result {
+        Ok(()) => no_store(json!({"ok": true})),
+        Err(e) if e == "No such change waiting." => error(StatusCode::NOT_FOUND, &e),
         Err(e) => no_store(json!({"ok": false, "error": e})),
     }
 }
@@ -852,6 +997,9 @@ async fn serve_link(
                     }
                     Ok(DeviceMsg::Remove { sid }) => {
                         state.synced.forget(uid, &format!("{device_id}:{sid}"));
+                    }
+                    Ok(DeviceMsg::Machine { pending }) => {
+                        state.synced.set_machine(uid, &device_id, conn, pending);
                     }
                     Ok(DeviceMsg::Reply { req, ok, error }) => {
                         state.synced.reply(conn, &req, ok, error);

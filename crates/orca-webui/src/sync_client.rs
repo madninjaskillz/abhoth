@@ -34,7 +34,7 @@ use orca_core::live::{LiveEvent, Subscription, types};
 use orca_core::sso::{pkce_challenge, random, with_query};
 use orca_core::sync::{
     DEVICE_CALLBACK_PATH, DEVICE_CLIENT_ID, DEVICE_TOKEN_PATH, DeviceMsg, DeviceTokenRequest,
-    DeviceTokenResponse, HubMsg, LINK_PATH, Relay,
+    DeviceTokenResponse, HubMsg, LINK_PATH, MachineItem, Relay,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -444,8 +444,22 @@ impl SyncClient {
         }
         let mut ping = tokio::time::interval(Duration::from_secs(30));
         ping.tick().await;
+        // This machine's remote changes waiting for approval (Migo Bridge config), when it has
+        // a machine: sent when they change.
+        let mut machine_tick = tokio::time::interval(MACHINE_POLL);
+        let mut machine_last: Option<Vec<MachineItem>> = None;
         let result = loop {
             tokio::select! {
+                _ = machine_tick.tick() => {
+                    let Some(st) = state.upgrade() else { break Ok(()) };
+                    if let Some(now) = machine_pending(&st).await
+                        && machine_last.as_ref() != Some(&now)
+                    {
+                        let m = DeviceMsg::Machine { pending: now.clone() };
+                        if sink.send(text(&m)).await.is_err() { break Ok(()); }
+                        machine_last = Some(now);
+                    }
+                }
                 Some(m) = out_rx.recv() => {
                     if sink.send(text(&m)).await.is_err() { break Ok(()); }
                 }
@@ -658,10 +672,93 @@ enum LinkError {
 }
 
 /// Do what the hub relayed to session `sid` here.
+/// How often the machine's waiting changes are looked at.
+const MACHINE_POLL: Duration = Duration::from_secs(5);
+
+/// Calls this app's machine handler (`/api/machine/...`) directly, as the app itself.
+async fn machine_call(
+    st: &AppState,
+    method: axum::http::Method,
+    path: &str,
+    body: Value,
+) -> Option<(u16, Value)> {
+    let f = crate::server::machine_fn(&st.options)?;
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .ok()?;
+    let r = f(req).await;
+    let status = r.status().as_u16();
+    let bytes = axum::body::to_bytes(r.into_body(), 4 << 20).await.ok()?;
+    Some((
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    ))
+}
+
+/// The machine's remote changes waiting for approval: ids and short titles (no change content).
+async fn machine_pending(st: &AppState) -> Option<Vec<MachineItem>> {
+    let (s, v) = machine_call(
+        st,
+        axum::http::Method::GET,
+        "/api/machine/status",
+        Value::Null,
+    )
+    .await?;
+    if s != 200 {
+        return None;
+    }
+    Some(
+        v["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let who = p["who"].as_str().unwrap_or("A router admin");
+                Some(MachineItem {
+                    id: p["id"].as_str()?.to_string(),
+                    title: format!("{who} wants to change this machine's config"),
+                })
+            })
+            .collect(),
+    )
+}
+
 async fn deliver(state: &Weak<AppState>, sid: &str, relay: Relay) -> (bool, Option<String>) {
     let Some(st) = state.upgrade() else {
         return (false, Some("The app is closing.".into()));
     };
+    if let Relay::Config { id, approve } = &relay {
+        let path = format!("/api/machine/pending/{id}");
+        let r = machine_call(
+            &st,
+            axum::http::Method::POST,
+            &path,
+            json!({"approve": approve}),
+        )
+        .await;
+        let ok = matches!(r, Some((s, _)) if s < 300);
+        st.audit.write(
+            None,
+            "sync.relayed",
+            json!({"kind": "config", "id": id, "approve": approve, "ok": ok}),
+        );
+        return match r {
+            Some((s, _)) if s < 300 => (true, None),
+            Some((_, v)) => (
+                false,
+                Some(
+                    v["error"]
+                        .as_str()
+                        .unwrap_or("The machine refused it.")
+                        .to_string(),
+                ),
+            ),
+            None => (false, Some("This app has no machine.".into())),
+        };
+    }
     let Some(rt) = st
         .projects
         .created()
@@ -697,6 +794,7 @@ async fn deliver(state: &Weak<AppState>, sid: &str, relay: Relay) -> (bool, Opti
                 Some(e) => Err(e),
             },
         ),
+        Relay::Config { .. } => ("config", Err("Not a session request.".to_string())),
         Relay::Cancel => (
             "cancel",
             rt.session

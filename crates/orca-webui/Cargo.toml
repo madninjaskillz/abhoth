@@ -45,6 +45,7 @@ webpki-roots.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+aws-lc-rs.workspace = true
 orca-calendar.workspace = true
 orca-router.workspace = true
 orca-testkit.workspace = true

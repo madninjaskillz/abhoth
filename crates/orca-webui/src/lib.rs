@@ -23,6 +23,7 @@ pub mod paths;
 pub mod profiles;
 pub mod projects;
 pub mod pty;
+pub mod push;
 pub mod router_admin;
 pub mod server;
 pub mod settings;

@@ -25,6 +25,29 @@ pub const LINK_PATH: &str = "/api/synced/link";
 pub const SESSIONS_PATH: &str = "/api/synced";
 /// Longest device name kept.
 pub const MAX_DEVICE_NAME: usize = 60;
+/// A phone's push registration (`POST {token, platform}`, `DELETE`; a device key only).
+pub const PUSH_REGISTER_PATH: &str = "/api/push/register";
+/// Whether the hub sends notifications, and whether this key is registered.
+pub const PUSH_STATUS_PATH: &str = "/api/push/status";
+
+/// `POST PUSH_REGISTER_PATH` (JSON).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PushRegister {
+    /// The FCM registration token.
+    pub token: String,
+    #[serde(default)]
+    pub platform: String,
+}
+
+/// A remote change to the device's machine (a Migo Bridge config change from a router admin)
+/// waiting for the user's approval: its id and a short title, nothing of the change itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineItem {
+    pub id: String,
+    pub title: String,
+}
 
 /// `POST DEVICE_TOKEN_PATH` (JSON).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +137,9 @@ pub enum DeviceMsg {
     /// The session is gone (its project closed).
     #[serde(rename_all = "camelCase")]
     Remove { sid: String },
+    /// The machine's remote changes waiting for approval (all of them, on every change).
+    #[serde(rename_all = "camelCase")]
+    Machine { pending: Vec<MachineItem> },
     /// What a relayed request did.
     #[serde(rename_all = "camelCase")]
     Reply {
@@ -136,6 +162,8 @@ pub enum Relay {
     Prompt { text: String },
     /// Cancel the running turn.
     Cancel,
+    /// Approve or reject a waiting remote change to the machine (`sid` is empty).
+    Config { id: String, approve: bool },
 }
 
 /// Hub to device, over the link.
@@ -180,7 +208,7 @@ pub struct SyncedSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingItem {
-    /// "question" or "permission".
+    /// "question", "permission" or "config" (a machine change; `session` is the device id).
     pub kind: String,
     pub session: String,
     pub id: String,
@@ -227,6 +255,23 @@ mod tests {
 
     #[test]
     fn link_messages_round_trip_in_their_wire_shape() {
+        let c = HubMsg::Request {
+            req: "r2".into(),
+            sid: String::new(),
+            relay: Relay::Config {
+                id: "c1".into(),
+                approve: true,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            json!({"type": "request", "req": "r2", "sid": "", "kind": "config", "id": "c1", "approve": true})
+        );
+        let m: DeviceMsg = serde_json::from_value(
+            json!({"type": "machine", "pending": [{"id": "c1", "title": "A config change"}]}),
+        )
+        .unwrap();
+        assert!(matches!(m, DeviceMsg::Machine { pending } if pending[0].id == "c1"));
         let m = HubMsg::Request {
             req: "r1".into(),
             sid: "p1".into(),

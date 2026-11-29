@@ -441,6 +441,7 @@ async fn internal_create(State(state): State<Arc<AppState>>, req: Request<Body>)
                 Some(&ip),
                 json!({"request": t.id, "code": t.code}),
             );
+            state.push.key_request(&t.id);
             no_store(serde_json::to_value(t).unwrap_or(Value::Null))
         }
         Err(e) => error(StatusCode::TOO_MANY_REQUESTS, e),

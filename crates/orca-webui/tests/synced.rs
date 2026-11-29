@@ -647,3 +647,207 @@ async fn screenshot_fixture() {
     println!("FIXTURE {}/?token={TOKEN}#shared/{key}", hub.url(""));
     tokio::time::sleep(Duration::from_secs(900)).await;
 }
+
+/// A phone's device key, as the app gets one (Sign in with Abhoth, the device client).
+async fn phone_key(hub: &Host) -> String {
+    let verifier = random(48);
+    let redirect = "http://127.0.0.1:5556/sso/device-callback";
+    let q = json!({
+        "response_type": "code", "client_id": DEVICE_CLIENT_ID, "redirect_uri": redirect,
+        "state": "ph", "code_challenge": pkce_challenge(&verifier),
+        "code_challenge_method": "S256", "device_name": "Pixel 8", "allow": true,
+    });
+    let (st, v) = json_of(hub.api(Method::POST, "/api/oauth/authorize").json(&q)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let code = param(v["redirect"].as_str().unwrap(), "code");
+    let (st, t) = json_of(http().post(hub.url(DEVICE_TOKEN_PATH)).json(&json!({
+        "code": code, "redirectUri": redirect, "codeVerifier": verifier, "deviceName": "Pixel 8", "platform": "android"
+    })))
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    t["key"].as_str().unwrap().to_string()
+}
+
+/// Push notifications (D160): a phone registers with its device key; what waits on the desktop
+/// (a question, a tool approval, a Migo Bridge config change) reaches it as an id and a generic
+/// title only, once each; the config change is approved from the phone and reaches the desktop's
+/// machine; a revoked key's phone hears nothing more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_hears_what_waits_but_not_what_it_says() {
+    let sent: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let hub_work = tempfile::tempdir().unwrap();
+    let rec = sent.clone();
+    let hub = Host::start_with(common::FakeSession::new(hub_work.path()), move |o| {
+        o.push.record = Some(rec);
+    })
+    .await;
+
+    // The desktop, with a machine that has one remote change waiting.
+    let decided: Arc<Mutex<Vec<String>>> = Arc::default();
+    let d2 = decided.clone();
+    let machine: orca_webui::server::MachineFn = Arc::new(move |req| {
+        let d2 = d2.clone();
+        Box::pin(async move {
+            use axum::response::IntoResponse;
+            let path = req.uri().path().to_string();
+            if path == "/api/machine/status" {
+                return axum::Json(json!({"pending": [
+                    {"id": "c1", "who": "bob", "op": "config.apply", "args": {"secret": "the new config"}}
+                ]}))
+                .into_response();
+            }
+            let b = axum::body::to_bytes(req.into_body(), 4096).await.unwrap();
+            d2.lock()
+                .unwrap()
+                .push(format!("{path} {}", String::from_utf8_lossy(&b)));
+            axum::Json(json!({"ok": true})).into_response()
+        })
+    });
+    let desk_work = tempfile::tempdir().unwrap();
+    let agent = AgentSession::new(desk_work.path());
+    let desk = Host::start_with(agent.clone(), |o| {
+        o.sync = Some(SyncOptions {
+            device_name: "Desktop on TESTPC".into(),
+            platform: "windows".into(),
+            version: "test".into(),
+            find_hub: None,
+        });
+        o.machine = Some(machine);
+    })
+    .await;
+    json_of(
+        desk.api(Method::PUT, "/api/settings/sync")
+            .json(&json!({"hubUrl": hub.url(""), "enabled": true})),
+    )
+    .await;
+
+    // The phone registers; a browser session or the launch token cannot.
+    let phone = phone_key(&hub).await;
+    let (st, v) = json_of(keyed(&hub, &phone, Method::GET, "/api/push/status")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["registered"], false);
+    let (st, _) = json_of(
+        hub.api(Method::POST, "/api/push/register")
+            .json(&json!({"token": "tok-admin", "platform": "android"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = json_of(
+        keyed(&hub, &phone, Method::POST, "/api/push/register")
+            .json(&json!({"token": "has spaces", "platform": "android"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, v) = json_of(
+        keyed(&hub, &phone, Method::POST, "/api/push/register")
+            .json(&json!({"token": "tok-phone", "platform": "android"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, v) = json_of(keyed(&hub, &phone, Method::GET, "/api/push/status")).await;
+    assert_eq!(v["registered"], true);
+
+    // Now the desktop signs in and links.
+    let (_, v) = json_of(desk.api(Method::POST, "/api/settings/sync/sign-in")).await;
+    let back = consent(&hub, v["url"].as_str().unwrap()).await;
+    http().get(&back).send().await.unwrap();
+
+    // The machine's waiting change reaches the phone (from the link's first look).
+    let config = eventually("the config notification", async || {
+        let s = sent.lock().unwrap();
+        s.iter().find(|(_, d)| d["kind"] == "config").cloned()
+    })
+    .await;
+    assert_eq!(config.0, "tok-phone");
+    assert_eq!(config.1["id"], "c1");
+    assert_eq!(config.1["title"], "A config change is waiting");
+    let device = config.1["session"].as_str().unwrap().to_string();
+
+    // A question and an approval: one notification each, with nothing of what they say.
+    eventually("the session", async || {
+        let (_, v) = json_of(hub.api(Method::GET, "/api/synced")).await;
+        (v["sessions"].as_array().is_some_and(|l| !l.is_empty())).then_some(())
+    })
+    .await;
+    agent.ask("q9", "What is the launch code?", &["1234", "5678"]);
+    agent.want("p9", "bash");
+    eventually("two more notifications", async || {
+        let s = sent.lock().unwrap();
+        let q = s
+            .iter()
+            .any(|(_, d)| d["kind"] == "question" && d["id"] == "q9");
+        let p = s
+            .iter()
+            .any(|(_, d)| d["kind"] == "permission" && d["id"] == "p9");
+        (q && p).then_some(())
+    })
+    .await;
+    let all = sent.lock().unwrap().clone();
+    let text = serde_json::to_string(&all).unwrap();
+    for secret in ["launch code", "1234", "bash", "the new config", "bob"] {
+        assert!(!text.contains(secret), "{secret} leaked: {text}");
+    }
+    // A later upload of the same session does not announce them again.
+    agent
+        .bus
+        .publish(types::NOTICE, json!({"text": "still here"}));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let count = |k: &str| {
+        sent.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, d)| d["kind"] == k)
+            .count()
+    };
+    assert_eq!(
+        (count("question"), count("permission"), count("config")),
+        (1, 1, 1)
+    );
+
+    // The phone approves the config change: it reaches the desktop's machine.
+    let (st, v) = json_of(
+        keyed(
+            &hub,
+            &phone,
+            Method::POST,
+            &format!("/api/synced/devices/{device}/config/c1"),
+        )
+        .json(&json!({"approve": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(
+        decided.lock().unwrap().clone(),
+        vec![r#"/api/machine/pending/c1 {"approve":true}"#.to_string()]
+    );
+    let (st, _) = json_of(
+        keyed(
+            &hub,
+            &phone,
+            Method::POST,
+            &format!("/api/synced/devices/{device}/config/nope"),
+        )
+        .json(&json!({"approve": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // The phone's key is revoked: it hears nothing more.
+    let (_, keys) = json_of(hub.api(Method::GET, "/api/account/keys")).await;
+    let id = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["name"] == "Pixel 8")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let (st, _) = json_of(hub.api(Method::DELETE, &format!("/api/account/keys/{id}"))).await;
+    assert!(st.is_success());
+    let before = sent.lock().unwrap().len();
+    agent.ask("q10", "Another?", &[]);
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(sent.lock().unwrap().len(), before);
+}

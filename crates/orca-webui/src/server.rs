@@ -96,6 +96,8 @@ pub struct WebUiOptions {
     pub tools: Option<Arc<dyn crate::tools::ToolHost>>,
     /// Sync this app's sessions to a session hub (the desktop app, D160); `None`: never.
     pub sync: Option<crate::sync_client::SyncOptions>,
+    /// Push notifications to phones (FCM, D160): off without the credentials file.
+    pub push: crate::push::PushOptions,
 }
 
 /// Picks a folder with the system dialog, starting in the given one; `None` when cancelled.
@@ -166,6 +168,7 @@ impl WebUiOptions {
             machine: None,
             tools: None,
             sync: None,
+            push: Default::default(),
         }
     }
 }
@@ -201,6 +204,8 @@ pub struct AppState {
     pub synced: Arc<crate::synced::Synced>,
     /// This app's own sync to a session hub (the desktop app, D160); `None`: not here.
     pub sync_client: Option<Arc<crate::sync_client::SyncClient>>,
+    /// Notifications to the users' phones (D160).
+    pub push: Arc<crate::push::Push>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -373,6 +378,12 @@ impl WebUiServer {
             svc
         };
         let _ = projects.github_user.set(github_user.clone());
+        let push = Arc::new(crate::push::Push::new(
+            &options.push,
+            Some(state_home.join("push.json")),
+            login.clone(),
+            reqwest::Client::new(),
+        ));
         let state = Arc::new(AppState {
             github_app,
             github_user,
@@ -387,6 +398,7 @@ impl WebUiServer {
             key_requests: Default::default(),
             sso: Default::default(),
             synced: Arc::new(crate::synced::Synced::new(Some(state_home.join("synced")))),
+            push: push.clone(),
             sync_client: options
                 .sync
                 .clone()
@@ -404,6 +416,9 @@ impl WebUiServer {
         if let Some(c) = &state.sync_client {
             c.start(&state);
         }
+        state
+            .synced
+            .set_hook(Arc::new(move |uid, items| push.pending_changed(uid, items)));
         if let Some(g) = &state.glance {
             g.start(state.http.clone(), state.options.router.clone())
                 .map_err(StartError::BadOptions)?;
@@ -587,6 +602,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(crate::sso::routes())
         .merge(crate::synced::routes())
         .merge(crate::sync_client::routes())
+        .merge(crate::push::routes())
         .merge(crate::webparts::routes())
         .fallback(static_or_index)
         .layer(axum::middleware::from_fn_with_state(
@@ -596,7 +612,7 @@ fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-fn machine_fn(o: &WebUiOptions) -> Option<MachineFn> {
+pub(crate) fn machine_fn(o: &WebUiOptions) -> Option<MachineFn> {
     o.desktop
         .as_ref()
         .and_then(|d| d.machine.clone())
