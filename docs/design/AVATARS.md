@@ -358,6 +358,20 @@ Times are from the end of the audio.
 HA's own pipeline (its STT and TTS entities) is not in these numbers. Its debug view shows them
 once the hookup is made.
 
+### 12.1 Streamed replies, measured (0.16.54, 2026-11-29 evening, no speaker involved)
+
+- **HA's pipeline already streams.** On the "Den Avatar" pipeline (text in, the agent streamed
+  into `tts.piper`, a Wyoming TTS that supports streaming synthesis):
+  - `stream_response` is true, and TTS streaming starts 0.37–0.63 s after the text goes in;
+  - first audio arrives 1.5–2.9 s after the text, median about 1.8 s;
+  - the TTS voice's first chunk takes most of that time (about 1.1–1.3 s).
+- **Device stream** (`listen.rs`, a simulated device streaming in real time):
+  - STT takes 135–200 ms after the VAD cut;
+  - first audio arrived 2.0–2.2 s after the cut, on the model path. The brain model was slow
+    that evening (first text 1.5–3.8 s, against 0.6–0.9 s at 15:00).
+  - The stream's own cost is the VAD's 700 ms end-of-speech hangover plus STT; the rest is the
+    brain and Kokoro.
+
 ## 13. Presence and proactive speech
 
 `crates/orca-avatars/src/presence.rs` works out where people are and speaks to them there.
