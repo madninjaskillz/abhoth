@@ -380,6 +380,7 @@ function TestBox({ id }: { id: string }) {
   const [text, setText] = useState("Turn on the lights");
   const [speak, setSpeak] = useState(true);
   const [asSpeech, setAsSpeech] = useState(false);
+  const [dryRun, setDryRun] = useState(false);
   const [lines, setLines] = useState<Line[]>([]);
   const [busy, setBusy] = useState(false);
   const qc = useQueryClient();
@@ -395,7 +396,7 @@ function TestBox({ id }: { id: string }) {
       const r = await fetch(`${t.base}/avatars/${encodeURIComponent(id)}/test`, {
         method: "POST", credentials: "same-origin", signal: ac.signal,
         headers: { "Content-Type": "application/json", ...t.headers() },
-        body: JSON.stringify({ text, speak, asSpeech }),
+        body: JSON.stringify({ text, speak, asSpeech, dryRun }),
       });
       if (!r.ok || !r.body) {
         const d = await r.json().catch(() => ({}));
@@ -427,7 +428,7 @@ function TestBox({ id }: { id: string }) {
   const done = lines.find((l) => l.type === "done") as (Line & { timings: Timings; text: string }) | undefined;
   const spoken = lines.filter((l) => l.type === "text").map((l) => l.text as string).join("");
   return (
-    <Section title="Test: say something to this avatar" blurb="Runs a real turn (HA calls included) with the transcript, tool calls, spoken sentences, audio and timings. As speech: Sothoth's TTS says it first and the turn starts from that audio, like the end of speech.">
+    <Section title="Test: say something to this avatar" blurb="Runs a real turn (HA calls included, unless it is a dry run) with the transcript, tool calls, spoken sentences, audio and timings. As speech: Sothoth's TTS says it first and the turn starts from that audio, like the end of speech.">
       <div className="flex flex-col gap-2 sm:flex-row">
         <input className={input} value={text} onChange={(e) => setText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !busy && void send()} data-testid="avatar-test-text" />
         <Button size="sm" onClick={() => void send()} disabled={busy || !text.trim()} data-testid="avatar-test-send">
@@ -437,6 +438,7 @@ function TestBox({ id }: { id: string }) {
       <div className="flex flex-wrap gap-3">
         <Check2 checked={speak} onChange={setSpeak} label="Speak the reply (TTS, sentence by sentence)" />
         <Check2 checked={asSpeech} onChange={setAsSpeech} label="As speech (TTS → STT first)" />
+        <Check2 checked={dryRun} onChange={setDryRun} label="Dry run (describe HA calls, make none)" testid="avatar-test-dry" />
       </div>
       {(lines.length > 0 || busy) && (
         <div className="space-y-2" data-testid="avatar-test-out">

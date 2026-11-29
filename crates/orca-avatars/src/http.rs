@@ -644,6 +644,9 @@ pub async fn admin(
             };
             let text = body["text"].as_str().unwrap_or("").to_string();
             let speak = body["speak"].as_bool().unwrap_or(false);
+            let mut a = a;
+            // dry run: HA calls are described, not made (try commands on a live house)
+            a.dry_run = body["dryRun"].as_bool().unwrap_or(false);
             // "as speech": Sothoth's TTS says it first, and the turn starts from that audio
             let audio = if body["asSpeech"].as_bool().unwrap_or(false) && !text.trim().is_empty() {
                 match n.sothoth().speech(&a.tts.model, &a.tts.voice, &text).await {

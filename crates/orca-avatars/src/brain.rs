@@ -249,7 +249,9 @@ async fn fast(
             if !allowed("timer_set") {
                 return None;
             }
-            n.start_timer(&a.id, seconds, &label);
+            if !a.dry_run {
+                n.start_timer(&a.id, seconds, &label);
+            }
             n.store.audit(
                 "avatar",
                 &a.id,

@@ -515,3 +515,34 @@ async fn media_goes_to_the_rooms_tv_and_other_rooms_ask() {
     .await;
     assert!(matches!(r, orca_avatars::tools::Outcome::Ask(q) if q.contains("Kitchen")));
 }
+
+#[tokio::test]
+async fn dry_run_describes_ha_calls_without_making_them() {
+    let w = world().await;
+    let r = http::admin(
+        &w.n,
+        &Method::POST,
+        "/admin/api/avatars/den/test",
+        None,
+        Bytes::from(json!({"text": "turn on the lights", "dryRun": true}).to_string()),
+        "admin",
+    )
+    .await;
+    let (s, b) = body(r).await;
+    assert_eq!(s, 200);
+    assert!(b.contains("Den lights on."), "{b}");
+    assert!(w.ha.calls().is_empty(), "nothing reached HA");
+    let audit = w.n.store.audit_rows(Some("den"), 10);
+    assert!(audit.iter().any(|r| r["action"] == "ha.call.dry"));
+    // a dry-run timer is not started
+    http::admin(
+        &w.n,
+        &Method::POST,
+        "/admin/api/avatars/den/test",
+        None,
+        Bytes::from(json!({"text": "set a timer for 5 minutes", "dryRun": true}).to_string()),
+        "admin",
+    )
+    .await;
+    assert!(w.n.timers_of("den").is_empty());
+}

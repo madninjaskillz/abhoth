@@ -353,7 +353,9 @@ pub async fn run(
                 return Outcome::Result("A timer is 1 second to 24 hours.".into());
             }
             let label = s("label");
-            n.start_timer(&a.id, secs, &label);
+            if !a.dry_run {
+                n.start_timer(&a.id, secs, &label);
+            }
             n.store.audit(
                 "avatar",
                 &a.id,
@@ -379,6 +381,15 @@ pub async fn call(
     service: &str,
     data: Value,
 ) -> String {
+    if a.dry_run {
+        n.store.audit(
+            "avatar",
+            &a.id,
+            "ha.call.dry",
+            json!({"service": format!("{domain}.{service}"), "target": data.get("entity_id")}),
+        );
+        return "Done.".into();
+    }
     let t = Instant::now();
     let r = n.ha().call_service(domain, service, data.clone()).await;
     n.store.audit(

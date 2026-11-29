@@ -90,6 +90,10 @@ pub struct Avatar {
     pub key_hint: String,
     pub created: String,
     pub updated: String,
+    /// Runtime only (the test box's "dry run"): Home Assistant calls are described, not made,
+    /// and timers are not started.
+    #[serde(skip)]
+    pub dry_run: bool,
 }
 
 impl Default for Avatar {
@@ -113,6 +117,7 @@ impl Default for Avatar {
             key_hint: String::new(),
             created: String::new(),
             updated: String::new(),
+            dry_run: false,
         }
     }
 }
