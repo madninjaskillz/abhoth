@@ -189,33 +189,48 @@ beside the existing ones, so a version without Local Engines still reads the fol
    Shipped (5): the image tools resolve like the others; router mode keeps an `imageGen` server
    of its own (on, at another address). Without Local Engines (the CLI) `imageGen` is used as
    before; its keys are under Agent & tools, *Image server without Local Engines* (Advanced).
-6. **A local Sothoth.** See 4.
+6. **A local Sothoth** (0.16.44). See 4. The non-router connection is called **Local Engines**
+   (saved blank, as the old "server" mode was, so older versions read it); edits of the LLM
+   server and the image engine are mirrored into config.json's `lmStudio.*` and `imageGen.*`,
+   and the media tools no longer refuse Wyoming, synth or ComfyUI engines.
+7. **One place for tool settings** (0.16.43). Settings → Tools → `generate_image` has every image
+   setting (Send to: Sothoth Router, a Local Engine or a custom URL; model; /uncensored model;
+   timeout; output folder; the URL and key only for Custom). Agent & tools' image groups are
+   gone; `#settings/images` opens Tools → generate_image.
 
-## 4. The local Sothoth (phase 6)
+## 4. The local Sothoth (phase 6, shipped)
 
-How close it is today:
+When the connection is not a Sothoth Router, the app's machine (MACHINE.md) runs a **local
+Sothoth**: the router's own gateway (`orca_router::server::app`, Mode::Gateway) on a loopback
+port with a per-process key, so chat, `/v1/models`, the media routes and the media tools go
+through the same code a Sothoth Router uses: failover, placement, `x-abhoth-prefer`, an
+unknown media model placed as `auto`, and the request log (`machine/sothoth/requests.jsonl`).
+`ABHOTH_NO_LOCAL_SOTHOTH=1` turns it off.
 
-- `--with-sothoth` (together.rs) already runs the whole router in this process on its own
-  thread and runtime, with self-healing restarts. It listens on ports and reads its own
-  `router.json` / `router.toml`.
-- This Machine already runs the router **in-process for its admin pages** (MACHINE.md 2.3), over
-  `machine/router.toml`, with no socket, and places local requests with the router's own
-  `inventory::place` (`/api/machine/v1`). Its engines run under Migo Bridge's supervisor, not
-  the router's drivers (those are Linux shell templates).
-- The router's media routes (speech, transcription, music, images, ComfyUI) already place on
-  **bridged** machines through the bridge protocol.
+- **What it routes** (`crates/orca-cli/src/local_sothoth.rs`, `build`): managed LLMs placed
+  with the inventory's `inventory::place` and reached over this PC's bridge
+  (`/abhoth-local/<engine>/<card>`, forwarded with `bridges::forward`); unmanaged LLM servers
+  as cards `ep-<id>`, pooled by model name so two servers of one model fail over (the Engine
+  default server's models come from its `/models`, asked every 60 s, and config.json's
+  `lmStudio.models`); Cloud providers as `cloud-<id>` (a name a local engine has is
+  `<id>/<model>`); exposed unmanaged media engines (http:// or tcp://) as servers of their own
+  in the media inventory. Its config is written to `machine/sothoth/router.json` and
+  `inventory.json` for reading (keys stay in `secrets/`).
+- **This PC's engines** join it as a bridge: the machine's supervisor connects to the local
+  hub with a minted token, offering its LLM engines and the media engines exposed as tools.
+- **Access**: every call needs the process key (Bearer or x-api-key); `/admin` is not served;
+  the bridge socket takes its token. It listens on 127.0.0.1 only, so it is exempt from a
+  Sothoth Router's `require_keys` as any loopback caller is.
+- **Sessions** get it as a router-mode overlay (`orca_core::local_sothoth::apply`): base URL
+  and key point at it for the session, never saved; config.json keeps the LLM server. A web
+  host starts its machine before its first session and waits up to 15 s for it.
+- **Media tools**: `media_route::target` sends Local Engines' calls to it with the kind's
+  default engine (or the user's pick) as `x-abhoth-prefer`; `generate_image` does the same.
+- `/api/machine/v1` is a pass-through to it (except `GET models`, still answered locally);
+  `GET /api/machine/local-sothoth` is its status (Local Engines and the connection panel show it).
 
-So the local Sothoth is: the in-process router of This Machine serving its gateway too (no
-socket: the web host calls it as it calls the admin pages), with the PC's own supervisor
-connected to it **as a bridge** over an in-process channel instead of a WebSocket. Every
-engine then goes through the code a real router uses: LLM placement and failover, the media
-adapters (ComfyUI workflows, Wyoming, Stable Audio), Cloud upstreams (phase 2) and unmanaged
-endpoints, leases, `/v1/models`. `/api/machine/v1` becomes a thin pass-through to it, and the
-agent's Local Engines connection uses it.
-
-Work: an in-process bridge transport (the bridge client and hub speak messages; a channel pair
-replaces the socket), a gateway entry for the in-process app, and the overlay of the PC's
-bridge into the local snapshot. That is a release of its own after phases 1-5.
+Not yet: unmanaged media engines on https:// or with a path in the URL (a note says so);
+image generation on an unmanaged ComfyUI needs recipe models in the inventory.
 
 ## 5. Risks
 
