@@ -2,7 +2,8 @@
 //!
 //! * `GET /api/engine-choices`: `{mode, kinds, preferences, error?}`. In router mode `kinds` is
 //!   the Sothoth Router's `GET /v1/abhoth/engines` (each kind's choosable engines with a label
-//!   and a live status); in local mode it is empty for now (the menu hides itself).
+//!   and a live status); in Local Engines mode it is the local Sothoth's, when this host runs
+//!   one (D156 phase 6), else empty (the menu hides itself).
 //! * `PUT /api/engine-preferences` `{"image": "deepthought/C/comfyui", "tts": null}`: set or clear
 //!   (null = "Router chosen") the user's default; answers `{preferences}`.
 //!
@@ -41,20 +42,21 @@ async fn choices(State(state): State<Arc<AppState>>) -> Response {
     let _ = m.load();
     let lm = &m.config.lm_studio;
     let preferences = json!(engine_prefs::all());
-    if !lm.is_router() {
+    let (mode, base, key) = if lm.is_router() {
+        ("router", lm.base_url.clone(), lm.resolve_api_key())
+    } else if let Some(e) = orca_core::local_sothoth::get() {
+        ("local", e.base, e.key)
+    } else {
         return axum::Json(json!({"mode": "local", "kinds": [], "preferences": preferences}))
             .into_response();
-    }
+    };
     let http = orca_core::router_mode::probe_client();
-    let (kinds, error) =
-        match orca_core::router_mode::fetch_engines(&lm.base_url, &lm.resolve_api_key(), &http)
-            .await
-        {
-            Ok(v) => (v.get("kinds").cloned().unwrap_or_else(|| json!([])), None),
-            Err(e) => (json!([]), Some(e)),
-        };
+    let (kinds, error) = match orca_core::router_mode::fetch_engines(&base, &key, &http).await {
+        Ok(v) => (v.get("kinds").cloned().unwrap_or_else(|| json!([])), None),
+        Err(e) => (json!([]), Some(e)),
+    };
     axum::Json(
-        json!({"mode": "router", "kinds": kinds, "preferences": preferences,
+        json!({"mode": mode, "kinds": kinds, "preferences": preferences,
                       "error": error}),
     )
     .into_response()
