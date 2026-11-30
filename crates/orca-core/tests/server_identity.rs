@@ -56,11 +56,10 @@ async fn keyed_ninfer(key: &str) -> FakeOpenAi {
 }
 
 /// A port nobody listens on.
+/// A URL nothing answers on. Port 1 needs root to listen on, so no other test's fake server can
+/// take it (a port freed from `127.0.0.1:0` could be handed to one running in parallel).
 async fn closed_url() -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    drop(l);
-    format!("http://{addr}/v1")
+    "http://127.0.0.1:1/v1".to_string()
 }
 
 #[tokio::test]
