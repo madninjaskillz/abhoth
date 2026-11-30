@@ -15,7 +15,7 @@ import { auditLine, dirty as isDirty, mergeSettings, same, savedEdit, streamSecr
 
 export interface Avatar {
   id: string; name: string; enabled: boolean; area: string; aliases: string[];
-  audio: { kind: string; satellite: string };
+  audio: { kind: string; satellite: string; leadInMs?: number };
   stt: { model: string; language: string };
   answer: { wakeWord: boolean; trigger: boolean };
   brain: { model: string; bigModel: string; toolSet: string; filler: string; instructions: string; fastPath: boolean };
@@ -404,6 +404,9 @@ function Editor({ a, isNew, onChange, pickers, engines, sets }: {
         <Grid>
           <Field label="Names it answers to" hint="Comma separated">
             <Text value={a.aliases.join(", ")} onChange={(v) => set("aliases", v.split(",").map((x) => x.trim()).filter(Boolean))} />
+          </Field>
+          <Field label="Lead-in silence (ms)" hint="Silence before each reply and announcement, for a speaker that cuts off the first word. 0: none">
+            <input type="number" min={0} max={2000} step={50} className={input} value={a.audio.leadInMs ?? 0} onChange={(e) => set("audio", { ...a.audio, leadInMs: Number(e.target.value) || 0 })} data-testid="avatar-lead-in" />
           </Field>
           <Field label="Follow-up window (s)">
             <input type="number" min={0} max={120} className={input} value={a.listening.followUpSeconds} onChange={(e) => set("listening", { ...a.listening, followUpSeconds: Number(e.target.value) || 0 })} />

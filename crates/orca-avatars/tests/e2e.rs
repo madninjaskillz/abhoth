@@ -62,6 +62,7 @@ async fn world() -> World {
             audio: orca_avatars::model::AudioSource {
                 kind: "ha_assist".into(),
                 satellite: "assist_satellite.den_voice".into(),
+                ..Default::default()
             },
             ..Default::default()
         })

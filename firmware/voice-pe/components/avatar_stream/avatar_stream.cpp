@@ -57,6 +57,7 @@ void AvatarStream::set_muted(bool muted) {
 void AvatarStream::stop_reply() {
   this->send_json_(R"({"type":"stop"})");
   this->play_buffer_->reset();
+  this->pending_len_ = 0;
   this->end_playback_ = true;
 }
 
@@ -104,6 +105,7 @@ void AvatarStream::stop_client_() {
   this->running_ = false;
   this->mic_buffer_->reset();
   this->play_buffer_->reset();
+  this->pending_len_ = 0;
   this->set_state_("idle");
   ESP_LOGI(TAG, "Stopped streaming");
 }
@@ -124,8 +126,11 @@ void AvatarStream::ws_event_(void *arg, esp_event_base_t base, int32_t id, void 
     case WEBSOCKET_EVENT_DATA: {
       if (d->op_code == 0x2 || (d->op_code == 0x0 && self->text_partial_.empty())) {
         // reply PCM: straight to the play buffer (waits a little when the speaker is behind)
-        if (d->data_len > 0)
-          self->play_buffer_->write_without_replacement(d->data_ptr, d->data_len, pdMS_TO_TICKS(200));
+        if (d->data_len > 0) {
+          self->got_bytes_ += d->data_len;
+          self->kept_bytes_ +=
+              self->play_buffer_->write_without_replacement(d->data_ptr, d->data_len, pdMS_TO_TICKS(200));
+        }
       } else if (d->op_code == 0x1 || d->op_code == 0x0) {
         self->text_partial_.append(d->data_ptr, d->data_len);
         if (d->payload_offset + d->data_len >= d->payload_len) {
@@ -220,26 +225,36 @@ void AvatarStream::loop() {
     this->speaker_->start();
     this->playing_ = true;
     this->reply_ended_ = false;
+    this->pending_len_ = 0;
+    this->played_bytes_ = 0;
   }
   if (this->end_playback_.exchange(false))
     this->reply_ended_ = true;
   if (this->playing_) {
-    uint8_t pbuf[PLAY_CHUNK];
     while (true) {
-      size_t avail = this->play_buffer_->available();
-      if (avail == 0)
-        break;
-      size_t n = this->play_buffer_->read(pbuf, std::min(avail, PLAY_CHUNK), 0);
-      size_t w = this->speaker_->play(pbuf, n, 0);
-      if (w < n) {
-        // the speaker is full: keep the rest for the next loop
-        // (put back at the front is not possible; hold it with a short blocking play)
-        this->speaker_->play(pbuf + w, n - w, pdMS_TO_TICKS(50));
-        break;
+      if (this->pending_len_ == 0) {
+        size_t avail = this->play_buffer_->available();
+        if (avail == 0)
+          break;
+        this->pending_len_ = this->play_buffer_->read(this->pending_, std::min(avail, PLAY_CHUNK), 0);
+        this->pending_off_ = 0;
+        if (this->pending_len_ == 0)
+          break;
       }
+      // the speaker takes nothing while it starts up (the first half second of a reply used to
+      // be dropped here) and less when it is full: what it does not take waits for the next loop
+      size_t w = this->speaker_->play(this->pending_ + this->pending_off_, this->pending_len_ - this->pending_off_, 0);
+      this->pending_off_ += w;
+      this->played_bytes_ += w;
+      if (this->pending_off_ < this->pending_len_)
+        break;
+      this->pending_len_ = 0;
     }
-    if (this->reply_ended_ && this->play_buffer_->available() == 0 && !this->speaker_->has_buffered_data()) {
+    if (this->reply_ended_ && this->pending_len_ == 0 && this->play_buffer_->available() == 0 &&
+        !this->speaker_->has_buffered_data()) {
       this->speaker_->finish();
+      ESP_LOGI(TAG, "Reply: %u bytes in, %u buffered, %u played", (unsigned) this->got_bytes_.exchange(0),
+               (unsigned) this->kept_bytes_.exchange(0), (unsigned) this->played_bytes_);
       this->playing_ = false;
       this->receiving_ = false;
       this->reply_ended_ = false;

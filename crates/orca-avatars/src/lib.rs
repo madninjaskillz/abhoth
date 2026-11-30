@@ -405,6 +405,7 @@ impl Nyarlathotep {
                 .sothoth()
                 .speech(&a.tts.model, &a.tts.voice, text)
                 .await?;
+            let wav = listen::with_lead_in(wav, a.audio.lead_in_ms.min(2000));
             if let Some((rate, ch, width, pcm)) = listen::parse_wav(&wav) {
                 let per_sec = rate as usize * ch as usize * width as usize;
                 if per_sec > 0 {

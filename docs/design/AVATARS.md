@@ -59,6 +59,7 @@ Older images ignore the `avatars/` folder, so a rollback leaves it in place, unu
   "reply":  {"kind": "source" | "media_player", "entity": ""},
   "media":  {"speaker": "", "tv": "", "ignore": []},    // overrides of the detection
   "listening": {"followUpSeconds": 10, "always": false}, // phase 2
+  // audio.leadInMs: silence before replies and announcements (0: none)
   "keyHint": "e55a"                                     // the key's last 4; the hash is never sent out
 }
 ```
@@ -296,6 +297,12 @@ plus one custom component, `avatar_stream`.
   is dropped before the name check, so its name inside its own reply never counts. When the
   name is not used, a lone filler word ("you", "okay", "i": what STT makes of noise) is not
   a question, even with always-listening on. There is no barge-in.
+- **The start of a reply** (fixed 2026-11-30: the first half second was cut off). The speaker
+  chain takes nothing while it starts up, so the firmware keeps the audio it could not hand
+  over and plays it on the next loop instead of dropping it. It logs each reply as
+  `Reply: N bytes in, N buffered, N played` (the three match when nothing is lost).
+  `audio.leadInMs` (the form's "Lead-in silence", 0 by default) puts silence before every
+  streamed reply and announcement for a speaker that still wakes late; the mic gate covers it.
 - The URL holds the avatar's key and lives in `secrets.yaml`, which is git-ignored. The key is
   never logged.
 

@@ -81,6 +81,15 @@ class AvatarStream : public Component {
   uint32_t reply_rate_{24000};
   uint8_t reply_channels_{1};
   uint8_t reply_width_{2};
+  // reply audio read from the play buffer that the speaker has not taken yet (it takes nothing
+  // while it starts up): played on the next loop, never dropped
+  uint8_t pending_[2048];
+  size_t pending_len_{0};
+  size_t pending_off_{0};
+  // per reply, for the log: what came in, what fitted in the play buffer, what the speaker took
+  std::atomic<uint32_t> got_bytes_{0};
+  std::atomic<uint32_t> kept_bytes_{0};
+  uint32_t played_bytes_{0};
   std::atomic<bool> start_playback_{false};
   std::atomic<bool> end_playback_{false};
 

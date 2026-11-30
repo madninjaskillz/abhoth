@@ -216,6 +216,35 @@ pub fn wav16(samples: &[i16]) -> Vec<u8> {
 }
 
 /// (rate, channels, width, PCM) of a WAV (its `fmt ` and `data` chunks).
+/// `wav` with `ms` of silence in front (the same format); unchanged when it cannot be read.
+pub fn with_lead_in(wav: Vec<u8>, ms: u32) -> Vec<u8> {
+    if ms == 0 {
+        return wav;
+    }
+    let Some((rate, ch, width, pcm)) = parse_wav(&wav) else {
+        return wav;
+    };
+    let frame = ch as usize * width as usize;
+    let pad = (rate as usize * ms as usize / 1000) * frame;
+    let mut data = vec![0u8; pad];
+    data.extend_from_slice(pcm);
+    let mut w = Vec::with_capacity(44 + data.len());
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&ch.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * frame as u32).to_le_bytes());
+    w.extend_from_slice(&(frame as u16).to_le_bytes());
+    w.extend_from_slice(&(width * 8).to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(&data);
+    w
+}
+
 pub fn parse_wav(w: &[u8]) -> Option<(u32, u16, u16, &[u8])> {
     if w.len() < 12 || &w[0..4] != b"RIFF" || &w[8..12] != b"WAVE" {
         return None;
@@ -516,14 +545,28 @@ async fn utterance(
                 let Some((rate, ch, width, pcm)) = parse_wav(&w) else {
                     continue;
                 };
+                let per_sec = (rate as usize) * (ch as usize) * (width as usize);
                 if !started {
                     started = true;
                     state(tx, "speaking").await;
                     send(tx, json!({"type": "audio-start", "rate": rate, "width": width, "channels": ch})).await;
                     first_audio_ms = Some(speech_end.elapsed().as_millis() as u64);
                     first_at = Some(Instant::now());
+                    // the lead-in: silence for a speaker that wakes late (the mic gate covers it,
+                    // it counts in `audio`)
+                    let lead = a.audio.lead_in_ms.min(2000) as usize;
+                    let pad = (per_sec / ch.max(1) as usize / width.max(1) as usize) * lead / 1000
+                        * ch as usize
+                        * width as usize;
+                    if pad > 0 {
+                        audio += Duration::from_millis(lead as u64);
+                        for c in vec![0u8; pad].chunks(2048) {
+                            if tx.send(Message::Binary(c.to_vec().into())).await.is_err() {
+                                return (None, history);
+                            }
+                        }
+                    }
                 }
-                let per_sec = (rate as usize) * (ch as usize) * (width as usize);
                 if per_sec > 0 {
                     audio += Duration::from_secs_f64(pcm.len() as f64 / per_sec as f64);
                 }
@@ -559,6 +602,24 @@ async fn utterance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lead_in_puts_silence_in_front_and_keeps_the_format() {
+        let pcm: Vec<i16> = (0..1600).map(|i| (i % 50) as i16 * 100 + 1).collect();
+        let w = wav16(&pcm);
+        assert_eq!(with_lead_in(w.clone(), 0), w, "0: unchanged");
+        let l = with_lead_in(w, 250);
+        let (rate, ch, width, data) = parse_wav(&l).unwrap();
+        assert_eq!((rate, ch, width), (RATE, 1, 2));
+        let pad = RATE as usize / 4 * 2;
+        assert_eq!(data.len(), pad + 3200);
+        assert!(data[..pad].iter().all(|b| *b == 0), "silence first");
+        assert_eq!(
+            &data[pad..pad + 2],
+            &1i16.to_le_bytes(),
+            "then the speech, whole"
+        );
+    }
 
     fn tone(ms: u32, amp: f32) -> Vec<i16> {
         (0..(RATE * ms / 1000))

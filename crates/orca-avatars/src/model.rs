@@ -131,6 +131,9 @@ pub struct AudioSource {
     pub kind: String,
     /// The room's `assist_satellite.*` entity (the Voice PE), when it has one.
     pub satellite: String,
+    /// Silence (ms) before each reply and announcement, for a speaker that wakes up late and
+    /// would cut off the first word. 0: none (no added latency).
+    pub lead_in_ms: u32,
 }
 
 impl Default for AudioSource {
@@ -138,6 +141,7 @@ impl Default for AudioSource {
         Self {
             kind: "ha_assist".into(),
             satellite: String::new(),
+            lead_in_ms: 0,
         }
     }
 }
