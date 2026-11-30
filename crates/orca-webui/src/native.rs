@@ -690,6 +690,11 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
         if shared.tools_dirty.swap(false, Ordering::SeqCst) {
             reload_tools(&mut session, &shared);
         }
+        // An Abhoth key saved after this session started (Settings > Connection, a key request
+        // approved) goes with this turn: the session's client keeps the key it was made with.
+        if let Some(factory) = &shared.client_factory {
+            refresh_router_key(&mut session, &shared, factory);
+        }
         // Started without a model (D116): the LLM Server settings apply once a model is set,
         // on this session's settings or in config.json (the settings page without a project).
         if session.active_model().is_none()
@@ -745,6 +750,60 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
         }
         rt.block_on(run_one(&mut session, &shared, &text, &source));
     }
+}
+
+/// Router mode: the key in config.json when it is not the session's (saved since the session
+/// started) and the project does not set its own, and a client made again when its key is not
+/// the session's. A key that is not an Abhoth key stays out, as router mode keeps it out at start.
+fn refresh_router_key(session: &mut AgentSession, shared: &Shared, factory: &ClientFactory) {
+    if session.config.demo_mode || !session.config.lm_studio.is_router() {
+        return;
+    }
+    let pinned = shared
+        .overrides
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k == "lmStudio.apiKey" || k == "lmStudio.apiKeyEnv");
+    if !pinned {
+        let mut file = ConfigManager::new(shared.config_home.as_deref());
+        if file.load().is_ok()
+            && let Some((key, env)) =
+                saved_router_key(&session.config.lm_studio, &file.config.lm_studio)
+        {
+            tracing::info!("router key changed in the settings: this session uses the new one");
+            session.config.lm_studio.api_key = key.clone();
+            session.config.lm_studio.api_key_env = env.clone();
+            let mut c = shared.config.lock().unwrap();
+            c.lm_studio.api_key = key;
+            c.lm_studio.api_key_env = env;
+        }
+    }
+    if session.config.lm_studio.primary_model().is_some()
+        && session.client.settings().api_key != session.config.lm_studio.resolve_api_key()
+    {
+        session.client = factory(&session.config);
+    }
+}
+
+/// The key (and key variable) `file` has for the router `session` uses, when it differs from
+/// the session's and may go to the router (an Abhoth key, or none).
+pub fn saved_router_key(
+    session: &orca_core::config::LmStudioConfig,
+    file: &orca_core::config::LmStudioConfig,
+) -> Option<(String, Option<String>)> {
+    let same_router = file.is_router()
+        && orca_core::router_mode::root_of(&file.base_url)
+            == orca_core::router_mode::root_of(&session.base_url);
+    if !same_router || (file.api_key == session.api_key && file.api_key_env == session.api_key_env)
+    {
+        return None;
+    }
+    let key = file.resolve_api_key();
+    if !key.trim().is_empty() && !orca_core::router_mode::is_router_key(&key) {
+        return None;
+    }
+    Some((file.api_key.clone(), file.api_key_env.clone()))
 }
 
 /// A project's overridden settings (D157) over a session's config; a value the schema refuses
