@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/misc";
 import { cn } from "@/lib/utils";
 import { routerCall, routerTransport } from "../routerApi";
 import { Check2, Field, Grid, Select, Text, area, errText, input } from "./formKit";
+import { auditLine, dirty as isDirty, mergeSettings, same, savedEdit, streamSecretLine, syncEdit, type Edit } from "./avatarsModel";
 
 export interface Avatar {
   id: string; name: string; enabled: boolean; area: string; aliases: string[];
@@ -57,7 +58,7 @@ const api = {
   update: (a: Avatar) => routerCall<{ avatar: Avatar }>("PUT", `/avatars/${encodeURIComponent(a.id)}`, a),
   remove: (id: string) => routerCall<{ ok: boolean }>("DELETE", `/avatars/${encodeURIComponent(id)}`),
   rotate: (id: string) => routerCall<{ key: string }>("POST", `/avatars/${encodeURIComponent(id)}/key`),
-  audit: (id: string) => routerCall<{ rows: AuditRow[] }>("GET", `/avatars/${encodeURIComponent(id)}/audit?limit=40`),
+  audit: (id: string) => routerCall<{ rows: AuditRow[] }>("GET", `/avatars/${encodeURIComponent(id)}/audit?limit=100`),
   saveSettings: (s: Settings) => routerCall<Settings>("PUT", "/avatars/settings", s),
   presence: () => routerCall<{ rooms: PresenceRoom[]; speakNow: string[]; multiple: string }>("GET", "/avatars/presence"),
 };
@@ -68,6 +69,7 @@ interface AuditRow { at: string; who: string; avatar: string; action: string; de
 interface Timings {
   at?: string; source?: string; path?: string; models?: string[]; tools?: string[];
   sttMs?: number | null; firstTextMs?: number | null; firstSentenceMs?: number | null; firstAudioMs?: number | null; totalMs?: number;
+  who?: string; heard?: string; said?: string; error?: string;
 }
 
 export function blankAvatar(): Avatar {
@@ -92,7 +94,13 @@ export function AvatarsForms() {
   const pickers = useQuery({ queryKey: ["avatars-ha"], queryFn: api.pickers, refetchInterval: 30000 });
   const engines = useQuery({ queryKey: ["avatars-engines"], queryFn: api.engines, staleTime: 60000 });
   const [sel, setSel] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Avatar | null>(null);
+  // The editor: the server copy it started from and the user's draft. Polls only replace a draft
+  // with no unsaved change (avatarsModel.syncEdit), so an edit is never put back under the user.
+  const [ed, setEd] = useState<Edit<Avatar>>({ sel: null, base: null, draft: null });
+  const draft = ed.draft;
+  const setDraft = (d: Avatar | null) => setEd((e) => ({ ...e, draft: d }));
+  const dirty = isDirty(ed);
+  const [savedAt, setSavedAt] = useState<number | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [key, setKey] = useState<{ id: string; key: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -104,9 +112,17 @@ export function AvatarsForms() {
   }, [avatars, sel, isNew]);
   useEffect(() => {
     if (isNew) return;
-    const a = avatars.find((x) => x.id === sel);
-    setDraft(a ? structuredClone(a) : null);
+    const a = avatars.find((x) => x.id === sel) ?? null;
+    setEd((e) => syncEdit(e, sel, a));
   }, [sel, sum.data, isNew]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Leaving the page with unsaved changes asks first.
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
+  const leaveOk = () => !dirty || window.confirm("Discard the unsaved changes to this avatar?");
   const refresh = () => void qc.invalidateQueries({ queryKey: ["avatars"] });
   const save = useMutation({
     mutationFn: async (a: Avatar): Promise<{ avatar: Avatar; key?: string }> => (isNew ? api.create(a) : api.update(a)),
@@ -115,6 +131,8 @@ export function AvatarsForms() {
       if (r.key) setKey({ id: r.avatar.id, key: r.key });
       setIsNew(false);
       setSel(r.avatar.id);
+      setEd(savedEdit(r.avatar.id, r.avatar));
+      setSavedAt(Date.now());
       refresh();
     },
     onError: (e) => setError(errText(e)),
@@ -137,7 +155,7 @@ export function AvatarsForms() {
           {avatars.map((a) => (
             <button
               key={a.id}
-              onClick={() => { setIsNew(false); setSel(a.id); setKey(null); }}
+              onClick={() => { if (a.id === sel && !isNew) return; if (!leaveOk()) return; setIsNew(false); setSel(a.id); setKey(null); setSavedAt(null); }}
               className={cn("w-full rounded-md border px-3 py-2 text-left text-xs", sel === a.id && !isNew ? "border-primary bg-accent" : "hover:bg-accent/50")}
               data-testid={`avatar-${a.id}`}
             >
@@ -151,7 +169,7 @@ export function AvatarsForms() {
           {avatars.length === 0 && <div className="rounded-md border px-3 py-2 text-xs text-muted-foreground">No avatars yet.</div>}
         </div>
         <div className="flex gap-2">
-          <Button size="sm" variant="outline" onClick={() => { setIsNew(true); setSel(null); setDraft(blankAvatar()); setKey(null); }} data-testid="avatar-new"><Plus /> New avatar</Button>
+          <Button size="sm" variant="outline" onClick={() => { if (!leaveOk()) return; const b = blankAvatar(); setIsNew(true); setSel(null); setEd({ sel: null, base: structuredClone(b), draft: b }); setKey(null); setSavedAt(null); }} data-testid="avatar-new"><Plus /> New avatar</Button>
           <Button size="sm" variant="ghost" onClick={() => setShowSettings((v) => !v)} data-testid="avatar-settings-toggle"><Settings2 /> Settings</Button>
         </div>
       </aside>
@@ -164,6 +182,9 @@ export function AvatarsForms() {
             <div className="flex items-center gap-2">
               <code className="min-w-0 flex-1 break-all rounded bg-muted px-2 py-1">{key.key}</code>
               <Button size="sm" variant="ghost" onClick={() => void navigator.clipboard?.writeText(key.key)} aria-label="Copy"><Copy /></Button>
+              {avatars.find((x) => x.id === key.id)?.urls?.stream && (
+                <Button size="sm" variant="ghost" onClick={() => void navigator.clipboard?.writeText(streamSecretLine(avatars.find((x) => x.id === key.id)!.urls!.stream!, key.key))} data-testid="avatar-key-secret">Copy as ESPHome secret</Button>
+              )}
               <Button size="sm" variant="ghost" onClick={() => setKey(null)}>Done</Button>
             </div>
           </div>
@@ -183,6 +204,12 @@ export function AvatarsForms() {
               <Button size="sm" onClick={() => save.mutate(isNew && !draft.id ? { ...draft, id: slug(draft.name) } : draft)} disabled={save.isPending} data-testid="avatar-save">
                 {save.isPending ? <Loader2 className="animate-spin" /> : <Save />} {isNew ? "Create avatar" : "Save"}
               </Button>
+              {!isNew && dirty && (
+                <Button size="sm" variant="ghost" onClick={() => setEd((e) => ({ ...e, draft: e.base ? structuredClone(e.base) : null }))} data-testid="avatar-revert">Undo changes</Button>
+              )}
+              <span className="self-center text-xs" data-testid="avatar-dirty">
+                {dirty ? <Badge variant="warning">Unsaved changes</Badge> : savedAt ? <Badge variant="success">Saved</Badge> : <span className="text-muted-foreground">No changes</span>}
+              </span>
               {!isNew && (
                 <>
                   <Button size="sm" variant="outline" onClick={() => rotate.mutate(draft.id)} data-testid="avatar-rotate"><KeyRound /> New key</Button>
@@ -192,7 +219,7 @@ export function AvatarsForms() {
             </div>
             {!isNew && <Hookup a={draft} />}
             {!isNew && <TestBox id={draft.id} />}
-            {!isNew && <Recent id={draft.id} />}
+            {!isNew && <Recent id={draft.id} keepText={s.settings.logTranscripts} />}
           </>
         ) : (
           <div className="text-xs text-muted-foreground">Choose an avatar, or make one.</div>
@@ -210,6 +237,14 @@ export function AvatarsForms() {
         />
       )}
     </div>
+  );
+}
+
+function SaveState({ changed, saved, testid }: { changed: boolean; saved: boolean; testid: string }) {
+  return (
+    <span className="text-xs" data-testid={testid}>
+      {changed ? <Badge variant="warning">Unsaved changes</Badge> : saved ? <Badge variant="success">Saved</Badge> : <span className="text-muted-foreground">No changes</span>}
+    </span>
   );
 }
 
@@ -262,7 +297,7 @@ function Editor({ a, isNew, onChange, pickers, engines, sets }: {
     <div className="space-y-3" data-testid="avatar-editor">
       <Section title="Room and source">
         <Grid>
-          <Field label="Name" hint="What people call it (the name it answers to in phase 2)">
+          <Field label="Name" hint="What people call it; it answers to this name">
             <Text value={a.name} onChange={(v) => onChange({ ...a, name: v, id: isNew ? slug(v) : a.id })} testid="avatar-name" />
           </Field>
           <Field label="Id" hint={isNew ? "In its URLs: /avatars/<id>/…" : "Fixed once made"}>
@@ -271,8 +306,8 @@ function Editor({ a, isNew, onChange, pickers, engines, sets }: {
           <Field label="Room" hint="The Home Assistant area: it acts here and only reads the other rooms">
             <Select value={a.area} onChange={(v) => set("area", v)} options={areaOpts} testid="avatar-area" />
           </Field>
-          <Field label="Audio source" hint="Phase 1: Home Assistant Assist (stock Voice PE firmware)">
-            <Select value={a.audio.kind} onChange={(v) => set("audio", { ...a.audio, kind: v })} options={[["ha_assist", "Home Assistant Assist"], ["stream", "Audio stream (phase 2 firmware)"]]} />
+          <Field label="Audio source" hint="A label: stock Voice PE firmware goes through HA Assist; the avatar firmware streams to Sothoth (that works whichever is picked)">
+            <Select value={a.audio.kind} onChange={(v) => set("audio", { ...a.audio, kind: v })} options={[["ha_assist", "Home Assistant Assist"], ["stream", "Audio stream (avatar firmware)"]]} />
           </Field>
           <Field label="Voice satellite" hint="The room's Voice PE (assist_satellite): triggers and timers speak here">
             <Select value={a.audio.satellite} onChange={(v) => set("audio", { ...a.audio, satellite: v })} options={pickOpts(pickers?.satellites.filter((p) => !a.area || p.area === a.area) ?? [], "None")} testid="avatar-satellite" />
@@ -353,7 +388,7 @@ function Editor({ a, isNew, onChange, pickers, engines, sets }: {
           </Field>
         </Grid>
       </Section>
-      <Section title="Listening (phase 2, custom firmware)" blurb="Stored now, used once the thin-client firmware streams audio: the name anywhere in a sentence, then a follow-up window. Unaddressed speech is dropped and never logged; the hardware mute always wins.">
+      <Section title="Listening (avatar firmware)" blurb="Used by a Voice PE running the avatar firmware with Avatar mode on: its name anywhere in a sentence, then the follow-up window. Unaddressed speech is dropped and never logged; the hardware mute always wins.">
         <Grid>
           <Field label="Names it answers to" hint="Comma separated">
             <Text value={a.aliases.join(", ")} onChange={(v) => set("aliases", v.split(",").map((x) => x.trim()).filter(Boolean))} />
@@ -376,6 +411,12 @@ function Hookup({ a }: { a: Avatar }) {
         <div><span className="text-muted-foreground">Conversation agent (Ollama URL; the avatar key as its API key): </span>{u.ollama}</div>
         <div><span className="text-muted-foreground">Trigger: </span>POST {u.trigger} · Authorization: Bearer nya_…{a.keyHint} · {"{\"prompt\": \"…\", \"context\": {…}}"}</div>
         <div><span className="text-muted-foreground">OpenAI-shaped: </span>{u.openai}</div>
+        {u.stream && (
+          <div className="flex flex-wrap items-center gap-1" data-testid="avatar-stream-url">
+            <span className="text-muted-foreground">Voice PE avatar firmware (the ESPHome secret avatar_stream_url; the avatar key in place of &lt;key&gt;): </span>{u.stream}
+            <Button size="sm" variant="ghost" onClick={() => void navigator.clipboard?.writeText(streamSecretLine(u.stream))} aria-label="Copy the ESPHome secret line" data-testid="avatar-stream-copy"><Copy /></Button>
+          </div>
+        )}
       </div>
     </Section>
   );
@@ -501,29 +542,50 @@ function EventLine({ l, id }: { l: Line; id: string }) {
   }
 }
 
-function Recent({ id }: { id: string }) {
+/** The avatar's log: its last turns (from the audit, so they survive a restart) and the audit
+ *  rows. Both poll on their own and never touch the editor above. */
+function Recent({ id, keepText }: { id: string; keepText: boolean }) {
   const one = useQuery({ queryKey: ["avatar-recent", id], queryFn: () => api.one(id), refetchInterval: 15000 });
   const audit = useQuery({ queryKey: ["avatar-audit", id], queryFn: () => api.audit(id), refetchInterval: 15000 });
-  const recent = useMemo(() => [...(one.data?.recent ?? [])].reverse().slice(0, 10), [one.data]);
+  const recent = useMemo(() => [...(one.data?.recent ?? [])].reverse().slice(0, 20), [one.data]);
+  const textNote = keepText ? "" : "What was heard and said is not kept: turn on Settings, \"Keep the text of answered turns\". ";
   return (
     <div className="grid gap-3 xl:grid-cols-2">
-      <Section title="Recent turns" blurb="Speech end (or request) → first text, first sentence, first audio.">
-        <table className="w-full text-[11px]" data-testid="avatar-recent">
-          <thead className="text-muted-foreground"><tr className="text-left"><th>when</th><th>source</th><th>path</th><th>first text</th><th>first audio</th><th>total</th></tr></thead>
-          <tbody>
-            {recent.map((t, i) => (
-              <tr key={i}><td>{t.at?.slice(11, 19)}</td><td>{t.source}</td><td>{t.path}</td><td>{ms(t.firstTextMs)}</td><td>{ms(t.firstAudioMs)}</td><td>{ms(t.totalMs)}</td></tr>
-            ))}
-            {recent.length === 0 && <tr><td colSpan={6} className="text-muted-foreground">No turns since the router started.</td></tr>}
-          </tbody>
-        </table>
+      <Section title="Recent turns" blurb={`What it was asked and what it did, newest first. ${textNote}Speech not addressed to it is never logged.`}>
+        <div className="max-h-80 overflow-y-auto">
+          <table className="w-full text-[11px]" data-testid="avatar-recent">
+            <thead className="text-muted-foreground"><tr className="text-left"><th className="pr-1">when</th><th className="pr-1">from</th><th className="pr-1">heard → said</th><th className="pr-1">model, tools</th><th className="pr-1">first audio</th><th>total</th></tr></thead>
+            <tbody>
+              {recent.map((t, i) => (
+                <tr key={`${t.at}-${i}`} className="align-top">
+                  <td className="pr-1">{t.at?.slice(5, 10)} {t.at?.slice(11, 19)}</td>
+                  <td className="pr-1">{t.source}{t.who ? <div className="text-muted-foreground">{t.who}</div> : null}</td>
+                  <td className="pr-1">
+                    {t.heard || t.said ? <><div>{t.heard}</div><div className="text-muted-foreground">→ {t.said}</div></> : <span className="text-muted-foreground">(text not kept)</span>}
+                    {t.error ? <div className="text-destructive">{t.error}</div> : null}
+                  </td>
+                  <td className="pr-1">{t.path === "fast" ? "fast path" : (t.models ?? []).join(" → ")}{(t.tools ?? []).length ? <div className="text-muted-foreground">{(t.tools ?? []).join(", ")}</div> : null}</td>
+                  <td className="pr-1">{ms(t.firstAudioMs)}</td>
+                  <td>{ms(t.totalMs)}</td>
+                </tr>
+              ))}
+              {recent.length === 0 && <tr><td colSpan={6} className="text-muted-foreground">No turns yet.</td></tr>}
+            </tbody>
+          </table>
+        </div>
         {(one.data?.timers ?? []).length > 0 && <div className="text-[11px]">Timers: {one.data!.timers.map((t) => `${t.label || "timer"} until ${t.ends.slice(11, 19)}`).join(", ")}</div>}
       </Section>
-      <Section title="Audit" blurb="Actions, triggers, looks and turns (no audio; text only when the settings keep transcripts).">
-        <ol className="max-h-64 space-y-0.5 overflow-y-auto font-mono text-[11px]" data-testid="avatar-audit">
+      <Section title="Audit" blurb="Everything it did, newest first: turns, Home Assistant calls (media too), camera looks, triggers, rules and the briefing (dry runs marked), timers and admin changes. Click a row for its full detail.">
+        <ol className="max-h-80 space-y-0.5 overflow-y-auto font-mono text-[11px]" data-testid="avatar-audit">
           {(audit.data?.rows ?? []).map((r, i) => (
-            <li key={i}><span className="text-muted-foreground">{r.at.slice(11, 19)} {r.who} </span>{r.action} <span className="text-muted-foreground">{JSON.stringify(r.detail).slice(0, 140)}</span></li>
+            <li key={`${r.at}-${i}`}>
+              <details>
+                <summary className="cursor-pointer"><span className="text-muted-foreground">{r.at.slice(5, 10)} {r.at.slice(11, 19)} {r.who} </span><span className="font-semibold">{r.action}</span> {auditLine(r.action, r.detail)}</summary>
+                <pre className="whitespace-pre-wrap break-all rounded bg-muted p-1">{JSON.stringify(r.detail, null, 1)}</pre>
+              </details>
+            </li>
           ))}
+          {(audit.data?.rows ?? []).length === 0 && <li className="text-muted-foreground">Nothing yet.</li>}
         </ol>
       </Section>
     </div>
@@ -531,9 +593,14 @@ function Recent({ id }: { id: string }) {
 }
 
 function SettingsBox({ s, engines, onSaved }: { s: Settings; engines?: Engines; onSaved: () => void }) {
+  // What this form started from: a save sends only its own changes over the latest settings, so it
+  // never puts back older rules or briefing from the box below (avatarsModel.mergeSettings).
+  const [init, setInit] = useState<Settings>(s);
   const [d, setD] = useState<Settings>(s);
   const [error, setError] = useState<string | null>(null);
-  const save = useMutation({ mutationFn: api.saveSettings, onSuccess: () => { setError(null); onSaved(); }, onError: (e) => setError(errText(e)) });
+  const [saved, setSaved] = useState(false);
+  const save = useMutation({ mutationFn: api.saveSettings, onSuccess: () => { setError(null); setInit(d); setSaved(true); onSaved(); }, onError: (e) => setError(errText(e)) });
+  const changed = !same(d, init);
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setD({ ...d, [k]: v });
   return (
     <Section title="Nyarlathotep settings" blurb="Where Home Assistant, Frigate and Sothoth are. Tokens and keys stay in their files; only the paths are kept here.">
@@ -555,7 +622,10 @@ function SettingsBox({ s, engines, onSaved }: { s: Settings; engines?: Engines; 
         <Check2 checked={d.logTranscripts} onChange={(v) => set("logTranscripts", v)} label="Keep the text of answered turns in the audit" />
       </Grid>
       {error && <div className="text-xs text-destructive">{error}</div>}
-      <Button size="sm" onClick={() => save.mutate(d)} disabled={save.isPending}>{save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Save settings</Button>
+      <div className="flex items-center gap-2">
+        <Button size="sm" onClick={() => save.mutate(mergeSettings(s, init, d))} disabled={save.isPending} data-testid="avatar-settings-save">{save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Save settings</Button>
+        <SaveState changed={changed} saved={saved} testid="avatar-settings-dirty" />
+      </div>
     </Section>
   );
 }
@@ -569,7 +639,10 @@ function ProactiveBox({ s, onSaved }: { s: Settings; onSaved: () => void }) {
   const [multiple, setMultiple] = useState(s.presenceMultiple ?? "all");
   const [tz, setTz] = useState(s.timeZone ?? "Europe/London");
   const [error, setError] = useState<string | null>(null);
-  const save = useMutation({ mutationFn: api.saveSettings, onSuccess: () => { setError(null); onSaved(); pres.refetch(); }, onError: (e) => setError(errText(e)) });
+  const now = JSON.stringify([rules, brief, rooms, multiple, tz]);
+  const [init, setInit] = useState(now);
+  const [saved, setSaved] = useState(false);
+  const save = useMutation({ mutationFn: api.saveSettings, onSuccess: () => { setError(null); setInit(now); setSaved(true); onSaved(); pres.refetch(); }, onError: (e) => setError(errText(e)) });
   const submit = () => {
     try {
       save.mutate({ ...s, proactive: JSON.parse(rules), briefing: JSON.parse(brief), presence: JSON.parse(rooms), presenceMultiple: multiple, timeZone: tz });
@@ -608,7 +681,10 @@ function ProactiveBox({ s, onSaved }: { s: Settings; onSaved: () => void }) {
         <textarea className="h-28 w-full rounded border bg-background p-2 font-mono text-xs" value={brief} onChange={(e) => setBrief(e.target.value)} data-testid="avatar-briefing-json" />
       </Field>
       {error && <div className="text-xs text-destructive">{error}</div>}
-      <Button size="sm" onClick={submit} disabled={save.isPending}>{save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Save</Button>
+      <div className="flex items-center gap-2">
+        <Button size="sm" onClick={submit} disabled={save.isPending} data-testid="avatar-proactive-save">{save.isPending ? <Loader2 className="animate-spin" /> : <Save />} Save</Button>
+        <SaveState changed={now !== init} saved={saved} testid="avatar-proactive-dirty" />
+      </div>
     </Section>
   );
 }

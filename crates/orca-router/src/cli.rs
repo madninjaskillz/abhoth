@@ -297,6 +297,17 @@ async fn avatars_demo_start() -> Result<Arc<orca_avatars::Nyarlathotep>, String>
         ..Default::default()
     });
     let llm_url = llm.serve().await;
+    // A live house: the den's temperature moves every few seconds, as HA's events do, so the page
+    // polls see changing state (the Avatars tab must not lose edits to that).
+    let house = ha.clone();
+    tokio::spawn(async move {
+        let mut t = 20.0_f64;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            t = if t >= 22.0 { 20.0 } else { t + 0.1 };
+            house.set_state("sensor.den_temperature", &format!("{t:.1}"));
+        }
+    });
     std::mem::forget(ha);
     std::mem::forget(llm);
     let n = orca_avatars::Nyarlathotep::open(None, &llm_url)?;

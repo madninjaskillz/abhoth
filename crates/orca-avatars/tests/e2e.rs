@@ -832,3 +832,109 @@ async fn trigger_speaks_where_people_are_and_dry_runs_say_nothing() {
         "{b}"
     );
 }
+
+/// The Avatars tab's save: the page PUTs the avatar as the summary gave it (urls and all); the
+/// change is in the next summary and survives a restart (the store reopened from its files). The
+/// summary also gives the Voice PE stream URL for the ESPHome secret.
+#[tokio::test]
+async fn an_admin_save_sticks_across_a_summary_and_a_restart() {
+    let w = world().await;
+    let summary = |n: Arc<Nyarlathotep>| async move {
+        let (s, b) = body(
+            http::admin(
+                &n,
+                &Method::GET,
+                "/admin/api/avatars",
+                None,
+                Bytes::new(),
+                "admin",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        v["avatars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == "den")
+            .cloned()
+            .unwrap()
+    };
+    let mut den = summary(w.n.clone()).await;
+    assert_eq!(
+        den["urls"]["stream"],
+        "ws://router.test:8010/avatars/den/stream?key=<key>"
+    );
+    let was = den["listening"]["followUpSeconds"].as_u64().unwrap();
+    den["listening"]["followUpSeconds"] = json!(was + 1);
+    let (s, b) = body(
+        http::admin(
+            &w.n,
+            &Method::PUT,
+            "/admin/api/avatars/den",
+            None,
+            Bytes::from(den.to_string()),
+            "admin",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        summary(w.n.clone()).await["listening"]["followUpSeconds"],
+        json!(was + 1)
+    );
+    let again =
+        Nyarlathotep::open(Some(&w._dir.path().join("avatars")), "http://127.0.0.1:9").unwrap();
+    assert_eq!(
+        again.store.get("den").unwrap().listening.follow_up_seconds as u64,
+        was + 1
+    );
+    assert!(again.store.check_key("den", &w.key), "the key is kept");
+}
+
+/// The Recent turns panel reads the audit, so turns are still there after a restart; what was
+/// heard and said is in them only when the settings keep transcripts.
+#[tokio::test]
+async fn recent_turns_come_from_the_audit_and_survive_a_restart() {
+    let w = world().await;
+    let recent = |n: Arc<Nyarlathotep>| async move {
+        let (s, b) = body(
+            http::admin(
+                &n,
+                &Method::GET,
+                "/admin/api/avatars/den",
+                None,
+                Bytes::new(),
+                "admin",
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        v["recent"].as_array().unwrap().clone()
+    };
+    converse(&w, "turn on the lights", "c1").await;
+    let r = recent(w.n.clone()).await;
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0]["path"], "fast");
+    assert!(
+        r[0]["heard"].is_null(),
+        "no text unless transcripts are kept"
+    );
+    let mut s = w.n.store.settings();
+    s.log_transcripts = true;
+    w.n.store.set_settings(s).unwrap();
+    converse(&w, "turn off the lights", "c2").await;
+    let r = recent(w.n.clone()).await;
+    assert_eq!(r.len(), 2, "oldest first");
+    assert_eq!(r[1]["heard"], "turn off the lights");
+    assert!(r[1]["said"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(r[1]["who"].is_string());
+    let again =
+        Nyarlathotep::open(Some(&w._dir.path().join("avatars")), "http://127.0.0.1:9").unwrap();
+    assert_eq!(recent(again).await.len(), 2, "kept across a restart");
+}

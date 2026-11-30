@@ -498,7 +498,52 @@ fn urls(s: &Settings, a: &Avatar) -> Value {
         "trigger": format!("{base}/avatars/{}/trigger", a.id),
         "converse": format!("{base}/avatars/{}/converse", a.id),
         "openai": format!("{base}/avatars/{}/v1", a.id),
+        // The Voice PE avatar firmware's secret (avatar_stream_url), the key in place of <key>.
+        "stream": format!("{}/avatars/{}/stream?key=<key>", ws_base(&base), a.id),
     })
+}
+
+/// The avatar's last turns, oldest first, from the audit (so they survive a restart): timings,
+/// models, tools, who asked, an error, and what was heard and said when the settings keep
+/// transcripts. Before the audit has any (an in-memory store), the in-memory ring.
+fn recent_turns(n: &Arc<Nyarlathotep>, id: &str) -> Vec<Value> {
+    let mut turns: Vec<Value> = n
+        .store
+        .audit_rows(Some(id), 5_000)
+        .into_iter()
+        .filter(|r| r["action"] == "turn" && r["detail"].is_object())
+        .take(20)
+        .map(|r| {
+            let mut t = r["detail"].clone();
+            t["who"] = r["who"].clone();
+            if t["at"].is_null() {
+                t["at"] = r["at"].clone();
+            }
+            t
+        })
+        .collect();
+    if turns.is_empty() {
+        return n
+            .recent
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+    }
+    turns.reverse();
+    turns
+}
+
+/// `http(s)://` to `ws(s)://` for the device stream.
+fn ws_base(base: &str) -> String {
+    if let Some(r) = base.strip_prefix("https://") {
+        format!("wss://{r}")
+    } else if let Some(r) = base.strip_prefix("http://") {
+        format!("ws://{r}")
+    } else {
+        base.to_string()
+    }
 }
 
 fn summary(n: &Arc<Nyarlathotep>) -> Value {
@@ -684,8 +729,7 @@ pub async fn admin(
                 v["urls"] = urls(&s, &a);
                 json_resp(
                     200,
-                    &json!({"avatar": v, "timers": n.timers_of(id),
-                    "recent": n.recent.lock().unwrap().get(*id).cloned().unwrap_or_default()}),
+                    &json!({"avatar": v, "timers": n.timers_of(id), "recent": recent_turns(n, id)}),
                 )
             }
             None => err(404, "no such avatar"),
