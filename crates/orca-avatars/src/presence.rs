@@ -252,6 +252,15 @@ pub async fn speak_proactively(
         return Err("the avatar is switched off".into());
     }
     a.dry_run = dry;
+    // A rule's (or trigger's) `look`: this turn's look tool uses that camera, not the room's.
+    if let Some(cam) = context
+        .get("look")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        a.camera = look_camera(cam);
+    }
     let view = n.ha().view();
     let all = n.store.list();
     let where_ = targets(&view, &n.store.settings(), &all, &a, room);
@@ -282,6 +291,24 @@ pub async fn speak_proactively(
     );
     detail["text"] = json!(text);
     Ok(detail)
+}
+
+/// The camera a rule names: `camera.*` through HA, `rtsp://…` with ffmpeg, else a Frigate name.
+pub fn look_camera(cam: &str) -> crate::model::Camera {
+    let mut c = crate::model::Camera::default();
+    if cam.starts_with("rtsp://") || cam.starts_with("rtsps://") {
+        c.kind = "rtsp".into();
+        c.url = cam.into();
+    } else {
+        c.kind = if cam.starts_with("camera.") {
+            "ha"
+        } else {
+            "frigate"
+        }
+        .into();
+        c.entity = cam.into();
+    }
+    c
 }
 
 /// Today's first three stories from the news pipeline's script (`<dir>/<date>/script.json`):

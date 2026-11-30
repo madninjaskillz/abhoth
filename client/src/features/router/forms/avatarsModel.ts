@@ -73,7 +73,7 @@ export function auditLine(action: string, detail: unknown): string {
     case "ha.call.dry":
       return `${action === "ha.call.dry" ? "(dry run) " : ""}${str(d.service)} ${str(d.target)}${d.ok === false || d.error ? ` · failed ${str(d.error)}` : ""}`;
     case "look":
-      return `camera ${str(d.camera)} · ${str(d.model)} · grab ${secs(d.grabMs)} · total ${secs(d.totalMs)}${d.ok === false ? " · failed" : ""}`;
+      return `camera ${str(d.entity) || str(d.camera)} · ${str(d.model)} · grab ${secs(d.grabMs)} · total ${secs(d.totalMs)}${d.ok === false ? " · failed" : ""}`;
     case "proactive":
     case "proactive.dry": {
       const rooms = Array.isArray(d.rooms) ? (d.rooms as Detail[]).map((r) => `${str(r.area)}${r.ok === false ? " (failed)" : ""}`).join(", ") : "";

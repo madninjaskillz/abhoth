@@ -219,7 +219,14 @@ async fn trigger(n: &Arc<Nyarlathotep>, a: Avatar, body: Value, who: &str) -> Re
             json!({"room": room, "dryRun": dry, "prompt": prompt.chars().take(200).collect::<String>()}),
         );
         let n2 = n.clone();
-        let ctx = body.get("context").cloned().unwrap_or(Value::Null);
+        let mut ctx = body.get("context").cloned().unwrap_or(Value::Null);
+        // `look`: the camera this trigger is about (its look tool uses it, not the room's).
+        if let Some(l) = body["look"].as_str().filter(|l| !l.trim().is_empty()) {
+            if !ctx.is_object() {
+                ctx = json!({});
+            }
+            ctx["look"] = json!(l.trim());
+        }
         let id = a.id.clone();
         let who = who.to_string();
         let job = async move {

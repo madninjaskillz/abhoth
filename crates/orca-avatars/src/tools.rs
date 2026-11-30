@@ -428,7 +428,7 @@ pub async fn look(n: &Arc<Nyarlathotep>, a: &Avatar, question: &str) -> Result<S
         "avatar",
         &a.id,
         "look",
-        json!({"camera": a.camera.kind, "model": model, "grabMs": grab_ms,
+        json!({"camera": a.camera.kind, "entity": a.camera.entity, "model": model, "grabMs": grab_ms,
                "totalMs": t.elapsed().as_millis() as u64, "bytes": jpeg.len(), "ok": r.is_ok()}),
     );
     r

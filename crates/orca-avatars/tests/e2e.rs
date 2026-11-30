@@ -938,3 +938,77 @@ async fn recent_turns_come_from_the_audit_and_survive_a_restart() {
         Nyarlathotep::open(Some(&w._dir.path().join("avatars")), "http://127.0.0.1:9").unwrap();
     assert_eq!(recent(again).await.len(), 2, "kept across a restart");
 }
+
+/// A rule's `look` (the doorbell rule's camera.drive_camera) is the camera its turn looks
+/// through, never the avatar's own room camera; a trigger's `look` likewise; without one, the
+/// room camera. The audit names the camera.
+#[tokio::test]
+async fn a_rules_look_uses_the_rules_camera_not_the_room_camera() {
+    let w = world().await;
+    let v = orca_avatars::presence::speak_proactively(
+        &w.n,
+        "den",
+        "The doorbell was pressed. Tell them who is there.",
+        json!({"entity": "binary_sensor.drive_camera_person_occupancy", "look": "camera.drive_camera"}),
+        "own",
+        true,
+        "rule: someone at the front",
+    )
+    .await
+    .unwrap();
+    assert!(v["text"].as_str().is_some_and(|t| !t.is_empty()), "{v}");
+    assert_eq!(
+        *w.ha.frames.lock().unwrap(),
+        vec!["camera.drive_camera".to_string()]
+    );
+    let look =
+        w.n.store
+            .audit_rows(Some("den"), 50)
+            .into_iter()
+            .find(|r| r["action"] == "look")
+            .unwrap();
+    assert_eq!(look["detail"]["entity"], "camera.drive_camera");
+    assert_eq!(
+        w.n.store.get("den").unwrap().camera.entity,
+        "camera.den_camera",
+        "the avatar is unchanged"
+    );
+
+    // the trigger webhook's `look`
+    w.ha.frames.lock().unwrap().clear();
+    let (s, b) = body(
+        http::public(
+            &w.n,
+            &Method::POST,
+            "/avatars/den/trigger",
+            &auth(&w.key),
+            Bytes::from(json!({"prompt": "The doorbell was pressed. Tell them who is there.", "look": "camera.drive_camera", "dryRun": true}).to_string()),
+            "ha",
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        *w.ha.frames.lock().unwrap(),
+        vec!["camera.drive_camera".to_string()]
+    );
+
+    // no `look`: the room camera
+    w.ha.frames.lock().unwrap().clear();
+    orca_avatars::presence::speak_proactively(
+        &w.n,
+        "den",
+        "The doorbell was pressed. Tell them who is there.",
+        json!({}),
+        "own",
+        true,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *w.ha.frames.lock().unwrap(),
+        vec!["camera.den_camera".to_string()]
+    );
+}

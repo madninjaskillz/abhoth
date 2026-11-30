@@ -26,6 +26,8 @@ pub struct FakeHa {
     pub states: Mutex<Vec<Value>>,
     /// Every call_service received: {domain, service, target, service_data}.
     pub calls: Mutex<Vec<Value>>,
+    /// Every camera frame fetched through the camera proxy (the entity ids).
+    pub frames: Mutex<Vec<String>>,
     events: broadcast::Sender<Value>,
 }
 
@@ -72,6 +74,7 @@ impl FakeHa {
                 json!({"entity_id": "cover.den_blind", "state": "open", "attributes": {"friendly_name": "Den blind"}}),
                 json!({"entity_id": "sensor.den_temperature", "state": "20.5", "attributes": {"friendly_name": "Den temperature", "unit_of_measurement": "°C"}}),
                 json!({"entity_id": "camera.den_camera", "state": "recording", "attributes": {"friendly_name": "Den camera"}}),
+                json!({"entity_id": "camera.drive_camera", "state": "recording", "attributes": {"friendly_name": "Drive camera"}}),
                 json!({"entity_id": "media_player.kitchen", "state": "playing", "attributes": {"friendly_name": "Kitchen", "device_class": "speaker", "supported_features": 8322623}}),
                 json!({"entity_id": "light.kitchen", "state": "on", "attributes": {"friendly_name": "Kitchen light"}}),
                 json!({"entity_id": "assist_satellite.office_voice", "state": "idle", "attributes": {"friendly_name": "Office Voice"}}),
@@ -80,6 +83,7 @@ impl FakeHa {
                 json!({"entity_id": "binary_sensor.kitchen_dog_occupancy", "state": "on", "attributes": {"friendly_name": "Kitchen dog", "device_class": "occupancy"}}),
             ]),
             calls: Mutex::new(Vec::new()),
+            frames: Mutex::new(Vec::new()),
             events,
         })
     }
@@ -155,7 +159,7 @@ pub const JPEG: &[u8] = &[
     0xD9,
 ];
 
-async fn ha_camera(headers: HeaderMap, uri: Uri) -> Response {
+async fn ha_camera(State(ha): State<Arc<FakeHa>>, headers: HeaderMap, uri: Uri) -> Response {
     let ok = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -163,9 +167,11 @@ async fn ha_camera(headers: HeaderMap, uri: Uri) -> Response {
     if !ok {
         return (axum::http::StatusCode::UNAUTHORIZED, "no").into_response();
     }
-    if !uri.path().ends_with("camera.den_camera") {
+    let entity = uri.path().rsplit('/').next().unwrap_or("").to_string();
+    if entity != "camera.den_camera" && entity != "camera.drive_camera" {
         return (axum::http::StatusCode::NOT_FOUND, "no camera").into_response();
     }
+    ha.frames.lock().unwrap().push(entity);
     ([("content-type", "image/jpeg")], JPEG.to_vec()).into_response()
 }
 
