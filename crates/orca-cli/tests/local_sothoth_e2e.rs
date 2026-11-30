@@ -285,7 +285,8 @@ async fn a_pc_with_no_router_routes_its_own_engines_through_the_local_sothoth() 
         .iter()
         .filter_map(|x| x["id"].as_str())
         .collect();
-    assert_eq!(ids, vec!["m"], "{v}");
+    // and `auto` (the router picks a live one), last
+    assert_eq!(ids, vec!["m", "auto"], "{v}");
 
     // chat: both servers take requests for `m`
     let chat = |http: reqwest::Client| {
