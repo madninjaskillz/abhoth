@@ -88,6 +88,8 @@ pub struct WebUiOptions {
     pub glance: Option<crate::glance::GlanceOptions>,
     /// Set when the server backs the desktop window (`abhoth --desktop`, D110).
     pub desktop: Option<DesktopHooks>,
+    /// Restore tabs on launch: keep each tab's conversation and resume it (none: not kept).
+    pub sessions: Option<crate::projects::saved::SessionKeeping>,
     /// This machine (MACHINE.md) without the desktop window (every `--hostui` unless
     /// `--hostui-no-machine`, D156): its page at
     /// /machine.html for the host's admins. The desktop app passes its handler in [`DesktopHooks`].
@@ -165,6 +167,7 @@ impl WebUiOptions {
             bench: None,
             glance: None,
             desktop: None,
+            sessions: None,
             machine: None,
             tools: None,
             sync: None,
@@ -273,7 +276,12 @@ impl WebUiServer {
                 .clone()
                 .unwrap_or_else(ProjectStore::default_path),
         );
-        let projects = ProjectManager::new(store, session, options.session_factory.clone());
+        let projects = ProjectManager::with_sessions(
+            store,
+            session,
+            options.session_factory.clone(),
+            options.sessions.clone(),
+        );
         let hub = Hub::new(options.resume_grace);
         hub.attach_projects(&projects);
         let state_home = projects.store().state_dir();

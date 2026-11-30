@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { brandName } from "@/lib/brand";
-import { Mascot, MascotThinking, MoodBadge, useMoods } from "@/components/Mascot";
-import { emptyStateMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, LONG_TURN_MS, type Mood } from "@/lib/moods";
+import { Mascot, MoodBadge, WorkingMascot, useMoods } from "@/components/Mascot";
+import { emptyStateMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, workingRow, LONG_TURN_MS, type Mood } from "@/lib/moods";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -137,6 +137,7 @@ export function TranscriptList({ items, busy, empty, testId = "transcript", work
   // The face at the end of each response (lib/moods.ts), unless moods are off.
   const moodsOn = useMoods((s) => s.on);
   const moods = useMemo(() => (moodsOn ? turnMoods(items) : null), [items, moodsOn]);
+  const working = workingRow(busy, items);
 
   // Follow the stream unless the user scrolled up.
   const onScroll = () => {
@@ -155,9 +156,9 @@ export function TranscriptList({ items, busy, empty, testId = "transcript", work
         {items.map((item) => (
           <Item key={item.key} item={item} media={media.get(item.key)?.join("\n")} mood={moods?.get(item.key)} />
         ))}
-        {busy && !items.some((i) => (i.kind === "assistant" || i.kind === "thinking") && i.streaming) && (
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <MascotThinking mood={workingMood} /> working…
+        {working.show && (
+          <div className="flex items-center gap-3 pt-1 text-xs text-muted-foreground" data-testid="working">
+            <WorkingMascot mood={workingMood} size={working.size} /> {working.label}
           </div>
         )}
       </div>

@@ -695,6 +695,10 @@ export interface ProjectList {
   primary: string;
   canAdd: boolean;
   projects: Project[];
+  /** Restore tabs on launch (desktop.restoreTabs): reopen each project's editor tabs too. */
+  restoreTabs?: boolean;
+  /** The tab to show first (the session `--resume <id>` opened). */
+  focus?: string | null;
 }
 
 export interface Worktree {

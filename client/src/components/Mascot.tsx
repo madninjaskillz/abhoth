@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { cn } from "@/lib/utils";
-import { moodLabel, moodsEnabled, setMoodsEnabled, type Mood } from "@/lib/moods";
+import { WORKING_MASCOT_SIZE, moodLabel, moodsEnabled, setMoodsEnabled, type Mood } from "@/lib/moods";
 // Imported, not in public/: the build gives each file a content-hashed name (assets/…-<hash>.webp),
 // so no browser can show a cached copy of an older image that was served at the same path
 // (the OpenOrca build served its orca at /brand/mascot-256.webp).
@@ -89,7 +89,32 @@ export function MascotBadge({ className }: { className?: string }) {
   return <img src={badge64} width={22} height={22} alt="" aria-hidden draggable={false} className={cn("size-[22px] select-none", className)} />;
 }
 
-/** A tiny mascot beside "working…" while the agent streams: a slow fade, no movement. `mood`: its live face. */
+/**
+ * The mascot beside "working…" in the chat while a turn runs, large enough to read its face
+ * (`mood`: the live one; none: the neutral mascot). It grows in and its glow breathes; the
+ * face itself stays fully visible. With reduced motion it just appears.
+ */
+export function WorkingMascot({ mood, size = WORKING_MASCOT_SIZE }: { mood?: Mood | null; size?: number }) {
+  const src = mood ? moodSrc(mood, size) : size <= 64 ? mascot128 : mascot256;
+  return (
+    <span className="mascot-working relative inline-block shrink-0" style={{ width: size, height: size }} data-testid="working-mascot" data-size={size} data-mood={mood ?? undefined}>
+      <span className="mascot-glow mascot-glow-pulse absolute inset-[-12%] rounded-full" aria-hidden />
+      <img
+        key={src}
+        src={src}
+        width={size}
+        height={size}
+        alt={mood ? `Abhoth is ${moodLabel(mood)}` : ""}
+        aria-hidden={mood ? undefined : true}
+        draggable={false}
+        className={cn("relative select-none", mood && "mood-in")}
+        style={{ width: size, height: size }}
+      />
+    </span>
+  );
+}
+
+/** A tiny mascot in an agent bar while the Lead runs: a slow fade, no movement. `mood`: its live face. */
 export function MascotThinking({ mood }: { mood?: Mood | null }) {
   if (mood) return <MoodBadge mood={mood} size={16} className="mascot-thinking size-4" />;
   return <img src={badge64} width={16} height={16} alt="" aria-hidden draggable={false} className="mascot-thinking size-4 select-none" />;

@@ -675,8 +675,9 @@ Usage:
   (the old names still work: router, bridge, supervisor, --with-router, --with-supervisor)
 
 Common options:
-  -c, --continue                 continue the last session
-  -r, --resume <id>              resume a session
+  -c, --continue                 continue the last session (in this folder, else anywhere)
+  -r, --resume [<id>]            resume a session (without an id: pick one from a list)
+  {bin} sessions [--all]        list the saved sessions (ids for --resume)
   --profile <name>               use a profile from the profile server
   --mode <name>                  agent mode for this run
   --engine <native|claude|codex> the agent engine
@@ -703,6 +704,14 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
     #[cfg(feature = "router")]
     if raw.first().map(String::as_str) == Some("router") {
         return orca_router::cli::run(raw[1..].to_vec()).await;
+    }
+    // `abhoth sessions`: the saved sessions, most recent first (resume one with --resume <id>).
+    if raw.first().map(String::as_str) == Some("sessions") {
+        let home = orca_core::config::default_config_dir();
+        return Ok(sessions::list_command(
+            &raw[1..],
+            &orca_core::session::SessionManager::new(&home),
+        ));
     }
     // `abhoth engine validate|index|fit|schema` (engine packages, docs/ENGINE-PACKAGES.md).
     if raw.first().map(String::as_str) == Some("engine") {
@@ -875,7 +884,11 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
             eprintln!("{notice}");
         }
         let overlay = orca_core::config::schema::ProfileOverlay::of(&manager);
-        return hostui::run(h, config, cwd, overlay).await;
+        // --continue / --resume [<id>]: the tabs resume their sessions; --resume <id> opens in
+        // that session's folder.
+        let resume = hostui::Resume::of(&args, &config_dir);
+        let cwd = resume.folder.clone().unwrap_or(cwd);
+        return hostui::run(h, config, cwd, overlay, resume).await;
     }
 
     // Sweep checkpoint snapshots older than a week (best effort, in the background).
@@ -892,6 +905,7 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
         sessions::Restore::Resumed(r) => Some(r),
         sessions::Restore::NotFound => return Ok(0),
         sessions::Restore::Unreadable => return Ok(1),
+        sessions::Restore::NotPicked { code } => return Ok(code),
     };
     // A bridged session resumes on its engine (and the CLI's own session) unless --engine says
     // otherwise.

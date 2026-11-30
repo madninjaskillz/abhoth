@@ -132,10 +132,15 @@ async fn list(
     } else {
         String::new()
     };
+    // Restore tabs on launch: the client reopens each tab's editor tabs too; after
+    // `--resume <id>` the primary tab (that session's) is shown first.
+    let keeping = s.projects.sessions.as_ref();
     axum::Json(json!({
         "primary": primary,
         "canAdd": s.projects.can_add_projects() && (p.admin || !user_roots(&s).is_empty()),
         "projects": projects,
+        "restoreTabs": keeping.is_some_and(|k| k.restores()),
+        "focus": keeping.filter(|k| k.resumes() && !primary.is_empty()).map(|_| primary.clone()),
     }))
     .into_response()
 }

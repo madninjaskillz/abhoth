@@ -81,6 +81,35 @@ impl SessionManager {
         existing_id: Option<&str>,
         engine: &EngineRef,
     ) -> Result<String, SessionError> {
+        self.save_from(messages, title, existing_id, engine, current_dir_string())
+    }
+
+    /// [`Self::save_with_engine`] for a conversation that ran in `cwd` rather than this
+    /// process's folder (a web UI or desktop project tab), always as `id`.
+    pub fn save_in(
+        &self,
+        messages: &[ChatMessage],
+        id: &str,
+        engine: &EngineRef,
+        cwd: &Path,
+    ) -> Result<String, SessionError> {
+        self.save_from(
+            messages,
+            None,
+            Some(id),
+            engine,
+            Some(cwd.display().to_string()),
+        )
+    }
+
+    fn save_from(
+        &self,
+        messages: &[ChatMessage],
+        title: Option<&str>,
+        existing_id: Option<&str>,
+        engine: &EngineRef,
+        working_directory: Option<String>,
+    ) -> Result<String, SessionError> {
         std::fs::create_dir_all(&self.dir)?;
         let mut session = messages_to_session(messages);
         session.engine = engine.engine.clone();
@@ -91,7 +120,7 @@ impl SessionManager {
         session.title = title
             .map(str::to_string)
             .unwrap_or_else(|| generate_title(messages));
-        session.working_directory = current_dir_string();
+        session.working_directory = working_directory;
         self.write(&session)?;
         tracing::info!("Session saved: {} ({})", session.id, session.title);
         Ok(session.id)
@@ -109,7 +138,11 @@ impl SessionManager {
     }
 
     /// `LoadAsync`: `None` when there is no such session.
+    /// An id that is not a plain file name (see [`is_session_id`]) names no session.
     pub fn load(&self, id: &str) -> Result<Option<SessionData>, SessionError> {
+        if !is_session_id(id) {
+            return Ok(None);
+        }
         let path = self.path(id);
         if !path.is_file() {
             return Ok(None);
@@ -247,6 +280,15 @@ impl SessionManager {
             Err(e) => tracing::warn!("Failed to auto-save session: {e}"),
         }
     }
+}
+
+/// A session id as files are named: letters, digits, `-` and `_` (never a path).
+pub fn is_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn read_session(path: &Path) -> Result<SessionData, SessionError> {

@@ -175,8 +175,12 @@ export const SETTINGS_TABS: TabDef[] = [
     label: "Desktop app",
     kind: "config",
     group: "app",
-    blurb: "The desktop app's window: its title bar, and closing to the tray.",
-    groups: [{ title: "Window", blurb: "Applies to this desktop app's window.", keys: ["desktop.closeToTray", "desktop.systemTitleBar"], section: "Desktop" }],
+    blurb: "The desktop app's window: its title bar, closing to the tray, and the tabs it opens with.",
+    keywords: ["restore", "restore tabs", "resume", "continue", "launch", "startup", "tabs", "session", "sessions"],
+    groups: [
+      { title: "Window", blurb: "Applies to this desktop app's window.", keys: ["desktop.closeToTray", "desktop.systemTitleBar"], section: "Desktop" },
+      { title: "Startup", blurb: "When the app starts.", keys: ["desktop.restoreTabs"], section: "Desktop" },
+    ],
     visible: desktopAdmins,
   },
   {

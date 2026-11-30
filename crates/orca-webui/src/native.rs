@@ -26,13 +26,13 @@ use orca_core::live::{
     LiveAgent, LiveEngineResult, LiveEventBus, LivePermission, LiveQuestion, LiveSnapshot,
     LiveTranscriptItem, reasons, truncate, types,
 };
-use orca_core::session::EngineRef;
+use orca_core::session::{EngineRef, SessionManager};
 use serde_json::json;
 
 use crate::bridge::{EngineView, LiveBridgeView, SharedEngineView, auth_of, decorate_agents};
 use crate::live::{
-    AgentHost, LiveAgentMessageResult, LiveAgentTranscript, LiveSession, SettingChange,
-    engine_result,
+    AgentHost, LiveAgentMessageResult, LiveAgentTranscript, LiveSession, SavedSession,
+    SettingChange, engine_result,
 };
 use crate::util::{group_thousands, utf16_len};
 
@@ -401,6 +401,18 @@ struct Shared {
     /// The conversation's bridge engine and its CLI session (resumed on the next bridge turn).
     engine_ref: Mutex<EngineRef>,
     agents: Option<Arc<dyn AgentHost>>,
+    /// Where the conversation is saved after each turn (restore tabs on launch).
+    saved: Mutex<Option<Keep>>,
+}
+
+/// A kept conversation: its file, the restored messages the worker takes before the next
+/// turn, and the chat notice where the restored part ends.
+struct Keep {
+    dir: PathBuf,
+    id: String,
+    pending: Option<Vec<ChatMessage>>,
+    /// The notice, its level, and how many messages the restored part had.
+    notice: Option<(String, bool, usize)>,
 }
 
 /// The Tools tab's settings (tool sets, model assignments, custom tools, the old lists) from
@@ -601,6 +613,7 @@ impl AgentLiveSession {
             engine_view,
             engine_ref: Mutex::new(EngineRef::default()),
             agents,
+            saved: Mutex::new(None),
         });
         // The bridge CLI's progress.js bars show with the agents.
         let weak = Arc::downgrade(&shared);
@@ -657,6 +670,17 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
     rt.block_on(verify_engine(&mut session, &shared));
     let mut prepared = false;
     while let Some((text, source)) = shared.queue.wait() {
+        // A restored conversation (restore tabs on launch) becomes the model's context.
+        let restored = shared
+            .saved
+            .lock()
+            .unwrap()
+            .as_mut()
+            .and_then(|k| k.pending.take());
+        if let Some(messages) = restored {
+            session.messages = messages;
+            prepared = false;
+        }
         let choice = {
             let mut c = shared.choice.lock().unwrap();
             let pending = std::mem::take(&mut c.pending);
@@ -910,6 +934,28 @@ async fn run_bridge(
     }
 }
 
+/// Save the conversation where [`LiveSession::keep_saved`] said (when `session.autoSave` is on
+/// and there is more than the system prompt). A failure is logged; the turn goes on.
+fn save_conversation(session: &AgentSession, shared: &Shared) {
+    let target = shared
+        .saved
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|k| (k.dir.clone(), k.id.clone()));
+    let Some((dir, id)) = target else { return };
+    if !session.config.session.auto_save || !session.messages.iter().any(|m| m.role != Role::System)
+    {
+        return;
+    }
+    let engine = shared.engine_ref.lock().unwrap().clone();
+    if let Err(e) =
+        SessionManager::with_dir(dir).save_in(&session.messages, &id, &engine, &session.ctx.cwd)
+    {
+        tracing::warn!("web UI session: could not save session {id}: {e}");
+    }
+}
+
 /// A native turn's `turnEnd` outcome and reason (`orca_core::live::reasons`).
 fn native_turn_end(r: &Result<TurnEnd, AgentError>) -> (&'static str, Option<&'static str>) {
     match r {
@@ -969,6 +1015,7 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
     }
     shared.cancel.lock().unwrap().take();
     *shared.history.lock().unwrap() = session.messages.clone();
+    save_conversation(session, shared);
     bus.publish_turn_end_with(
         started.elapsed().as_millis() as i64,
         session.total_output_tokens - tokens_before,
@@ -1001,6 +1048,10 @@ impl LiveSession for AgentLiveSession {
         } else {
             messages.len()
         };
+        let (session_id, notice) = match self.shared.saved.lock().unwrap().as_ref() {
+            Some(k) => (Some(k.id.clone()), k.notice.clone()),
+            None => (self.session_id.clone(), None),
+        };
         let (model, uncensored) = {
             let config = self.shared.config.lock().unwrap();
             (
@@ -1009,7 +1060,7 @@ impl LiveSession for AgentLiveSession {
             )
         };
         Ok(LiveSnapshot {
-            session_id: self.session_id.clone(),
+            session_id,
             title: None,
             working_directory: self.working_directory.clone(),
             mode: self.mode.clone(),
@@ -1017,7 +1068,7 @@ impl LiveSession for AgentLiveSession {
             busy: in_turn,
             queued: self.shared.queue.len() as i32,
             last_seq: seq,
-            history: to_transcript(&messages[..up_to]),
+            history: with_notice(&messages[..up_to], notice),
             current_turn: if in_turn { turn } else { Vec::new() },
             agents: self.shared.agents(),
             slots: None,
@@ -1257,6 +1308,24 @@ impl LiveSession for AgentLiveSession {
         self.shared.config_dirty.store(true, Ordering::SeqCst);
     }
 
+    fn keep_saved(&self, saved: SavedSession) {
+        let mut pending = None;
+        let mut restored_len = 0;
+        if let Some(data) = &saved.restored {
+            let messages = orca_core::session::session_to_messages(data);
+            restored_len = messages.iter().filter(|m| m.role != Role::System).count();
+            *self.shared.history.lock().unwrap() = messages.clone();
+            *self.shared.engine_ref.lock().unwrap() = EngineRef::of(data);
+            pending = Some(messages);
+        }
+        *self.shared.saved.lock().unwrap() = Some(Keep {
+            dir: saved.dir,
+            id: saved.id,
+            pending,
+            notice: saved.notice.map(|n| (n, saved.warn, restored_len)),
+        });
+    }
+
     async fn get_agent_transcript(&self, agent_id: &str) -> Option<LiveAgentTranscript> {
         self.agents.as_ref()?.transcript(agent_id).await
     }
@@ -1296,6 +1365,35 @@ impl LiveSession for AgentLiveSession {
             let _ = tokio::task::spawn_blocking(move || h.join()).await;
         }
     }
+}
+
+/// [`to_transcript`] with the restore notice (`text`, warning, restored messages after the
+/// system prompt) after the restored part, as a "notice" item (`isError`: a warning).
+fn with_notice(
+    messages: &[ChatMessage],
+    notice: Option<(String, bool, usize)>,
+) -> Vec<LiveTranscriptItem> {
+    let Some((text, warn, at)) = notice else {
+        return to_transcript(messages);
+    };
+    // Counted without the system prompt, which the worker may add in front.
+    let lead = messages
+        .iter()
+        .take_while(|m| m.role == Role::System)
+        .count();
+    let at = (lead + at).min(messages.len());
+    let mut items = to_transcript(&messages[..at]);
+    items.push(LiveTranscriptItem {
+        kind: "notice".into(),
+        text: Some(text),
+        tool_id: None,
+        tool_name: None,
+        args: None,
+        result: None,
+        is_error: warn,
+    });
+    items.extend(to_transcript(&messages[at..]));
+    items
 }
 
 /// The finished conversation as transcript items (tool calls paired with their results).

@@ -16,6 +16,8 @@ pub struct CliArgs {
     pub allowed_directory: Option<String>,
     pub continue_session: bool,
     pub resume_session_id: Option<String>,
+    /// `--resume` / `-r` without an id: pick one from the recent sessions.
+    pub resume_picker: bool,
     pub engine: Option<String>,
     pub profile: Option<String>,
     pub mode: Option<String>,
@@ -64,7 +66,10 @@ impl CliArgs {
             allowed_directory: value_after(args, &["--allow-dir"])
                 .map(|d| orca_abstractions::full_path(cwd, &d).display().to_string()),
             continue_session: has(&["--continue", "-c"]),
-            resume_session_id: value_after(args, &["--resume", "-r"]),
+            resume_session_id: value_after(args, &["--resume", "-r"])
+                .filter(|v| !v.starts_with('-')),
+            resume_picker: has(&["--resume", "-r"])
+                && value_after(args, &["--resume", "-r"]).is_none_or(|v| v.starts_with('-')),
             engine: value_or_equals(args, "--engine"),
             profile: value_or_equals(args, "--profile"),
             mode: value_or_equals(args, "--mode"),
@@ -171,6 +176,17 @@ mod tests {
             parse(&["--resume", "abc-123"]).resume_session_id.as_deref(),
             Some("abc-123")
         );
+    }
+
+    #[test]
+    fn resume_without_an_id_asks_for_one() {
+        let a = parse(&["--resume"]);
+        assert!(a.resume_picker && a.resume_session_id.is_none());
+        let a = parse(&["-r", "--desktop"]);
+        assert!(a.resume_picker && a.resume_session_id.is_none());
+        let a = parse(&["--resume", "abc"]);
+        assert!(!a.resume_picker);
+        assert!(!parse(&[]).resume_picker);
     }
 
     #[test]

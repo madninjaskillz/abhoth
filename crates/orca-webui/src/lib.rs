@@ -37,5 +37,5 @@ mod tools_custom;
 pub mod util;
 pub mod webparts;
 
-pub use live::{AgentHost, LiveSession, SessionFactory};
+pub use live::{AgentHost, LiveSession, SavedSession, SessionFactory};
 pub use server::{WebUiOptions, WebUiServer};

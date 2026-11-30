@@ -88,6 +88,11 @@
 @keyframes mascot-breathe { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
 .mascot-thinking { animation: mascot-breathe 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .mascot-thinking { animation: none; } }
+/* The chat's working mascot grows in from the size of the reply's small face. */
+@keyframes mascot-grow { from { transform: scale(0.3); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+.mascot-working { animation: mascot-grow 0.25s ease-out; transform-origin: left center; }
+.mascot-glow-pulse { animation: mascot-breathe 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .mascot-working, .mascot-glow-pulse { animation: none; } }
 
 .streaming-caret::after { content: "\258D"; color: hsl(var(--primary)); animation: caret-blink 1s steps(1) infinite; margin-left: 1px; }
 

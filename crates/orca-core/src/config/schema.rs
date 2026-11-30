@@ -942,6 +942,15 @@ static ALL: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         SettingDef::new(
             DESKTOP,
+            "desktop.restoreTabs",
+            "Restore tabs on launch",
+            T::Bool,
+            "Desktop app: at launch, reopen the project tabs from last time, each resuming its last conversation (the chat shows again and the model keeps the context). Off: each tab starts a new conversation; abhoth --continue or --resume still resume.",
+            |c| V::Bool(c.desktop.restore_tabs),
+            |c, v| c.desktop.restore_tabs = v.as_bool(),
+        ),
+        SettingDef::new(
+            DESKTOP,
             "desktop.bridgeMode",
             "Migo Bridge",
             T::Bool,

@@ -32,6 +32,7 @@ import { useStore } from "zustand";
 import { useTerminalRuns } from "@/store/terminalRuns";
 import { api, type Project } from "@/lib/api";
 import { unwatchProject, watchProject } from "@/lib/hub";
+import { startTab } from "@/store/tabRestore";
 import { cn } from "@/lib/utils";
 
 function useNarrow(query = "(max-width: 900px)") {
@@ -70,17 +71,20 @@ export default function App() {
 
   const list = useMemo(() => projects.data?.projects ?? [], [projects.data]);
 
-  // Pick a tab: the last one used (if still open), else the primary project.
+  // Pick a tab: the one --resume opened, else the last one used (if still open), else the
+  // primary project. With restore tabs on, each project's editor tabs open as they were.
+  const restoreTabs = !!projects.data?.restoreTabs;
+  const focus = projects.data?.focus ?? null;
   useEffect(() => {
     if (list.length === 0) return;
-    for (const p of list) ensure(p.id, p.path);
+    for (const p of list) ensure(p.id, p.path, restoreTabs);
     if (!active || !list.some((p) => p.id === active)) {
       let remembered: string | null = null;
       try { remembered = localStorage.getItem("openorca.activeProject"); } catch { /* private */ }
-      const pick = list.find((p) => p.id === remembered) ?? list.find((p) => p.primary) ?? list[0];
-      setActive(pick.id);
+      const pick = startTab(list, focus, remembered);
+      if (pick) setActive(pick.id);
     }
-  }, [list, active, ensure, setActive]);
+  }, [list, active, ensure, setActive, restoreTabs, focus]);
 
   // The window's title (taskbar, Alt+Tab, the browser tab) names the open project.
   const activeName = list.find((p) => p.id === active)?.name ?? "";

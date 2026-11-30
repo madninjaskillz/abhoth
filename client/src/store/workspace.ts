@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { EditMarkers } from "@/lib/api";
 import { isHtmlPath } from "@/features/editor/previewNav";
+import { forgetTabs, restoredTabs, saveTabs, type TabStorage } from "@/store/tabRestore";
 
 // Per-project UI state: which worktree the tree shows, the tree's filters, the editor tabs,
 // and the agent's edit markers (pushed by the server).
@@ -49,7 +50,8 @@ interface WorkspaceState {
   /** Projects whose tab has been shown (their panels stay mounted, so terminals live on). */
   mounted: string[];
 
-  ensure: (pid: string, root: string) => void;
+  /** `restore`: reopen the editor tabs it had last time (restore tabs on launch). */
+  ensure: (pid: string, root: string, restore?: boolean) => void;
   setActive: (pid: string) => void;
   forget: (pid: string) => void;
   patch: (pid: string, p: Partial<ProjectUi>) => void;
@@ -65,6 +67,14 @@ interface WorkspaceState {
 }
 
 export const tabKey = (wt: string, path: string) => `${wt}|${path}`;
+
+function storage(): TabStorage | undefined {
+  try {
+    return typeof localStorage === "undefined" ? undefined : localStorage;
+  } catch {
+    return undefined;
+  }
+}
 
 function loadPrefs(): Record<string, Partial<ProjectUi>> {
   try {
@@ -89,10 +99,11 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
   active: null,
   mounted: [],
 
-  ensure: (pid, root) => {
+  ensure: (pid, root, restore = false) => {
     if (get().projects[pid]) return;
     const prefs = loadPrefs()[pid] ?? {};
-    set((s) => ({ projects: { ...s.projects, [pid]: { ...empty(root), ...prefs } } }));
+    const tabs = restore ? restoredTabs(storage(), pid) : null;
+    set((s) => ({ projects: { ...s.projects, [pid]: { ...empty(root), ...prefs, ...(tabs ?? {}) } } }));
   },
   setActive: (pid) =>
     set((s) => ({ active: pid, mounted: s.mounted.includes(pid) ? s.mounted : [...s.mounted, pid] })),
@@ -100,6 +111,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     set((s) => {
       const projects = { ...s.projects };
       delete projects[pid];
+      forgetTabs(storage(), pid);
       return { projects, mounted: s.mounted.filter((m) => m !== pid), active: s.active === pid ? null : s.active };
     }),
   patch: (pid, p) =>
@@ -108,6 +120,7 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
       if (!cur) return {};
       const projects = { ...s.projects, [pid]: { ...cur, ...p } };
       if ("changedOnly" in p || "showIgnored" in p) savePrefs(projects);
+      if ("tabs" in p || "center" in p) saveTabs(storage(), pid, projects[pid].tabs, projects[pid].center);
       return { projects };
     }),
   setMarkers: (pid, markers) => get().patch(pid, { markers }),

@@ -153,6 +153,14 @@ Updated 2026-11-25. Plan and decisions: [`PORTING.md`](PORTING.md).
   running session (e2e test `hostui_fresh_install_e2e`). The desktop app shows a native error
   box when it can't start or its host stops.
 - `abhoth.exe` / `abhoth-desktop.exe` carry the mascot icon and version info (D117).
+- Restore tabs on launch (0.16.68, `desktop.restoreTabs`, on by default): each project tab
+  saves its conversation after every turn (`sessions/<id>.json`, the CLI's format; the tab's
+  link in `project-sessions.json`), and at the next launch resumes it: the chat shows again with
+  a notice, the model gets the conversation back, editor tabs reopen. An unreadable session
+  opens fresh with a warning. `--continue` / `--resume [<id>]` work on the desktop app and
+  `--hostui` too (`--resume <id>` opens in that session's folder), `abhoth --resume` alone picks
+  from a list in a terminal, and `abhoth sessions` lists them. The web UI port had never saved
+  its sessions (only the REPL did), so tabs always came back empty before this.
 
 ### Phase 6: parity sweep, coverage (2026-11-25, D120-D128)
 

@@ -1084,6 +1084,10 @@ pub struct DesktopConfig {
     /// it; the tray and Settings -> Updates offer the restart. On by default. Off: only
     /// Settings -> Updates' "Check for updates now" looks.
     pub auto_update: bool,
+    /// At launch, open the project tabs that were open last time, each resuming its last
+    /// conversation (its chat shows again and the model keeps the context). On by default; off:
+    /// every tab starts a new conversation (`--continue` / `--resume` still resume).
+    pub restore_tabs: bool,
 }
 
 impl Default for DesktopConfig {
@@ -1098,6 +1102,7 @@ impl Default for DesktopConfig {
             bridge_config: String::new(),
             bridge_remote_config: false,
             auto_update: true,
+            restore_tabs: true,
         }
     }
 }

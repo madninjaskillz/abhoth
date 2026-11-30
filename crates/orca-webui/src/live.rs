@@ -207,8 +207,28 @@ pub trait LiveSession: Send + Sync {
         false
     }
 
+    /// Keep the conversation on disk (restore tabs on launch): save it as `saved.id` in
+    /// `saved.dir` after each turn, starting from `saved.restored` when there is one. A session
+    /// that can't keep one ignores it.
+    fn keep_saved(&self, _saved: SavedSession) {}
+
     /// Stop the session (a closed project's worker). The primary session belongs to the CLI.
     async fn shutdown(&self) {}
+}
+
+/// Where a project's conversation is kept, and the one it resumes ([`LiveSession::keep_saved`]).
+#[derive(Debug, Clone)]
+pub struct SavedSession {
+    /// The sessions folder (`~/.abhoth/sessions`).
+    pub dir: std::path::PathBuf,
+    /// The id it is saved as (the resumed session's own id when one is resumed).
+    pub id: String,
+    /// The conversation to continue: its chat shows again and the model gets it back.
+    pub restored: Option<orca_core::session::SessionData>,
+    /// Shown in the chat where the restored part ends (why it was not resumed, or that it was);
+    /// a warning when `warn`.
+    pub notice: Option<String>,
+    pub warn: bool,
 }
 
 /// Makes the session for a project folder other than the primary one.

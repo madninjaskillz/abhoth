@@ -14,6 +14,7 @@ use crate::git::worktrees::{self, WorktreeInfo};
 use crate::live::{LiveSession, SessionFactory};
 use crate::paths;
 use crate::projects::overrides::OverrideStore;
+use crate::projects::saved::{SessionKeeper, SessionKeeping};
 use crate::projects::store::{EngineChoiceStore, ProjectInfo, ProjectStore};
 
 /// Something that changed, for the hub to tell the browsers.
@@ -157,6 +158,8 @@ pub struct ProjectManager {
     pub github_app: OnceLock<Arc<GitHubAppService>>,
     /// Each user's own GitHub credentials (D147), for projects linked with `@github-user:<id>`.
     pub github_user: OnceLock<Arc<crate::git::github_user::GitHubUserService>>,
+    /// Restore tabs on launch: each tab's conversation is saved and resumed (none: not kept).
+    pub sessions: Option<SessionKeeper>,
 }
 
 impl ProjectManager {
@@ -164,6 +167,16 @@ impl ProjectManager {
         store: ProjectStore,
         primary: Arc<dyn LiveSession>,
         factory: Option<SessionFactory>,
+    ) -> Arc<Self> {
+        Self::with_sessions(store, primary, factory, None)
+    }
+
+    /// [`Self::new`] keeping each tab's conversation (restore tabs on launch).
+    pub fn with_sessions(
+        store: ProjectStore,
+        primary: Arc<dyn LiveSession>,
+        factory: Option<SessionFactory>,
+        sessions: Option<SessionKeeping>,
     ) -> Arc<Self> {
         let dir = store.state_dir();
         let info = store.add(&primary.working_directory(), None, None);
@@ -182,6 +195,7 @@ impl ProjectManager {
             primary: info.clone(),
             github_app: OnceLock::new(),
             github_user: OnceLock::new(),
+            sessions: sessions.map(|k| SessionKeeper::new(&dir, k)),
         });
         pm.create(info, primary, true, false);
         pm.reload();
@@ -382,6 +396,9 @@ impl ProjectManager {
         self.profiles.remove(id);
         self.modes.remove(id);
         self.overrides.remove(id);
+        if let Some(k) = &self.sessions {
+            k.forget(id);
+        }
         if removed || rt.is_some() {
             self.listeners.emit(ProjectEvent::ListChanged);
         }
@@ -427,6 +444,9 @@ impl ProjectManager {
             }
             if let Some(set) = crate::tools::project_tool_set(&self.overrides, &info.id) {
                 session.set_project_tool_set(Some(&set));
+            }
+            if let Some(k) = &self.sessions {
+                k.attach(&info.id, primary, session.as_ref());
             }
         }
         let bus = session.bus();

@@ -49,7 +49,8 @@ export interface LivePermission {
 }
 
 export interface LiveTranscriptItem {
-  kind: "user" | "assistant" | "tool" | "system";
+  /** "notice": where a resumed conversation ends (isError: it could not be resumed). */
+  kind: "user" | "assistant" | "tool" | "system" | "notice";
   text?: string | null;
   toolId?: string | null;
   toolName?: string | null;
@@ -324,6 +325,8 @@ function fromHistory(h: LiveTranscriptItem): ChatItem | null {
       return { kind: "assistant", key: nextKey++, text: h.text ?? "", streaming: false };
     case "system":
       return { kind: "system", key: nextKey++, text: h.text ?? "" };
+    case "notice":
+      return { kind: "notice", key: nextKey++, level: h.isError ? "warning" : "info", text: h.text ?? "" };
     case "tool":
       return {
         kind: "tool",

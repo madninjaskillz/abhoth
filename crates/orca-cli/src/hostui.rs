@@ -282,14 +282,64 @@ pub fn set_desktop_link(link: DesktopLink) {
     *DESKTOP_LINK.lock().unwrap() = Some(link);
 }
 
+/// `--continue` / `--resume [<id>]` for the web host and the desktop app: the tabs resume their
+/// last sessions (as `desktop.restoreTabs` does), and `--resume <id>` resumes that session in
+/// the primary tab, opened in the session's folder.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Resume {
+    /// `--continue`, or `--resume` without an id: every tab resumes its session.
+    pub restore_all: bool,
+    /// `--resume <id>`.
+    pub id: Option<String>,
+    /// That session's folder, when it still exists (the host starts there).
+    pub folder: Option<PathBuf>,
+}
+
+impl Resume {
+    pub fn of(args: &crate::args::CliArgs, config_dir: &std::path::Path) -> Self {
+        let folder = args.resume_session_id.as_deref().and_then(|id| {
+            orca_core::session::SessionManager::new(config_dir)
+                .load(id)
+                .ok()
+                .flatten()
+                .and_then(|s| s.working_directory)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        });
+        Self {
+            restore_all: args.continue_session || args.resume_picker,
+            id: args.resume_session_id.clone(),
+            folder,
+        }
+    }
+
+    /// What the web server keeps: on for the desktop app (resuming when `desktop.restoreTabs`
+    /// is on) and whenever a flag asks for it; `None`: sessions are not kept.
+    pub fn keeping(
+        &self,
+        desktop: bool,
+        restore_tabs: bool,
+        home: &std::path::Path,
+    ) -> Option<orca_webui::projects::saved::SessionKeeping> {
+        (desktop || self.restore_all || self.id.is_some()).then(|| {
+            orca_webui::projects::saved::SessionKeeping {
+                dir: home.join("sessions"),
+                restore: (desktop && restore_tabs) || self.restore_all,
+                resume: self.id.clone(),
+            }
+        })
+    }
+}
+
 pub async fn run(
     args: HostUiArgs,
     config: OrcaConfig,
     cwd: PathBuf,
     overlay: Option<ProfileOverlay>,
+    resume: Resume,
 ) -> Result<i32> {
     let desktop = DESKTOP_LINK.lock().unwrap().take();
-    run_with(args, config, cwd, overlay, desktop).await
+    run_with(args, config, cwd, overlay, desktop, resume).await
 }
 
 /// [`run`], or the host of the desktop window when `desktop` is set.
@@ -299,6 +349,7 @@ pub async fn run_with(
     cwd: PathBuf,
     overlay: Option<ProfileOverlay>,
     desktop: Option<DesktopLink>,
+    resume: Resume,
 ) -> Result<i32> {
     let (ready, mut stop, hooks) = match desktop {
         Some(d) => (Some(d.ready), Some(d.stop), Some(d.hooks)),
@@ -476,6 +527,12 @@ pub async fn run_with(
     if hooks.is_some() {
         options.sync = Some(sync_options(primary.clone()));
     }
+    // Restore tabs on launch: each tab's conversation is kept and resumed.
+    options.sessions = resume.keeping(
+        hooks.is_some(),
+        config.desktop.restore_tabs,
+        &orca_core::config::manager::default_config_dir(),
+    );
     // The desktop app makes its own local admin on the first start (D142).
     options.login.local_admin = hooks.is_some();
     options.desktop = hooks;

@@ -145,3 +145,21 @@ export function setMoodsEnabled(storage: Pick<Storage, "setItem"> | undefined, o
 export function moodLabel(mood: Mood): string {
   return { happy: "happy", sad: "sad", angry: "cross", surprised: "surprised", wink: "winking", sleepy: "sleepy" }[mood];
 }
+
+/** The mascot beside "working…" in the chat: large enough to read its face while a turn runs. */
+export const WORKING_MASCOT_SIZE = 56;
+
+/** In an agent bar the working mascot stays a small badge. */
+export const BAR_MASCOT_SIZE = 16;
+
+/**
+ * The chat's working row: shown for the whole running turn with the large mascot (its face is
+ * the live mood), labelled by what the turn is doing; gone when idle, where the reply's small
+ * face takes over.
+ */
+export function workingRow(busy: boolean, items: ChatItem[]): { show: boolean; size: number; label: string } {
+  if (!busy) return { show: false, size: 0, label: "" };
+  const last = items[items.length - 1];
+  const streaming = last && (last.kind === "assistant" || last.kind === "thinking") && last.streaming ? last.kind : null;
+  return { show: true, size: WORKING_MASCOT_SIZE, label: streaming === "assistant" ? "writing…" : streaming === "thinking" ? "thinking…" : "working…" };
+}
