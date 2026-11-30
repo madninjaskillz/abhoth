@@ -295,8 +295,8 @@ plus one custom component, `avatar_stream`.
   briefing, timers; from about 2.5 s after it is sent until 0.5 s after its length). A
   transcript that closely matches what the avatar said in the last 15 s is its own echo and
   is dropped before the name check, so its name inside its own reply never counts. When the
-  name is not used, a lone filler word ("you", "okay", "i": what STT makes of noise) is not
-  a question, even with always-listening on. There is no barge-in.
+  name is not used, a lone word counts only when it is a real answer (yes, no, yeah, yep,
+  nope, sure, stop, cancel, okay, ok, please); "you", "this", "i" are what STT makes of noise. There is no barge-in.
 - **The start of a reply** (fixed 2026-11-30: the first half second was cut off). The speaker
   chain takes nothing while it starts up, so the firmware keeps the audio it could not hand
   over and plays it on the next loop instead of dropping it. It logs each reply as

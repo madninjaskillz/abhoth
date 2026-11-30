@@ -7,8 +7,8 @@
 //! - **the echo guard**: a transcript that closely matches what the avatar said in the last
 //!   15 s is its own voice, dropped before the name check (so its name inside its own reply
 //!   never counts as being addressed);
-//! - **filler**: when not called by name, a lone filler word ("you", "okay", "i": what speech
-//!   recognition makes of noise and echo tails) is not a question.
+//! - **one word**: when not called by name, a lone word is only taken when it is a real answer
+//!   (yes, no, stop, okay...); "you", "this", "i" are what speech recognition makes of noise.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -21,10 +21,11 @@ pub const PLAYBACK_TAIL: Duration = Duration::from_millis(500);
 /// An HA announcement starts later than we send it (HA fetches the clip, the device buffers).
 pub const ANNOUNCE_LEAD: Duration = Duration::from_millis(2500);
 
-/// Single words that are noise or an echo tail when the avatar was not called by name.
-const FILLERS: &[&str] = &[
-    "you", "i", "and", "so", "the", "a", "uh", "um", "hmm", "mm", "mhm", "oh", "ah", "okay", "ok",
-    "yeah", "yep", "thanks", "bye", "huh", "hm", "it", "is", "to", "of",
+/// The one-word answers that are real when the avatar was not called by name (to its question, in
+/// the follow-up window). Any other lone word ("you", "this", "and": what STT makes of noise and
+/// echo tails) is not a question.
+const ONE_WORD_ANSWERS: &[&str] = &[
+    "yes", "no", "yeah", "yep", "nope", "sure", "stop", "cancel", "okay", "ok", "please",
 ];
 
 #[derive(Default)]
@@ -108,10 +109,10 @@ pub fn echoes(heard: &str, said: &str) -> bool {
     hits >= need
 }
 
-/// A lone filler word: not a question when the avatar was not called by name.
+/// A lone word that is not a real answer: not a question when the avatar was not called by name.
 pub fn is_filler(text: &str) -> bool {
     let w = words(text);
-    w.is_empty() || (w.len() == 1 && FILLERS.contains(&w[0].as_str()))
+    w.is_empty() || (w.len() == 1 && !ONE_WORD_ANSWERS.contains(&w[0].as_str()))
 }
 
 /// How long `text` takes to say when no audio length is known (about 14 characters a second).
@@ -149,10 +150,10 @@ mod tests {
 
     #[test]
     fn fillers() {
-        for f in ["you", "I.", "and", "Okay.", "so", "  "] {
+        for f in ["you", "I.", "and", "this", "so", "  ", "hmm"] {
             assert!(is_filler(f), "{f}");
         }
-        for q in ["yes", "no", "lights on", "stop", "what's the time"] {
+        for q in ["yes", "No.", "okay", "lights on", "stop", "what's the time"] {
             assert!(!is_filler(q), "{q}");
         }
     }
