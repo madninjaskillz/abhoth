@@ -14,6 +14,7 @@
 
 pub mod brain;
 pub mod chunk;
+pub mod echo;
 pub mod fake;
 pub mod fastpath;
 pub mod ha;
@@ -79,6 +80,8 @@ pub struct Nyarlathotep {
     pub http: reqwest::Client,
     /// Recent turns' timings per avatar (newest last), for the page.
     pub recent: Mutex<HashMap<String, Vec<Value>>>,
+    /// What each avatar said and when its device plays it: it must not hear itself (echo.rs).
+    pub echo: echo::EchoGuard,
     /// The app's tool sets, read again when config.json changes: (path, modified, sets).
     app_sets: Mutex<Option<AppSets>>,
 }
@@ -110,6 +113,7 @@ impl Nyarlathotep {
                 .build()
                 .expect("http client"),
             recent: Mutex::new(HashMap::new()),
+            echo: echo::EchoGuard::default(),
         });
         Ok(n)
     }
@@ -392,6 +396,8 @@ impl Nyarlathotep {
     pub async fn announce(&self, a: &model::Avatar, text: &str) -> Result<Value, String> {
         let s = self.store.settings();
         let ha = self.ha();
+        // the avatar's own voice is coming out of its room: its stream must not take it as speech
+        let mut length = echo::speech_estimate(text);
         let url = if s.public_url.trim().is_empty() {
             None
         } else {
@@ -399,6 +405,12 @@ impl Nyarlathotep {
                 .sothoth()
                 .speech(&a.tts.model, &a.tts.voice, text)
                 .await?;
+            if let Some((rate, ch, width, pcm)) = listen::parse_wav(&wav) {
+                let per_sec = rate as usize * ch as usize * width as usize;
+                if per_sec > 0 {
+                    length = Duration::from_secs_f64(pcm.len() as f64 / per_sec as f64);
+                }
+            }
             let token = self.put_clip(wav);
             Some(format!(
                 "{}/avatars/{}/clips/{token}.wav",
@@ -406,6 +418,9 @@ impl Nyarlathotep {
                 a.id
             ))
         };
+        self.echo.said(&a.id, text);
+        self.echo
+            .playing_until(&a.id, Instant::now() + echo::ANNOUNCE_LEAD + length);
         match (a.reply.kind.as_str(), url) {
             ("media_player", Some(u)) => {
                 ha.call_service(

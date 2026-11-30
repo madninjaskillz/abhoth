@@ -764,6 +764,139 @@ async fn device_stream_name_anywhere_follow_up_and_mute() {
     w.llm.stt_said.lock().unwrap().clear();
 }
 
+/// The avatar must not hear itself (echo.rs). With always-listening on (the live loop of
+/// 2026-11-30: it answered "okay" to its own "Okay"), its own reply coming back through the mic,
+/// even with its name in it, makes no turn; a lone filler word makes no turn; while an
+/// announcement plays the mic is not even transcribed; and normal speech after the tail works.
+#[tokio::test]
+async fn device_stream_never_answers_its_own_voice() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio_tungstenite::tungstenite::Message as M;
+    let w = world().await;
+    let mut st = w.n.store.settings();
+    st.log_transcripts = true;
+    st.transcript_keep = "1h".into();
+    w.n.store.set_settings(st).unwrap();
+    let mut a = w.n.store.get("den").unwrap();
+    a.listening.always = true;
+    w.n.store.update("den", a).unwrap();
+    let n = w.n.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let n = n.clone();
+        async move { orca_avatars::listen::upgrade(n, req).await }
+    });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/avatars/den/stream?key={}", w.key))
+            .await
+            .unwrap();
+    ws.send(M::Text(
+        json!({"type": "hello", "rate": 16000, "muted": false})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let speech = |ms: u32, amp: f32| -> Vec<u8> {
+        (0..16 * ms)
+            .flat_map(|i| ((amp * (i as f32 * 0.1178).sin()) as i16).to_le_bytes())
+            .collect()
+    };
+    async fn read(
+        ws: &mut (impl StreamExt<Item = Result<M, tokio_tungstenite::tungstenite::Error>> + Unpin),
+        quiet: Duration,
+    ) -> (Vec<Value>, usize, bool) {
+        let (mut texts, mut audio) = (Vec::new(), 0);
+        loop {
+            match tokio::time::timeout(quiet, ws.next()).await {
+                Ok(Some(Ok(M::Text(t)))) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    let turn = v["type"] == "turn";
+                    texts.push(v);
+                    if turn {
+                        return (texts, audio, true);
+                    }
+                }
+                Ok(Some(Ok(M::Binary(b)))) => audio += b.len(),
+                Ok(Some(Ok(_))) => {}
+                _ => return (texts, audio, false),
+            }
+        }
+    }
+    macro_rules! say {
+        ($text:expr) => {{
+            w.llm.stt_said.lock().unwrap().push_back($text.to_string());
+            ws.send(M::Binary(speech(300, 20.0).into())).await.unwrap();
+            ws.send(M::Binary(speech(1000, 8000.0).into()))
+                .await
+                .unwrap();
+            ws.send(M::Binary(speech(900, 20.0).into())).await.unwrap();
+        }};
+    }
+    let turns = || {
+        w.n.store
+            .audit_rows(Some("den"), 200)
+            .iter()
+            .filter(|r| r["action"] == "stream.turn")
+            .count()
+    };
+    // a real question: a turn, and the reply is what the avatar said
+    say!("what is the temperature in here");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_secs(5)).await;
+    assert!(turn && audio > 0, "{texts:?}");
+    let said =
+        w.n.store
+            .audit_rows(Some("den"), 50)
+            .iter()
+            .find(|r| r["action"] == "turn")
+            .and_then(|r| r["detail"]["said"].as_str().map(str::to_string))
+            .expect("the reply's text is kept");
+    assert!(!said.is_empty());
+    // let the device "play" it (the mic is gated meanwhile)
+    let _ = read(&mut ws, Duration::from_millis(3000)).await;
+    let before = turns();
+    // 1. its own reply comes back through the mic: no turn
+    say!(said.clone());
+    let (texts, audio, turn) = read(&mut ws, Duration::from_millis(2500)).await;
+    assert!(
+        !turn && audio == 0,
+        "its own reply is not a question: {texts:?}"
+    );
+    // 2. its own reply with its name in it (name-anywhere must not fire)
+    w.n.echo.said("den", "Den here, the lights are on now.");
+    say!("den here the lights are on now");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_millis(2500)).await;
+    assert!(!turn && audio == 0, "its name in its own voice: {texts:?}");
+    // 3. a lone filler word (what STT makes of noise), with always-listening on: no turn
+    say!("you");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_millis(2500)).await;
+    assert!(!turn && audio == 0, "{texts:?}");
+    assert_eq!(turns(), before, "no turns from its own voice or noise");
+    // 4. an announcement is playing in the room: the mic is not even transcribed
+    let stt = w.llm.stt_calls.load(SeqCst);
+    w.n.echo.playing_until(
+        "den",
+        std::time::Instant::now() + Duration::from_millis(1500),
+    );
+    say!("the washing machine has finished");
+    let (_, audio, turn) = read(&mut ws, Duration::from_millis(1500)).await;
+    assert!(!turn && audio == 0);
+    assert_eq!(w.llm.stt_calls.load(SeqCst), stt, "gated while it plays");
+    w.llm.stt_said.lock().unwrap().clear();
+    // 5. after the tail, normal speech still works
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    say!("turn on the kitchen light");
+    let (texts, audio, turn) = read(&mut ws, Duration::from_secs(5)).await;
+    assert!(turn && audio > 0, "normal speech after the tail: {texts:?}");
+    assert_eq!(turns(), before + 1);
+    w.llm.stt_said.lock().unwrap().clear();
+}
+
 /// Proactive speech (presence.rs): `room: "occupied"` speaks where people are (the kitchen's
 /// person sensor, not its dog sensor) on that room's speaker; a dry run works it all out and
 /// says nothing; with nobody about it is the avatar's own room.

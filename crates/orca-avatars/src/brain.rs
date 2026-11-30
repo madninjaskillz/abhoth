@@ -390,6 +390,9 @@ impl Out {
         if self.first_text.is_none() {
             self.first_text = Some(self.ms());
         }
+        // a new round of the model starts a sentence straight after the last one ("…for you."
+        // then "Only…"): keep them apart
+        let t = &spaced(&self.text, t);
         self.text.push_str(t);
         let _ = self
             .events
@@ -664,4 +667,34 @@ pub async fn run_to_end(
         all.push(e);
     }
     (text, timings, all)
+}
+
+/// `next` as it joins `so_far`: a new sentence straight after a finished one gets its space.
+fn spaced(so_far: &str, next: &str) -> String {
+    if so_far.ends_with(['.', '!', '?']) && next.starts_with(char::is_uppercase) {
+        format!(" {next}")
+    } else {
+        next.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sentences_from_two_rounds_are_spaced() {
+        let mut s = String::new();
+        for t in [
+            "Done",
+            ", the lights",
+            " are on.",
+            "Anything",
+            " else?",
+            "No",
+            ".",
+        ] {
+            s.push_str(&super::spaced(&s, t));
+        }
+        assert_eq!(s, "Done, the lights are on. Anything else? No.");
+        assert_eq!(super::spaced("It is 3.", "5 degrees"), "5 degrees");
+    }
 }

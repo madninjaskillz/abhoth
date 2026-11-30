@@ -288,7 +288,14 @@ plus one custom component, `avatar_stream`.
   (listening, thinking, speaking, followup, idle, offline) drive the stock LED animations.
 - A press of the button while the avatar speaks stops the reply (`{"type":"stop"}`).
 - While a reply is coming in or playing, the device sends no mic audio. The server is also
-  deaf until the reply has played (about 0.3 s after), so the avatar never hears itself.
+  deaf until the reply has played (0.5 s after), so the avatar never hears itself.
+- **Its own voice** (`echo.rs`; after a self-reply loop on 2026-11-30 with always-listening
+  on). The mic is also dropped while an announcement plays on the avatar's device (rules,
+  briefing, timers; from about 2.5 s after it is sent until 0.5 s after its length). A
+  transcript that closely matches what the avatar said in the last 15 s is its own echo and
+  is dropped before the name check, so its name inside its own reply never counts. When the
+  name is not used, a lone filler word ("you", "okay", "i": what STT makes of noise) is not
+  a question, even with always-listening on. There is no barge-in.
 - The URL holds the avatar's key and lives in `secrets.yaml`, which is git-ignored. The key is
   never logged.
 

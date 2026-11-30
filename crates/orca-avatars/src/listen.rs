@@ -351,6 +351,13 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
                         if muted || busy.is_some() || deaf_until.is_some_and(|t| Instant::now() < t) {
                             continue;
                         }
+                        // its own voice is playing in the room (an announcement, a reply's tail)
+                        if n.echo.is_playing(&id) {
+                            if vad.in_speech() {
+                                vad.reset();
+                            }
+                            continue;
+                        }
                         let samples: Vec<i16> = b.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
                         let was = vad.in_speech();
                         let utts = vad.push(&samples);
@@ -414,7 +421,8 @@ async fn session(n: Arc<Nyarlathotep>, id: String, socket: WebSocket) {
                 if let Some(audio) = spoke {
                     let a = n.store.get(&id);
                     let secs = a.as_ref().map_or(10, |a| a.listening.follow_up_seconds);
-                    let quiet = Instant::now() + audio + Duration::from_millis(300);
+                    let quiet = Instant::now() + audio + crate::echo::PLAYBACK_TAIL;
+                    n.echo.playing_until(&id, Instant::now() + audio);
                     deaf_until = Some(quiet);
                     follow_until = Some(quiet + Duration::from_secs(u64::from(secs)));
                     if !new_hist.is_empty() {
@@ -471,10 +479,19 @@ async fn utterance(
     };
     drop(wav);
     let stt_ms = speech_end.elapsed().as_millis() as u64;
+    // its own voice (what it said in the last 15 s), even when that has its name in it: dropped,
+    // unlogged, before the name check
+    if n.echo.is_echo(&a.id, &text) {
+        return (None, history);
+    }
     // not addressed: dropped here, unlogged (the text goes out of scope with nothing kept)
     let Some(said) = addressed(&text, &a, open) else {
         return (None, history);
     };
+    // not called by name: a lone filler word is noise or an echo tail, not a question
+    if addressed(&text, &a, false).is_none() && crate::echo::is_filler(&text) {
+        return (None, history);
+    }
     state(tx, "thinking").await;
     let (etx, mut erx) = mpsc::channel::<Event>(256);
     let turn = Turn {
@@ -529,6 +546,7 @@ async fn utterance(
     let t = json!({"sttMs": stt_ms, "speechEndToFirstAudioMs": first_audio_ms, "turn": timings});
     send(tx, json!({"type": "turn", "timings": t})).await;
     n.store.audit("device", &a.id, "stream.turn", t);
+    n.echo.said(&a.id, &reply);
     history.push(json!({"role": "user", "content": said}));
     if !reply.is_empty() {
         history.push(json!({"role": "assistant", "content": reply}));
