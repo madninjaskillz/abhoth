@@ -127,10 +127,21 @@ impl AppState {
         let mut g = self.snap.write().unwrap();
         let mut config = self.base.read().unwrap().clone();
         f(&mut config);
-        if let Ok(mut s) = g.with_config(config) {
-            s.sig = g.sig;
-            *g = Arc::new(s);
-        }
+        let mut s = match g.with_config(config.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                // Applied all the same, as a reload (`swap`) applies it: keeping the config
+                // without the overlay sent every chat to the ids the file was last saved with
+                // (`inkling-2-mini` to cards serving another model: 404 for every request).
+                tracing::warn!(
+                    "router: the overlaid config does not validate, applied anyway: {e}"
+                );
+                *self.config_error.lock().unwrap() = Some(format!("overlay: {e}"));
+                g.overlaid(config)
+            }
+        };
+        s.sig = g.sig;
+        *g = Arc::new(s);
     }
 
     pub fn next_id(&self) -> u64 {
@@ -269,5 +280,52 @@ impl Drop for CardGuard {
         }
         drop(m);
         self.state.ext.notify_released(&self.card);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RouterConfig;
+
+    fn config() -> RouterConfig {
+        serde_json::from_value(serde_json::json!({
+            "rev": "r1",
+            "upstreams": {"A": {"url": "http://127.0.0.1:9", "engine": "ninfer",
+                                "servedId": "inkling-2-mini", "lanes": 2}},
+            "deployments": [{"name": "qwen3.8-flash-next", "cards": ["A"], "servedId": "inkling-2-mini"}]
+        }))
+        .unwrap()
+    }
+
+    /// 0.16.58-0.16.62: an overlaid config that did not validate was dropped without a word, so
+    /// the cards kept the ids the file was saved with and every chat was refused by the engine.
+    #[test]
+    fn an_overlay_whose_config_does_not_validate_is_applied_and_reported() {
+        let st = AppState::new(Snapshot::build(config(), None).unwrap(), None);
+        st.overlay
+            .set(Arc::new(|rc: &mut RouterConfig| {
+                rc.upstreams.get_mut("A").unwrap().served_id = "qwen3.8-27b".into();
+                // something validation refuses
+                rc.upstreams.get_mut("A").unwrap().lanes = 0;
+            }))
+            .ok();
+        st.reapply_overlay();
+        assert_eq!(st.snapshot().config.upstreams["A"].served_id, "qwen3.8-27b");
+        let e = st.config_error.lock().unwrap().clone().unwrap_or_default();
+        assert!(e.starts_with("overlay: ") && e.contains("lanes"), "{e}");
+    }
+
+    #[test]
+    fn a_valid_overlay_is_applied_with_no_error() {
+        let st = AppState::new(Snapshot::build(config(), None).unwrap(), None);
+        st.overlay
+            .set(Arc::new(|rc: &mut RouterConfig| {
+                rc.upstreams.get_mut("A").unwrap().served_id = "qwen3.8-27b".into();
+            }))
+            .ok();
+        st.reapply_overlay();
+        assert_eq!(st.snapshot().config.upstreams["A"].served_id, "qwen3.8-27b");
+        assert!(st.config_error.lock().unwrap().is_none());
     }
 }

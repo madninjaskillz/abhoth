@@ -562,6 +562,18 @@ impl Snapshot {
         Ok(s)
     }
 
+    /// [`Self::with_config`] without its checks (what a reload does with the overlay's result).
+    pub fn overlaid(&self, config: RouterConfig) -> Self {
+        let mut s = Self {
+            config,
+            keys: self.keys.clone(),
+            sig: None,
+            loaded_at: self.loaded_at,
+        };
+        s.read_cloud_keys();
+        s
+    }
+
     /// The Bearer key for a card's engine.
     pub fn key_for(&self, card: &str) -> Option<&str> {
         self.keys.get(card).map(String::as_str)

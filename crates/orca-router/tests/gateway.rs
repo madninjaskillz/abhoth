@@ -30,6 +30,10 @@ async fn models_match_litellm_golden() {
     // LiteLLM's keys byte-identical, key order included; ours (the window as OpenRouter and
     // vLLM name it, for the names that serve now) equal max_input_tokens
     let mut ours: Value = serde_json::from_str(&text).unwrap();
+    // `auto` (the router picks a live model) comes last, after LiteLLM's names
+    let auto = ours["data"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(auto["id"], "auto");
+    assert_eq!(auto["owned_by"], "openai");
     for m in ours["data"].as_array_mut().unwrap() {
         let m = m.as_object_mut().unwrap();
         for k in ["context_length", "max_model_len"] {
@@ -320,7 +324,7 @@ async fn http_503_fails_over_but_429_and_4xx_pass_through() {
 }
 
 #[tokio::test]
-async fn unknown_model_and_bad_json_are_litellm_shaped() {
+async fn auto_and_an_unknown_model_get_the_first_live_one_and_bad_json_is_litellm_shaped() {
     let a = Fake::ok("A").await;
     let dir = tempfile::tempdir().unwrap();
     let r = start_router(
@@ -329,17 +333,50 @@ async fn unknown_model_and_bad_json_are_litellm_shaped() {
         Mode::Gateway,
     )
     .await;
-    let resp = chat(&r.url, json!({"model": "no-such-model", "messages": []})).await;
-    assert_eq!(resp.status(), 400);
-    let e: Value = resp.json().await.unwrap();
-    assert_eq!(e["error"]["type"], "invalid_request_error");
-    assert_eq!(e["error"]["code"], "400");
+    // `auto`, a stale name and none: the first route with a live local card answers, and says
+    // which model it was (the user's standing rule: never a 400 for a model name)
+    for asked in [json!("auto"), json!("no-such-model"), Value::Null] {
+        let mut body = json!({"messages": [{"role": "user", "content": "x"}]});
+        if !asked.is_null() {
+            body["model"] = asked.clone();
+        }
+        let resp = chat(&r.url, body).await;
+        assert_eq!(resp.status(), 200, "{asked}");
+        assert_eq!(resp.headers()["x-abhoth-model"], "jarvis-brain", "{asked}");
+    }
+    // a name the router offers is not touched, and says nothing
+    let resp = chat(
+        &r.url,
+        json!({"model": "qwen3.8-27b", "messages": [{"role": "user", "content": "x"}]}),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().get("x-abhoth-model").is_none());
+    // the engine was asked for its own id each time
+    let chats = a.chats();
+    assert_eq!(chats.len(), 4);
     assert!(
-        e["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Invalid model name passed in model=no-such-model")
+        chats.iter().all(|c| c.body["model"] == "inkling-2-mini"),
+        "{chats:?}"
     );
+    // pickers can show it: listed last
+    let models: Value = http()
+        .get(format!("{}/v1/models", r.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.last(), Some(&"auto"), "{ids:?}");
+    assert_eq!(ids.iter().filter(|i| **i == "auto").count(), 1);
+
     let resp = http()
         .post(format!("{}/v1/chat/completions", r.url))
         .header("content-type", "application/json")
@@ -349,8 +386,28 @@ async fn unknown_model_and_bad_json_are_litellm_shaped() {
         .unwrap();
     assert_eq!(resp.status(), 400);
     let e: Value = resp.json().await.unwrap();
+    assert_eq!(e["error"]["type"], "invalid_request_error");
     assert_eq!(e["error"]["param"], "request_body");
-    assert!(a.seen().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_model_with_nothing_live_is_still_litellm_shaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rc = two_cards("http://127.0.0.1:9", "http://127.0.0.1:9", None, dir.path());
+    for u in rc.upstreams.values_mut() {
+        u.online = false;
+    }
+    let r = start_router(rc, None, Mode::Gateway).await;
+    let resp = chat(&r.url, json!({"model": "no-such-model", "messages": []})).await;
+    assert_eq!(resp.status(), 400);
+    let e: Value = resp.json().await.unwrap();
+    assert_eq!(e["error"]["code"], "400");
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid model name passed in model=no-such-model")
+    );
 }
 
 #[tokio::test]
@@ -526,8 +583,10 @@ async fn hot_reload_is_atomic_and_keeps_a_good_config() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(rev(r.url.clone()).await, "rev2");
+    // a name the new file dropped goes to a live one (auto), and says which
     let resp = chat(&r.url, json!({"model": "jarvis-brain", "messages": []})).await;
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-abhoth-model"], "qwen3.8-27b");
     // a broken file keeps rev2 and shows the error
     std::fs::write(&path, "{ half written").unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;

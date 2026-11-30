@@ -146,7 +146,7 @@ pub async fn chat(st: Arc<AppState>, ctx: RequestCtx, headers: HeaderMap, raw: B
     }
     rec.set("path", "/v1/chat/completions");
     let parsed: Result<Value, _> = serde_json::from_slice(&raw);
-    let body = match parsed {
+    let mut body = match parsed {
         Ok(Value::Object(m)) => m,
         Ok(_) => {
             return finish_error(
@@ -173,14 +173,68 @@ pub async fn chat(st: Arc<AppState>, ctx: RequestCtx, headers: HeaderMap, raw: B
             );
         }
     };
-    let model = body
+    let mut model = body
         .get("model")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // `auto`, a model this router does not offer (a stale name) or none: the first live one
+    // answers instead of a refusal, and `x-abhoth-model` says which.
+    let mut auto = false;
+    if snap.deployments_named(&model).is_empty()
+        && let Some(pick) = auto_model(&snap)
+    {
+        tracing::info!("chat: model '{model}' is not offered here: auto -> '{pick}'");
+        rec.set("asked", model.clone());
+        body.insert("model".into(), json!(pick));
+        model = pick;
+        auto = true;
+    }
     rec.set("model", model.clone());
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     rec.set("stream", stream);
+    let mut resp = chat_model(&st, &snap, ctx, headers, body, model.clone(), rec, started).await;
+    if auto && let Ok(v) = HeaderValue::from_str(&model) {
+        resp.headers_mut()
+            .insert(crate::media::automodel::HEADER, v);
+    }
+    resp
+}
+
+/// The model name that asks the router to choose (listed in `/v1/models`).
+pub const AUTO: &str = "auto";
+
+/// The model `auto` (and a name the router does not offer) gets: the first route, in the
+/// config's order, with a local card that serves now (not a Cloud provider's or the Claude
+/// engine's: those are paid or limited). Placement then picks among its cards as usual.
+pub fn auto_model(snap: &Snapshot) -> Option<String> {
+    snap.config
+        .deployments
+        .iter()
+        .filter(|d| !d.relay && d.name != AUTO)
+        .find(|d| {
+            d.cards.iter().any(|c| {
+                snap.config.upstreams.get(c).is_some_and(|u| {
+                    u.online && !u.held && !u.cloud && !crate::claude::is_claude_card(snap, c)
+                })
+            })
+        })
+        .map(|d| d.name.clone())
+}
+
+/// [`chat`] for a model name it resolved.
+#[allow(clippy::too_many_arguments)]
+async fn chat_model(
+    st: &Arc<AppState>,
+    snap: &Arc<Snapshot>,
+    ctx: RequestCtx,
+    headers: HeaderMap,
+    body: Map<String, Value>,
+    model: String,
+    rec: LogRec,
+    started: Instant,
+) -> Response {
+    let (st, snap) = (st.clone(), snap.clone());
     let deps = snap.deployments_named(&model);
     if deps.is_empty() {
         let msg = format!(

@@ -350,6 +350,14 @@ pub fn models(snap: &Snapshot) -> Value {
         }
         data.push(Value::Object(m));
     }
+    // `auto`: the router picks a live chat model (last, so a client that takes the first name
+    // still gets a real one)
+    if !seen.contains(&crate::proxy::AUTO) && crate::proxy::auto_model(snap).is_some() {
+        data.push(
+            json!({"id": crate::proxy::AUTO, "object": "model", "created": 1677610602,
+                         "owned_by": "openai"}),
+        );
+    }
     json!({"data": data, "object": "list"})
 }
 
