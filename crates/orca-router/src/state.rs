@@ -142,6 +142,8 @@ impl AppState {
         };
         s.sig = g.sig;
         *g = Arc::new(s);
+        drop(g);
+        tracing::info!("router: overlay applied: {}", crate::reload::summary(self));
     }
 
     pub fn next_id(&self) -> u64 {
@@ -314,6 +316,29 @@ mod tests {
         assert_eq!(st.snapshot().config.upstreams["A"].served_id, "qwen3.8-27b");
         let e = st.config_error.lock().unwrap().clone().unwrap_or_default();
         assert!(e.starts_with("overlay: ") && e.contains("lanes"), "{e}");
+    }
+
+    /// The start-up check reads router.json again, as `POST /admin/reload` does: a config in
+    /// force without the overlay (seen on DeepThought after restarts) gets it.
+    #[tokio::test]
+    async fn the_start_up_check_puts_the_overlay_over_a_config_without_it() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("router.json");
+        std::fs::write(&path, serde_json::to_string(&config()).unwrap()).unwrap();
+        let st = AppState::new(Snapshot::load(&path).unwrap(), Some(path));
+        st.overlay
+            .set(Arc::new(|rc: &mut RouterConfig| {
+                rc.upstreams.get_mut("A").unwrap().served_id = "qwen3.8-27b".into();
+            }))
+            .ok();
+        // in force without it, as it was found
+        assert_eq!(
+            st.snapshot().config.upstreams["A"].served_id,
+            "inkling-2-mini"
+        );
+        crate::reload::settle(st.clone(), &[Duration::from_millis(10)]).await;
+        assert_eq!(st.snapshot().config.upstreams["A"].served_id, "qwen3.8-27b");
+        assert!(crate::reload::summary(&st).contains("A=qwen3.8-27b"));
     }
 
     #[test]

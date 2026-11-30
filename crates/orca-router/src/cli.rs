@@ -543,6 +543,9 @@ async fn serve_cmd(args: &[String]) -> Result<i32> {
         st.clone(),
         Duration::from_secs(2),
     ));
+    if control.is_some() {
+        tokio::spawn(crate::reload::settle_after_start(st.clone()));
+    }
     tokio::spawn(crate::ondemand::background(st.clone()));
     tokio::spawn(crate::observe::run(st.clone()));
     tokio::spawn(crate::observe::canary(st.clone()));

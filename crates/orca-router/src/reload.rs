@@ -56,6 +56,59 @@ pub async fn watch_control(st: Arc<AppState>, every: Duration) {
     }
 }
 
+/// One line about the config in force: names, on-demand, what each card is asked for.
+pub fn summary(st: &AppState) -> String {
+    let s = st.snapshot();
+    let cards: Vec<String> = s
+        .config
+        .upstreams
+        .iter()
+        .filter(|(_, u)| !u.cloud && !u.served_id.is_empty())
+        .map(|(k, u)| format!("{k}={}", u.served_id))
+        .collect();
+    format!(
+        "{} names, on-demand {}, cards {}",
+        s.config.deployments.len(),
+        if s.config.on_demand.enabled {
+            "on"
+        } else {
+            "off"
+        },
+        cards.join(" ")
+    )
+}
+
+/// With the control plane: `router.json` read again (as `POST /admin/reload` does) 15 s,
+/// 60 s and 180 s after the start, once the host's supervisor is up. On DeepThought the config
+/// in force after a restart did not have the running layout's overlay (the cards asked for the
+/// ids the file was last saved with: every chat refused until a manual reload); this heals it
+/// and logs what it found, before and after.
+pub async fn settle_after_start(st: Arc<AppState>) {
+    let waits = [15, 45, 120].map(Duration::from_secs);
+    settle(st, &waits).await;
+}
+
+/// [`settle_after_start`] with its waits (each after the one before).
+pub async fn settle(st: Arc<AppState>, waits: &[Duration]) {
+    for wait in waits {
+        tokio::time::sleep(*wait).await;
+        let before = summary(&st);
+        match reload_now(&st) {
+            Ok(_) => {
+                let after = summary(&st);
+                if after == before {
+                    tracing::info!("router: start-up check: {after}");
+                } else {
+                    tracing::warn!(
+                        "router: start-up check changed the config: was {before}; now {after}"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("router: start-up check could not read the config: {e}"),
+        }
+    }
+}
+
 /// Watch the config file; returns when `stop` fires.
 pub async fn watch(st: Arc<AppState>, every: Duration) {
     let Some(path) = st.config_path.clone() else {
