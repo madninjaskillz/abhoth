@@ -71,6 +71,7 @@ test("audit lines read as sentences (live row shapes)", () => {
   assert.equal(auditLine("trigger", { room: "occupied", dryRun: true, prompt: "Doorbell." }), '(dry run) room occupied · "Doorbell."');
   assert.match(auditLine("stream.turn", { sttMs: 135, speechEndToFirstAudioMs: 2165, turn: { models: ["q"] } }), /STT 0\.1 s · speech end to first audio 2\.2 s · q/);
   assert.equal(auditLine("settings", "saved"), "saved");
+  assert.match(auditLine("turn", { source: "assist", path: "model", totalMs: 900, textExpired: true }), /\(text expired\)$/);
 });
 
 test("the ESPHome secret line", () => {

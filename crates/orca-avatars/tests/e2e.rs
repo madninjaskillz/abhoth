@@ -639,6 +639,11 @@ async fn device_stream_name_anywhere_follow_up_and_mute() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as M;
     let w = world().await;
+    // text is kept (for an hour): even so, unaddressed speech must never reach the audit
+    let mut st = w.n.store.settings();
+    st.log_transcripts = true;
+    st.transcript_keep = "1h".into();
+    w.n.store.set_settings(st).unwrap();
     let n = w.n.clone();
     let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
         let n = n.clone();
@@ -722,6 +727,18 @@ async fn device_stream_name_anywhere_follow_up_and_mute() {
     assert!(audio > 0, "the reply's PCM");
     assert!(texts.iter().any(|v| v["type"] == "audio-start"));
     assert!(texts.iter().any(|v| v["state"] == "thinking"));
+    let kept = w.n.store.audit_rows(Some("den"), 50);
+    assert!(
+        kept.iter().any(|r| r["action"] == "turn"
+            && r["detail"]["heard"]
+                .as_str()
+                .is_some_and(|h| h.contains("lights"))),
+        "an addressed turn's text is kept"
+    );
+    assert!(
+        !kept.iter().any(|r| r.to_string().contains("film")),
+        "the unaddressed sentence is still nowhere"
+    );
     // 3. the follow-up window: no name needed
     // the device plays the reply first (the mic is not heard meanwhile), then the window opens
     let (texts, _, _) = read(&mut ws, Duration::from_millis(3000)).await;
@@ -1010,5 +1027,92 @@ async fn a_rules_look_uses_the_rules_camera_not_the_room_camera() {
     assert_eq!(
         *w.ha.frames.lock().unwrap(),
         vec!["camera.den_camera".to_string()]
+    );
+}
+
+/// The retention end to end: with 1 hour, a turn's text shows in Recent turns; once older than
+/// that, the sweep removes it (Recent turns says textExpired, the timings stay), and a restart's
+/// startup sweep does it without being asked.
+#[tokio::test]
+async fn transcript_retention_keeps_then_expires_and_the_startup_sweep_runs() {
+    let w = world().await;
+    let mut st = w.n.store.settings();
+    st.log_transcripts = true;
+    st.transcript_keep = "1h".into();
+    w.n.store.set_settings(st).unwrap();
+    converse(&w, "turn on the lights", "c1").await;
+    let recent = |n: Arc<Nyarlathotep>| async move {
+        let (_, b) = body(
+            http::admin(
+                &n,
+                &Method::GET,
+                "/admin/api/avatars/den",
+                None,
+                Bytes::new(),
+                "admin",
+            )
+            .await,
+        )
+        .await;
+        serde_json::from_str::<Value>(&b).unwrap()["recent"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let r = recent(w.n.clone()).await;
+    assert_eq!(
+        r[0]["heard"], "turn on the lights",
+        "kept while inside the hour"
+    );
+    // an hour and a bit later
+    let later = chrono::Utc::now() + chrono::Duration::minutes(61);
+    assert_eq!(
+        w.n.store
+            .expire_text(w.n.store.settings().text_keep(), later),
+        1
+    );
+    let r = recent(w.n.clone()).await;
+    assert!(r[0]["heard"].is_null() && r[0]["said"].is_null());
+    assert_eq!(r[0]["textExpired"], true);
+    assert!(r[0]["totalMs"].is_number(), "the timings stay");
+
+    // a turn whose hour has passed while the router was down: the startup sweep takes it
+    converse(&w, "turn off the lights", "c2").await;
+    let file = w._dir.path().join("avatars").join("audit.jsonl");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let text: String = text
+        .lines()
+        .map(|l| {
+            let mut v: Value = serde_json::from_str(l).unwrap();
+            if v["detail"]["heard"] == "turn off the lights" {
+                v["at"] = json!(old);
+            }
+            format!(
+                "{v}
+"
+            )
+        })
+        .collect();
+    std::fs::write(&file, text).unwrap();
+    let again =
+        Nyarlathotep::open(Some(&w._dir.path().join("avatars")), "http://127.0.0.1:9").unwrap();
+    again.start_background();
+    let mut gone = false;
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("turn off the lights")
+        {
+            gone = true;
+            break;
+        }
+    }
+    assert!(
+        gone,
+        "the startup sweep removed the expired text from the file"
     );
 }

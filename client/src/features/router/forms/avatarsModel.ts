@@ -63,7 +63,7 @@ export function auditLine(action: string, detail: unknown): string {
   const t = (d.timings ?? d.turn ?? d) as Detail;
   const models = Array.isArray(t.models) && t.models.length ? ` · ${(t.models as string[]).join(" → ")}` : "";
   const tools = Array.isArray(t.tools) && t.tools.length ? ` · tools ${(t.tools as string[]).join(", ")}` : "";
-  const text = d.heard || d.said ? ` · heard "${str(d.heard)}" · said "${str(d.said)}"` : "";
+  const text = d.heard || d.said ? ` · heard "${str(d.heard)}" · said "${str(d.said)}"` : d.textExpired ? " · (text expired)" : "";
   switch (action) {
     case "turn":
       return `${str(t.source)} ${str(t.path)}${models}${tools} · first audio ${secs(t.firstAudioMs) || "-"} · total ${secs(t.totalMs)}${text}${d.error ? ` · error ${str(d.error)}` : ""}`;

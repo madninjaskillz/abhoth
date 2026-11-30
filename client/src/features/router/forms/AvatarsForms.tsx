@@ -29,7 +29,7 @@ export interface Avatar {
 }
 interface Settings {
   haUrl: string; haTokenFile: string; haEnvFile: string; frigateUrl: string; sothothUrl: string;
-  sothothKeyFile: string; publicUrl: string; visionModel: string; logTranscripts: boolean;
+  sothothKeyFile: string; publicUrl: string; visionModel: string; logTranscripts: boolean; transcriptKeep?: string;
   appConfigFile?: string; keepWarmMinutes?: number;
   presence?: { area: string; sensors: string[]; speaker: string }[]; presenceMultiple?: string;
   proactive?: Record<string, unknown>[]; briefing?: Record<string, unknown>; timeZone?: string;
@@ -69,7 +69,7 @@ interface AuditRow { at: string; who: string; avatar: string; action: string; de
 interface Timings {
   at?: string; source?: string; path?: string; models?: string[]; tools?: string[];
   sttMs?: number | null; firstTextMs?: number | null; firstSentenceMs?: number | null; firstAudioMs?: number | null; totalMs?: number;
-  who?: string; heard?: string; said?: string; error?: string;
+  who?: string; heard?: string; said?: string; error?: string; textExpired?: boolean;
 }
 
 export function blankAvatar(): Avatar {
@@ -219,7 +219,7 @@ export function AvatarsForms() {
             </div>
             {!isNew && <Hookup a={draft} />}
             {!isNew && <TestBox id={draft.id} />}
-            {!isNew && <Recent id={draft.id} keepText={s.settings.logTranscripts} />}
+            {!isNew && <Recent id={draft.id} keepText={keepLabel(s.settings)} />}
           </>
         ) : (
           <div className="text-xs text-muted-foreground">Choose an avatar, or make one.</div>
@@ -238,6 +238,18 @@ export function AvatarsForms() {
       )}
     </div>
   );
+}
+
+/** The transcript retention as the select shows it (avatarsModel's names). */
+function keepValue(st: Settings): string {
+  if (!st.logTranscripts) return "off";
+  const k = (st.transcriptKeep ?? "").trim();
+  return k === "1h" || k === "24h" ? k : k === "" || k === "always" ? "always" : "1h";
+}
+
+function keepLabel(st: Settings): string {
+  const v = keepValue(st);
+  return v === "1h" ? "1 hour" : v === "24h" ? "24 hours" : v;
 }
 
 function SaveState({ changed, saved, testid }: { changed: boolean; saved: boolean; testid: string }) {
@@ -544,11 +556,11 @@ function EventLine({ l, id }: { l: Line; id: string }) {
 
 /** The avatar's log: its last turns (from the audit, so they survive a restart) and the audit
  *  rows. Both poll on their own and never touch the editor above. */
-function Recent({ id, keepText }: { id: string; keepText: boolean }) {
+function Recent({ id, keepText }: { id: string; keepText: string }) {
   const one = useQuery({ queryKey: ["avatar-recent", id], queryFn: () => api.one(id), refetchInterval: 15000 });
   const audit = useQuery({ queryKey: ["avatar-audit", id], queryFn: () => api.audit(id), refetchInterval: 15000 });
   const recent = useMemo(() => [...(one.data?.recent ?? [])].reverse().slice(0, 20), [one.data]);
-  const textNote = keepText ? "" : "What was heard and said is not kept: turn on Settings, \"Keep the text of answered turns\". ";
+  const textNote = keepText === "off" ? "What was heard and said is not kept: Settings, \"Keep the text of answered turns\". " : keepText === "always" ? "What was heard and said is kept. " : `What was heard and said is kept for ${keepText}, then removed. `;
   return (
     <div className="grid gap-3 xl:grid-cols-2">
       <Section title="Recent turns" blurb={`What it was asked and what it did, newest first. ${textNote}Speech not addressed to it is never logged.`}>
@@ -561,7 +573,7 @@ function Recent({ id, keepText }: { id: string; keepText: boolean }) {
                   <td className="pr-1">{t.at?.slice(5, 10)} {t.at?.slice(11, 19)}</td>
                   <td className="pr-1">{t.source}{t.who ? <div className="text-muted-foreground">{t.who}</div> : null}</td>
                   <td className="pr-1">
-                    {t.heard || t.said ? <><div>{t.heard}</div><div className="text-muted-foreground">→ {t.said}</div></> : <span className="text-muted-foreground">(text not kept)</span>}
+                    {t.heard || t.said ? <><div>{t.heard}</div><div className="text-muted-foreground">→ {t.said}</div></> : <span className="text-muted-foreground">{t.textExpired ? "(text expired)" : "(text not kept)"}</span>}
                     {t.error ? <div className="text-destructive">{t.error}</div> : null}
                   </td>
                   <td className="pr-1">{t.path === "fast" ? "fast path" : (t.models ?? []).join(" → ")}{(t.tools ?? []).length ? <div className="text-muted-foreground">{(t.tools ?? []).join(", ")}</div> : null}</td>
@@ -619,7 +631,9 @@ function SettingsBox({ s, engines, onSaved }: { s: Settings; engines?: Engines; 
         <Field label="Keep STT warm (minutes)" hint="A silent clip to each avatar's named STT model this often; 0: off">
           <Text value={String(d.keepWarmMinutes ?? 0)} onChange={(v) => set("keepWarmMinutes", Math.max(0, parseInt(v, 10) || 0))} mono />
         </Field>
-        <Check2 checked={d.logTranscripts} onChange={(v) => set("logTranscripts", v)} label="Keep the text of answered turns in the audit" />
+        <Field label="Keep the text of answered turns" hint="What was heard and said, in the audit and Recent turns; older text is removed (timings and actions stay). Speech not addressed to an avatar is never kept.">
+          <Select value={keepValue(d)} onChange={(v) => setD({ ...d, logTranscripts: v !== "off", transcriptKeep: v === "off" ? d.transcriptKeep ?? "" : v })} options={[["off", "Off"], ["1h", "1 hour"], ["24h", "24 hours"], ["always", "Always"]]} testid="avatar-transcript-keep" />
+        </Field>
       </Grid>
       {error && <div className="text-xs text-destructive">{error}</div>}
       <div className="flex items-center gap-2">

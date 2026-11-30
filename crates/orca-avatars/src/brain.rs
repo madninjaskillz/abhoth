@@ -625,7 +625,7 @@ pub async fn run(n: Arc<Nyarlathotep>, a: Avatar, mut turn: Turn, events: mpsc::
         "totalMs": t0.elapsed().as_millis() as u64,
     });
     let mut detail = timings.clone();
-    if settings.log_transcripts {
+    if settings.keeps_text() {
         detail["heard"] = json!(text);
         detail["said"] = json!(spoken);
     }

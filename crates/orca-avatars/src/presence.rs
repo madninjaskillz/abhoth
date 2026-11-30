@@ -280,7 +280,7 @@ pub async fn speak_proactively(
     };
     let s = n.store.settings();
     let mut detail = json!({"what": what, "rooms": said, "dryRun": dry, "timings": timings});
-    if s.log_transcripts || dry {
+    if s.keeps_text() || dry {
         detail["text"] = json!(text.chars().take(400).collect::<String>());
     }
     n.store.audit(

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::model::{Avatar, Settings};
+use crate::model::{Avatar, Settings, TextKeep};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -31,6 +31,9 @@ pub struct Store {
     /// The audit when there is no folder (tests, the demo).
     memory_audit: Mutex<Vec<Value>>,
 }
+
+/// What was heard and said: the audit fields the transcript retention covers.
+const TEXT_FIELDS: [&str; 3] = ["heard", "said", "text"];
 
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
@@ -211,7 +214,14 @@ impl Store {
         let row =
             json!({"at": now(), "who": who, "avatar": avatar, "action": action, "detail": detail});
         if let Some(h) = self.hook.read().unwrap().as_ref() {
-            let d = match &row["detail"] {
+            // the router's own audit never gets what was heard or said
+            let mut detail = row["detail"].clone();
+            if let Some(o) = detail.as_object_mut() {
+                for f in TEXT_FIELDS {
+                    o.remove(f);
+                }
+            }
+            let d = match &detail {
                 Value::String(s) => s.clone(),
                 v => v.to_string(),
             };
@@ -236,6 +246,90 @@ impl Store {
                     m.drain(..500);
                 }
             }
+        }
+    }
+
+    /// Remove the text (heard, said, text) of audit rows the retention no longer covers, in
+    /// place: the rest of each row (timings, models, actions) stays, marked `textExpired`.
+    /// Off: the text of every answered turn and live proactive row goes (a dry run's preview of
+    /// what it would say stays); For(d): text older than d goes, dry-run previews included;
+    /// Always: nothing. Returns the rows changed.
+    pub fn expire_text(&self, keep: TextKeep, now: chrono::DateTime<chrono::Utc>) -> usize {
+        if keep == TextKeep::Always {
+            return 0;
+        }
+        let cutoff = match keep {
+            TextKeep::For(d) => now - chrono::Duration::from_std(d).unwrap_or_default(),
+            _ => now,
+        };
+        let expire = |row: &mut Value| -> bool {
+            let action = row["action"].as_str().unwrap_or("");
+            if !matches!(action, "turn" | "proactive" | "proactive.dry") {
+                return false;
+            }
+            if keep == TextKeep::Off && action == "proactive.dry" {
+                return false;
+            }
+            let Some(o) = row["detail"].as_object() else {
+                return false;
+            };
+            if !TEXT_FIELDS.iter().any(|f| o.contains_key(*f)) {
+                return false;
+            }
+            if keep != TextKeep::Off {
+                let at = row["at"]
+                    .as_str()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+                if at.is_some_and(|t| t.with_timezone(&chrono::Utc) > cutoff) {
+                    return false;
+                }
+            }
+            let o = row["detail"].as_object_mut().unwrap();
+            for f in TEXT_FIELDS {
+                o.remove(f);
+            }
+            o.insert("textExpired".into(), Value::Bool(true));
+            true
+        };
+        let _g = self.audit_lock.lock().unwrap();
+        match &self.dir {
+            Some(d) => {
+                let path = d.join("audit.jsonl");
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return 0;
+                };
+                let mut changed = 0;
+                let mut out = String::with_capacity(text.len());
+                for line in text.lines() {
+                    match serde_json::from_str::<Value>(line) {
+                        Ok(mut row) => {
+                            if expire(&mut row) {
+                                changed += 1;
+                                out.push_str(&row.to_string());
+                            } else {
+                                out.push_str(line);
+                            }
+                        }
+                        Err(_) => out.push_str(line),
+                    }
+                    out.push('\n');
+                }
+                if changed > 0 {
+                    let tmp = d.join("audit.jsonl.tmp");
+                    if std::fs::write(&tmp, out).is_err() || std::fs::rename(&tmp, &path).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                        return 0;
+                    }
+                }
+                changed
+            }
+            None => self
+                .memory_audit
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .map(|r| usize::from(expire(r)))
+                .sum(),
         }
     }
 
@@ -320,5 +414,148 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["action"], "trigger");
         assert_eq!(seen.lock().unwrap()[0], "admin avatar.create den");
+    }
+
+    fn write_rows(dir: &Path, rows: &[Value]) {
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(dir.join("audit.jsonl"), text).unwrap();
+    }
+
+    fn turn_at(at: &str, heard: &str) -> Value {
+        json!({"at": at, "who": "ha", "avatar": "den", "action": "turn",
+               "detail": {"path": "model", "models": ["auto"], "totalMs": 900, "heard": heard, "said": "Done."}})
+    }
+
+    #[test]
+    fn expired_text_leaves_the_file_and_the_rest_of_the_row_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        write_rows(
+            dir.path(),
+            &[
+                turn_at("2026-11-30T10:30:00.000Z", "old question"),
+                json!({"at": "2026-11-30T10:30:01.000Z", "who": "avatar", "avatar": "den", "action": "proactive.dry",
+                       "detail": {"what": "rule: x", "dryRun": true, "text": "old preview"}}),
+                json!({"at": "2026-11-30T10:30:02.000Z", "who": "avatar", "avatar": "den", "action": "ha.call",
+                       "detail": {"service": "light.turn_on"}}),
+                turn_at("2026-11-30T11:50:00.000Z", "new question"),
+            ],
+        );
+        let s = Store::open(Some(dir.path())).unwrap();
+        let hour = TextKeep::For(std::time::Duration::from_secs(3600));
+        assert_eq!(s.expire_text(hour, now), 2);
+        let text = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(
+            !text.contains("old question") && !text.contains("old preview"),
+            "removed, not hidden"
+        );
+        assert!(text.contains("new question"), "inside the hour: kept");
+        let rows = s.audit_rows(Some("den"), 10);
+        let old = rows
+            .iter()
+            .find(|r| r["at"] == "2026-11-30T10:30:00.000Z")
+            .unwrap();
+        assert_eq!(old["detail"]["textExpired"], true);
+        assert!(old["detail"]["said"].is_null());
+        assert_eq!(old["detail"]["totalMs"], 900, "timings stay");
+        assert_eq!(old["detail"]["models"], json!(["auto"]), "the model stays");
+        assert_eq!(rows.len(), 4, "no row is dropped");
+        assert_eq!(
+            s.expire_text(hour, now),
+            0,
+            "a second sweep changes nothing"
+        );
+
+        // a restart: the store reopened from its files sweeps the same way
+        let later = now + chrono::Duration::hours(2);
+        let s2 = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(s2.expire_text(hour, later), 1);
+        assert!(
+            !std::fs::read_to_string(dir.path().join("audit.jsonl"))
+                .unwrap()
+                .contains("new question")
+        );
+    }
+
+    #[test]
+    fn off_removes_all_answered_text_always_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now();
+        let fresh = crate::store::now();
+        write_rows(
+            dir.path(),
+            &[
+                turn_at(&fresh, "just now"),
+                json!({"at": fresh, "who": "avatar", "avatar": "den", "action": "proactive.dry",
+                       "detail": {"dryRun": true, "text": "a preview"}}),
+            ],
+        );
+        let s = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(s.expire_text(TextKeep::Always, now), 0);
+        assert_eq!(
+            s.expire_text(TextKeep::Off, now),
+            1,
+            "the turn's text, however new"
+        );
+        let text = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(!text.contains("just now"));
+        assert!(
+            text.contains("a preview"),
+            "a dry run's preview is not heard speech"
+        );
+    }
+
+    #[test]
+    fn the_router_audit_never_gets_heard_or_said() {
+        let s = Store::open(None).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen2 = seen.clone();
+        s.set_audit_hook(Arc::new(move |_w, _a, _t, d| {
+            seen2.lock().unwrap().push(d.to_string())
+        }));
+        s.audit(
+            "ha",
+            "den",
+            "turn",
+            json!({"totalMs": 5, "heard": "secret plans", "said": "ok"}),
+        );
+        let d = seen.lock().unwrap()[0].clone();
+        assert!(
+            !d.contains("secret plans") && !d.contains("\"said\""),
+            "{d}"
+        );
+        assert!(d.contains("totalMs"));
+        assert!(
+            s.audit_rows(None, 1)[0]["detail"]["heard"] == "secret plans",
+            "the avatar's own audit has it"
+        );
+    }
+
+    #[test]
+    fn retention_names() {
+        let mut st = Settings::default();
+        assert_eq!(st.text_keep(), TextKeep::Off);
+        st.log_transcripts = true;
+        assert_eq!(st.text_keep(), TextKeep::Always, "as before the setting");
+        st.transcript_keep = "1h".into();
+        assert_eq!(
+            st.text_keep(),
+            TextKeep::For(std::time::Duration::from_secs(3600))
+        );
+        st.transcript_keep = "24h".into();
+        assert_eq!(
+            st.text_keep(),
+            TextKeep::For(std::time::Duration::from_secs(86400))
+        );
+        st.transcript_keep = "nonsense".into();
+        assert_eq!(
+            st.text_keep(),
+            TextKeep::For(std::time::Duration::from_secs(3600)),
+            "unknown: the shorter keep"
+        );
+        st.log_transcripts = false;
+        assert!(!st.keeps_text());
     }
 }

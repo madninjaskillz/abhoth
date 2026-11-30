@@ -152,6 +152,21 @@ impl Nyarlathotep {
     /// Start the background work (keep-warm). Call once, inside a Tokio runtime.
     pub fn start_background(self: &Arc<Self>) {
         presence::start(self);
+        // The transcript retention: expired text leaves the audit at start and every minute.
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(n) = weak.upgrade() else { return };
+                let keep = n.store.settings().text_keep();
+                let n2 = n.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    n2.store.expire_text(keep, chrono::Utc::now())
+                })
+                .await;
+                drop(n);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut last: HashMap<String, Instant> = HashMap::new();

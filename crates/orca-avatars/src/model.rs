@@ -318,6 +318,9 @@ pub struct Settings {
     pub vision_model: String,
     /// Keep the text of answered turns in the audit (off: actions and timings only).
     pub log_transcripts: bool,
+    /// With log_transcripts: how long that text is kept, "1h", "24h" or "always" (empty, as
+    /// before this setting: always). Older text is removed from the audit by a sweep.
+    pub transcript_keep: String,
     /// Tool sets by name (empty = only the built-in ones).
     pub tool_sets: BTreeMap<String, ToolSetConfig>,
     /// The app's config.json, whose `tools.sets` (the Tools tab's sets, TOOLS.md 3.1) avatars
@@ -438,6 +441,7 @@ impl Default for Settings {
             public_url: String::new(),
             vision_model: String::new(),
             log_transcripts: false,
+            transcript_keep: String::new(),
             tool_sets: BTreeMap::new(),
             app_config_file: String::new(),
             keep_warm_minutes: 0,
@@ -591,6 +595,35 @@ impl Avatar {
             o.remove("keyHash");
         }
         v
+    }
+}
+
+/// How long the text of answered turns (heard, said) stays in the audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextKeep {
+    /// Not written; a sweep removes any that is there.
+    Off,
+    /// Written, and removed once older than this.
+    For(std::time::Duration),
+    Always,
+}
+
+impl Settings {
+    pub fn text_keep(&self) -> TextKeep {
+        if !self.log_transcripts {
+            return TextKeep::Off;
+        }
+        match self.transcript_keep.trim() {
+            "" | "always" => TextKeep::Always,
+            "24h" => TextKeep::For(std::time::Duration::from_secs(24 * 3600)),
+            // "1h", and anything unknown: the shorter keep
+            _ => TextKeep::For(std::time::Duration::from_secs(3600)),
+        }
+    }
+
+    /// Answered turns' text goes into the audit (for now; the sweep expires it).
+    pub fn keeps_text(&self) -> bool {
+        self.text_keep() != TextKeep::Off
     }
 }
 
