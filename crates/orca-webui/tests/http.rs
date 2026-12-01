@@ -1004,6 +1004,156 @@ async fn raw_serves_a_generated_image_from_the_image_folder_by_its_absolute_path
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_file_viewer_streams_files_downloads_any_file_and_lists_zip_files() {
+    use std::io::Write;
+    let work = tempfile::tempdir().unwrap();
+    // A file bigger than a stream chunk, so ranges and lengths cross chunk boundaries.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(work.path().join("clip.mp4"), &big).unwrap();
+    std::fs::write(
+        work.path().join("logo.svg"),
+        "<svg xmlns='http://www.w3.org/2000/svg'/>",
+    )
+    .unwrap();
+    std::fs::create_dir(work.path().join("dist")).unwrap();
+    {
+        let f = std::fs::File::create(work.path().join("dist/boot.zip")).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let o = zip::write::SimpleFileOptions::default();
+        z.add_directory("boot/", o).unwrap();
+        z.start_file("boot/kernel.img", o).unwrap();
+        z.write_all(&[7u8; 5000]).unwrap();
+        z.start_file("README.txt", o).unwrap();
+        z.write_all(b"hello").unwrap();
+        z.finish().unwrap();
+    }
+    std::fs::write(work.path().join("notzip.zip"), "plain text").unwrap();
+    let host = Host::start(FakeSession::new(work.path())).await;
+    let pid = host.primary();
+    let get = |ep: &str, p: &str, extra: &[(&str, &str)]| {
+        let mut url = reqwest::Url::parse(&host.url(&format!("/api/projects/{pid}/{ep}"))).unwrap();
+        url.query_pairs_mut().append_pair("path", p);
+        for (k, v) in extra {
+            url.query_pairs_mut().append_pair(k, v);
+        }
+        host.http().get(url).header("X-OpenOrca-Token", TOKEN)
+    };
+
+    // Whole, inline, with its length.
+    let r = get("raw", "clip.mp4", &[]).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "video/mp4");
+    assert_eq!(r.headers()["content-length"], "300000");
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("inline")
+    );
+    assert_eq!(r.bytes().await.unwrap().as_ref(), big.as_slice());
+    // A range across chunks.
+    let r = get("raw", "clip.mp4", &[])
+        .header("Range", "bytes=65530-200000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.headers()["content-range"], "bytes 65530-200000/300000");
+    assert_eq!(r.headers()["content-length"], "134471");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &big[65530..=200000]);
+    // The tail.
+    let r = get("raw", "clip.mp4", &[])
+        .header("Range", "bytes=-10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &big[big.len() - 10..]);
+    // Download: an attachment, whatever the type.
+    let r = get("raw", "clip.mp4", &[("download", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; filename=\"clip.mp4\"")
+    );
+    let r = get("raw", "dist/boot.zip", &[("download", "1")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "application/octet-stream");
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    let zip_len = std::fs::metadata(work.path().join("dist/boot.zip"))
+        .unwrap()
+        .len();
+    assert_eq!(r.bytes().await.unwrap().len() as u64, zip_len);
+    // HEAD: the length without the body.
+    let mut url = reqwest::Url::parse(&host.url(&format!("/api/projects/{pid}/raw"))).unwrap();
+    url.query_pairs_mut().append_pair("path", "clip.mp4");
+    let r = host
+        .http()
+        .head(url)
+        .header("X-OpenOrca-Token", TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-length"], "300000");
+    // An SVG is an image only for an <img> (never a page that could run its scripts).
+    let r = get("raw", "logo.svg", &[]).send().await.unwrap();
+    assert_eq!(r.headers()["content-type"], "application/octet-stream");
+    let r = get("raw", "logo.svg", &[])
+        .header("Sec-Fetch-Dest", "image")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-type"], "image/svg+xml");
+    assert!(
+        r.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox")
+    );
+    // Outside the project: refused.
+    let r = get("raw", "../outside.txt", &[]).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // The zip listing.
+    let v: Value = get("archive", "dist/boot.zip", &[])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["total"], 3);
+    assert_eq!(v["truncated"], false);
+    let names: Vec<&str> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["boot/", "boot/kernel.img", "README.txt"]);
+    assert_eq!(v["entries"][0]["dir"], true);
+    assert_eq!(v["entries"][1]["size"], 5000);
+    let r = get("archive", "notzip.zip", &[]).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let r = get("archive", "../x.zip", &[]).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = get("archive", "missing.zip", &[]).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_desktop_folder_dialog_is_only_there_for_the_desktop_window() {
     let work = tempfile::tempdir().unwrap();
     // A plain host: no desktop flag, no endpoint.

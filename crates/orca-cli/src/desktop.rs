@@ -45,6 +45,8 @@ enum UserEvent {
     ApplyUpdate,
     /// The page's title bar asks the window for something (D143).
     Window(WindowCommand),
+    /// A download finished (the file viewer's Download button): its URL, where it was saved, ok.
+    Downloaded(String, Option<PathBuf>, bool),
 }
 
 /// What closing the window does.
@@ -490,6 +492,7 @@ pub fn run(raw: Vec<String>) -> i32 {
                 let ipc_proxy = proxy.clone();
                 let ipc_origin = app_origin.clone();
                 let ipc_nonce = nonce.clone();
+                let download_proxy = proxy.clone();
                 let builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
                     .with_url(&url)
                     .with_initialization_script_for_main_only(
@@ -504,6 +507,11 @@ pub fn run(raw: Vec<String>) -> i32 {
                         if let Some(cmd) = chrome::parse_command(req.body(), &ipc_nonce) {
                             let _ = ipc_proxy.send_event(UserEvent::Window(cmd));
                         }
+                    })
+                    // Downloads go to the Downloads folder (WebView2's default path, its own
+                    // download UI hidden by wry); the page is told where each one was saved.
+                    .with_download_completed_handler(move |url, path, ok| {
+                        let _ = download_proxy.send_event(UserEvent::Downloaded(url, path, ok));
                     })
                     .with_navigation_handler(move |to: String| {
                         // Links out of the app open in the system browser.
@@ -536,6 +544,11 @@ pub fn run(raw: Vec<String>) -> i32 {
                         let code = quit(&mut stop, &mut host, &mut lock);
                         std::process::exit(if code == 0 { 1 } else { code });
                     }
+                }
+            }
+            Event::UserEvent(UserEvent::Downloaded(url, path, ok)) => {
+                if let Some(v) = webview.as_ref() {
+                    let _ = v.evaluate_script(&download_script(&url, path.as_deref(), ok));
                 }
             }
             Event::UserEvent(UserEvent::Failed(e)) => {
@@ -672,6 +685,16 @@ fn window_state(window: &tao::window::Window, frameless: bool) -> WindowState {
     }
 }
 
+/// Tells the page a download finished (`abhoth-download`: `{url, path, ok}`).
+fn download_script(url: &str, path: Option<&Path>, ok: bool) -> String {
+    let detail = serde_json::json!({
+        "url": url,
+        "path": path.map(|p| p.to_string_lossy().to_string()),
+        "ok": ok,
+    });
+    format!("window.dispatchEvent(new CustomEvent(\"abhoth-download\",{{detail:{detail}}}));")
+}
+
 /// Tells the page's title bar how the window is now (only when that changed).
 fn push_state(
     webview: Option<&wry::WebView>,
@@ -696,6 +719,21 @@ fn finish(code: i32) -> ! {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_finished_download_is_told_to_the_page_as_json() {
+        let s = super::download_script(
+            "http://127.0.0.1:1/api/projects/a/raw?path=x%22.zip",
+            Some(std::path::Path::new("/home/u/Downloads/x\".zip")),
+            true,
+        );
+        assert!(
+            s.starts_with("window.dispatchEvent(new CustomEvent(\"abhoth-download\",{detail:{")
+        );
+        assert!(s.contains(r#""ok":true"#));
+        assert!(s.contains(r#"x\".zip"#));
+        assert!(!s.contains("</script>"));
+    }
+
     #[test]
     fn a_launch_from_the_install_folder_opens_the_last_project_else_home() {
         let (root, home) = if cfg!(windows) {

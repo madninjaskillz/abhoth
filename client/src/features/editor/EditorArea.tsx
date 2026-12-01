@@ -15,6 +15,8 @@ import { Tip } from "@/components/ui/misc";
 import { cn, languageOf } from "@/lib/utils";
 import { HtmlPreview } from "./HtmlPreview";
 import { isHtmlPath } from "./previewNav";
+import { DownloadButton, FileViewer } from "./FileViewer";
+import { fallbackKind, viewerKind } from "./fileView";
 
 const modelUri = (pid: string, tab: EditorTab) =>
   monaco.Uri.from({ scheme: "openorca", authority: pid, path: "/" + encodeURIComponent(tab.wt) + "/" + tab.path });
@@ -178,6 +180,9 @@ function FileEditor({ tab, visible }: { tab: EditorTab; visible: boolean }) {
   // No HTML preview in a tab on another server (its preview links are that server's).
   const html = isHtmlPath(tab.path) && !remote;
   const previewing = html && !!tab.preview && !tab.diff;
+  // Images, SVGs, PDFs, audio, video and zip files open in a viewer (an SVG can show its source).
+  const viewer = viewerKind(tab.path);
+  const svg = viewer === "svg";
   // Once shown, the preview stays mounted (hidden) so its page and history survive a look at the source.
   const [previewMounted, setPreviewMounted] = useState(previewing);
   useEffect(() => {
@@ -294,6 +299,11 @@ function FileEditor({ tab, visible }: { tab: EditorTab; visible: boolean }) {
 
   const missing = file.error instanceof ApiError && file.error.status === 404;
   const unsupported = file.data && (file.data.binary || file.data.tooLarge);
+  // The viewer: a media file (an SVG while "Preview" is on), or a file the editor can't show.
+  const viewing = !missing && !tab.diff && (svg ? !!tab.preview : !!viewer || !!unsupported);
+  const viewKind = viewer ?? (unsupported ? fallbackKind(tab.path) : null);
+  const sourceToggle = html || svg;
+  const shown = previewing || (svg && viewing);
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="file-editor">
@@ -320,45 +330,50 @@ function FileEditor({ tab, visible }: { tab: EditorTab; visible: boolean }) {
           <Button size="sm" variant="ghost" onClick={() => void reload()}>Reload from disk</Button>
         )}
         <span className="ml-auto" />
-        {html && (
+        {!missing && <DownloadButton pid={pid} wt={tab.wt} path={tab.path} />}
+        {sourceToggle && (
           <div className="flex shrink-0 rounded-md border p-px" role="group" aria-label="Show as">
             <Button
               size="sm"
-              variant={previewing ? "secondary" : "ghost"}
+              variant={shown ? "secondary" : "ghost"}
               className="h-6 px-2"
               onClick={() => setPreview(pid, tab.key, true)}
-              aria-pressed={previewing}
+              aria-pressed={shown}
               data-testid="show-preview"
             >
               <Eye /> <span className="max-sm:hidden">Preview</span>
             </Button>
             <Button
               size="sm"
-              variant={!previewing && !tab.diff ? "secondary" : "ghost"}
+              variant={!shown && !tab.diff ? "secondary" : "ghost"}
               className="h-6 px-2"
               onClick={() => setPreview(pid, tab.key, false)}
-              aria-pressed={!previewing && !tab.diff}
+              aria-pressed={!shown && !tab.diff}
               data-testid="show-source"
             >
               <Code /> <span className="max-sm:hidden">Source</span>
             </Button>
           </div>
         )}
-        <Tip label={tab.diff ? "Back to the editor" : "Diff against HEAD"}>
-          <Button size="sm" variant={tab.diff ? "secondary" : "ghost"} onClick={() => setDiff(pid, tab.key, !tab.diff)} data-testid="toggle-diff">
-            <FileDiff /> <span className="max-sm:hidden">Diff</span>
-          </Button>
-        </Tip>
-        <Tip label="Save (Ctrl+S)">
-          <Button size="sm" variant="ghost" disabled={!tab.dirty || saving || missing} onClick={() => void save()} data-testid="save">
-            {saving ? <Loader2 className="animate-spin" /> : <Save />} <span className="max-sm:hidden">Save</span>
-          </Button>
-        </Tip>
+        {!unsupported && (!viewer || svg) && (
+          <>
+            <Tip label={tab.diff ? "Back to the editor" : "Diff against HEAD"}>
+              <Button size="sm" variant={tab.diff ? "secondary" : "ghost"} onClick={() => setDiff(pid, tab.key, !tab.diff)} data-testid="toggle-diff">
+                <FileDiff /> <span className="max-sm:hidden">Diff</span>
+              </Button>
+            </Tip>
+            <Tip label="Save (Ctrl+S)">
+              <Button size="sm" variant="ghost" disabled={!tab.dirty || saving || missing} onClick={() => void save()} data-testid="save">
+                {saving ? <Loader2 className="animate-spin" /> : <Save />} <span className="max-sm:hidden">Save</span>
+              </Button>
+            </Tip>
+          </>
+        )}
       </div>
       <div className="relative min-h-0 flex-1">
         {file.isLoading && <Centered><Loader2 className="size-4 animate-spin" /></Centered>}
         {file.error && !missing && <Centered className="text-destructive">{String(file.error)}</Centered>}
-        {unsupported && <Centered>{file.data!.binary ? "Binary file: not shown." : "Too large to edit here (over 5 MB)."}</Centered>}
+        {unsupported && !viewing && <Centered>{file.data!.binary ? "Binary file: not shown." : "Too large to edit here (over 5 MB)."}</Centered>}
         {tab.diff && (file.data || missing) && !unsupported ? (
           head.isLoading ? (
             <Centered><Loader2 className="size-4 animate-spin" /></Centered>
@@ -388,6 +403,11 @@ function FileEditor({ tab, visible }: { tab: EditorTab; visible: boolean }) {
         {previewMounted && !missing && (
           <div className={cn("absolute inset-0 z-10", !previewing && "invisible")}>
             <HtmlPreview pid={pid} wt={tab.wt} path={tab.path} onSource={() => setPreview(pid, tab.key, false)} />
+          </div>
+        )}
+        {viewing && viewKind && (file.data || viewer) && (
+          <div className="absolute inset-0 z-10">
+            <FileViewer pid={pid} wt={tab.wt} path={tab.path} kind={viewKind} size={file.data?.size ?? null} />
           </div>
         )}
         {missing && !tab.diff && <Centered>The file isn't on disk (deleted?). Use Diff to see it at HEAD.</Centered>}

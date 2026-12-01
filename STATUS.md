@@ -168,6 +168,13 @@ Updated 2026-11-25. Plan and decisions: [`PORTING.md`](PORTING.md).
   calls. Prompts from anyone queue in turn. The tab's files and git are the server's, and it
   has no terminal. It rides out a server restart: it reconnects and reloads, and a prompt waits
   up to 90 s. Closing the tab only disconnects it.
+- File viewer (0.16.70): a file the editor can't show as text opens in a viewer in its tab
+  instead of "Binary file: not shown": images (an SVG as an image, its source a click away),
+  PDFs, audio and video in the browser's own viewer and players, a zip file's listing (read from
+  its central directory, nothing extracted), anything else as a card. Every file has a Download
+  button (also on hover in the Files tree). The raw endpoint streams (ranges, `download=1` for an
+  attachment); remote tabs pass its type, length and protections through. The desktop app saves
+  downloads to the Downloads folder and the button says where.
 
 ### Phase 6: parity sweep, coverage (2026-11-25, D120-D128)
 

@@ -883,6 +883,11 @@ async fn one_user_cannot_reach_another_users_projects_through_any_api() {
         (Method::GET, format!("{p}/worktrees"), Value::Null),
         (Method::GET, format!("{p}/raw?path=secret.txt"), Value::Null),
         (
+            Method::GET,
+            format!("{p}/archive?path=secret.zip"),
+            Value::Null,
+        ),
+        (
             Method::POST,
             format!("{p}/preview"),
             json!({"path": "secret.txt"}),

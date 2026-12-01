@@ -14,7 +14,7 @@ export interface EditorTab {
   name: string;
   dirty: boolean;
   diff: boolean;
-  /** An HTML file shown as a page (the HTML preview) rather than its source. */
+  /** An HTML file shown as a page (the HTML preview), or an SVG as an image, rather than its source. */
   preview?: boolean;
 }
 
@@ -131,7 +131,8 @@ export const useWorkspace = create<WorkspaceState>((set, get) => ({
     const exists = cur.tabs.find((t) => t.key === key);
     const name = path.split("/").pop() || path;
     // An HTML file opened by a click shows as a page; its source is a click away.
-    const preview = !diff && isHtmlPath(path);
+    // An HTML page or an SVG opens showing what it draws (its source a click away).
+    const preview = !diff && (isHtmlPath(path) || /\.svg$/i.test(path));
     const tabs = exists
       ? cur.tabs.map((t) => (t.key !== key ? t : diff ? { ...t, diff } : preview ? { ...t, preview, diff: false } : t))
       : [...cur.tabs, { key, wt, path, name, dirty: false, diff, preview }];

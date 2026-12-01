@@ -267,6 +267,17 @@ async fn until_user(ws: &mut Ws, pid: &str, text: &str) -> (Vec<Value>, Vec<Valu
 async fn a_desktop_tab_and_a_browser_share_one_session_on_the_hub() {
     let hub_work = tempfile::tempdir().unwrap();
     std::fs::write(hub_work.path().join("notes.txt"), "on the hub").unwrap();
+    let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    std::fs::write(
+        hub_work.path().join("pic.png"),
+        [png, b"-not-really"].concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        hub_work.path().join("logo.svg"),
+        "<svg xmlns='http://www.w3.org/2000/svg'/>",
+    )
+    .unwrap();
     let session = EchoSession::new(hub_work.path(), &["set up on the web"]);
     let hub = Host::start(session.clone()).await;
     let hub_url = hub.url("");
@@ -404,6 +415,39 @@ async fn a_desktop_tab_and_a_browser_share_one_session_on_the_hub() {
     .await;
     assert_eq!(st, StatusCode::OK, "{f}");
     assert!(f.to_string().contains("on the hub"), "{f}");
+    // Raw files (the file viewer): type, length, ranges, download and protections pass through.
+    let raw = |q: &str| desk.api(Method::GET, &format!("/api/projects/{tab}/raw?{q}"));
+    let r = raw("path=pic.png").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.headers()["content-length"], "19");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    assert!(
+        r.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .starts_with("sandbox")
+    );
+    let r = raw("path=pic.png&download=1")
+        .header("Range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(
+        r.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &png[..4]);
+    // An SVG for an <img> on the desktop is an image at the hub too.
+    let r = raw("path=logo.svg")
+        .header("Sec-Fetch-Dest", "image")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.headers()["content-type"], "image/svg+xml");
     // No terminal on another server.
     let (st, _) = json_of(desk.api(Method::GET, &format!("/api/projects/{tab}/pty"))).await;
     assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
@@ -649,6 +693,13 @@ async fn screenshot_fixture() {
     std::fs::create_dir_all(&hub_work).unwrap();
     std::fs::write(hub_work.join("notes.txt"), "Ship the release on Friday.\n").unwrap();
     let earlier = ["Add a contact form to the home page"];
+    // Sample files for the file viewer's screenshots, in both projects.
+    let media = std::env::var("FIXTURE_MEDIA")
+        .ok()
+        .map(std::path::PathBuf::from);
+    if let Some(m) = &media {
+        copy_tree(m, &hub_work);
+    }
     let mut hub = hub_in(state.path(), EchoSession::with(&hub_work, &earlier, true)).await;
     // The proxy on a fixed port: the address the desktop and the browser use.
     let listener =
@@ -661,6 +712,9 @@ async fn screenshot_fixture() {
     let desk_tmp = tempfile::tempdir().unwrap();
     let desk_work = desk_tmp.path().join("notes-app");
     std::fs::create_dir_all(&desk_work).unwrap();
+    if let Some(m) = &media {
+        copy_tree(m, &desk_work);
+    }
     let desk = Host::start_with(common::FakeSession::new(&desk_work), |o| {
         o.port = env_port("FIXTURE_DESK_PORT");
         o.session_factory = Some(Arc::new(|folder: &str| {
@@ -704,4 +758,16 @@ async fn screenshot_fixture() {
         }
     }
     drop(desk);
+}
+
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let dest = to.join(e.file_name());
+        if e.path().is_dir() {
+            std::fs::create_dir_all(&dest).unwrap();
+            copy_tree(&e.path(), &dest);
+        } else {
+            std::fs::copy(e.path(), dest).unwrap();
+        }
+    }
 }

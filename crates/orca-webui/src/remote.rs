@@ -971,6 +971,8 @@ pub async fn proxy(State(state): State<Arc<AppState>>, req: Request<Body>, next:
         header::IF_NONE_MATCH,
         header::IF_MODIFIED_SINCE,
         header::RANGE,
+        // The hub serves an SVG as an image only to an <img>.
+        header::HeaderName::from_static("sec-fetch-dest"),
     ] {
         if let Some(v) = headers.get(&h).and_then(|v| v.to_str().ok()) {
             out = out.header(h.as_str(), v);
@@ -998,6 +1000,11 @@ pub async fn proxy(State(state): State<Arc<AppState>>, req: Request<Body>, next:
         header::LAST_MODIFIED,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
+        header::CONTENT_LENGTH,
+        // A raw file's protections (its sandbox, no sniffing, PDFs framed only by this app).
+        header::CONTENT_SECURITY_POLICY,
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::X_FRAME_OPTIONS,
     ] {
         if let Some(v) = r
             .headers()

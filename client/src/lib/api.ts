@@ -32,9 +32,10 @@ export async function uploadAttachments(pid: string, files: File[]): Promise<{ n
 }
 
 /** The URL that serves a project file (images, PDFs, media inline; anything else downloads). */
-export function rawUrl(pid: string, path: string, wt?: string | null): string {
+export function rawUrl(pid: string, path: string, wt?: string | null, download = false): string {
   const qs = new URLSearchParams({ path });
   if (wt) qs.set("wt", wt);
+  if (download) qs.set("download", "1");
   return `/api/projects/${encodeURIComponent(pid)}/raw?${qs}`;
 }
 
@@ -764,6 +765,12 @@ export interface EditMarkers {
   edited: string[];
 }
 
+export interface ArchiveListing {
+  entries: { name: string; dir: boolean; size: number; compressedSize: number }[];
+  total: number;
+  truncated: boolean;
+}
+
 export interface FileContent {
   path: string;
   content: string;
@@ -976,6 +983,8 @@ export function projectApi(pid: string, wt?: string | null) {
     preview: (path: string) =>
       request<{ url: string; base: string; dir: string; expires: string }>("POST", `${base}/preview${q({ wt })}`, { path }),
     readFile: (path: string) => request<FileContent>("GET", `${base}/file${q({ wt, path })}`),
+    /** A zip file's entries (read-only; 422 when it isn't one). */
+    archive: (path: string) => request<ArchiveListing>("GET", `${base}/archive${q({ wt, path })}`),
     writeFile: (path: string, content: string, etag: string | null, bom: boolean) =>
       request<FileWriteResult>("PUT", `${base}/file${q({ wt })}`, { path, content, etag, bom }),
     head: (path: string) =>

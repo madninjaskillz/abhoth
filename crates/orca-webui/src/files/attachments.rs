@@ -1,6 +1,7 @@
 //! `AttachmentEndpoints`: files pasted or dropped into the chat (`POST attachments`, saved in
 //! `.orca/attachments`, git-ignored) and raw project files for the chat's inline previews
-//! (`GET/HEAD raw`, with single byte ranges so audio and video can seek).
+//! (`GET/HEAD raw`, streamed, with single byte ranges so audio and video can seek; `download=1`
+//! always as an attachment) and a zip file's listing for the file viewer (`GET archive`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -148,6 +149,7 @@ fn ascii(s: &str) -> String {
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/projects/{pid}/raw", get(raw))
+        .route("/api/projects/{pid}/archive", get(archive))
         .route(
             "/api/projects/{pid}/attachments",
             post(upload).layer(DefaultBodyLimit::max(
@@ -300,20 +302,20 @@ async fn raw(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(|h| parse_range(h, len));
-    let data = match tokio::fs::read(&full).await {
-        Ok(d) => d,
+    let (status, start, count) = match range {
+        Some((a, b)) => (StatusCode::PARTIAL_CONTENT, a, b - a + 1),
+        None => (StatusCode::OK, 0, len),
+    };
+    // Streamed from disk (a large video or archive is never held in memory).
+    let body = match stream_file(&full, start, count).await {
+        Ok(b) => b,
         Err(_) => return err(StatusCode::NOT_FOUND, "No such file."),
     };
-    let (status, body) = match range {
-        Some((a, b)) => (
-            StatusCode::PARTIAL_CONTENT,
-            data[a as usize..=b as usize].to_vec(),
-        ),
-        None => (StatusCode::OK, data),
-    };
+    let download = q.get("download").is_some_and(|v| v == "1" || v == "true");
     let mut r = (status, body).into_response();
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(count));
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     if let Some((a, b)) = range
         && let Ok(v) = HeaderValue::from_str(&format!("bytes {a}-{b}/{len}"))
@@ -343,7 +345,11 @@ async fn raw(
     }
     let disposition = format!(
         "{}; filename=\"{}\"; filename*=UTF-8''{}",
-        if inline { "inline" } else { "attachment" },
+        if inline && !download {
+            "inline"
+        } else {
+            "attachment"
+        },
         ascii(&name),
         crate::util::escape_data(&name)
     );
@@ -351,6 +357,96 @@ async fn raw(
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     r
+}
+
+/// `count` bytes of a file from `start`, read in 64 KB chunks as the client takes them.
+async fn stream_file(full: &FsPath, start: u64, count: u64) -> std::io::Result<axum::body::Body> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut f = tokio::fs::File::open(full).await?;
+    if start > 0 {
+        f.seek(std::io::SeekFrom::Start(start)).await?;
+    }
+    let reader = f.take(count);
+    let stream = futures_util::stream::unfold(reader, |mut r| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match r.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), r))
+            }
+            Err(e) => Some((Err(e), r)),
+        }
+    });
+    Ok(axum::body::Body::from_stream(stream))
+}
+
+/// One entry of an archive listing.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveEntry {
+    pub name: String,
+    pub dir: bool,
+    pub size: u64,
+    pub compressed_size: u64,
+}
+
+/// At most this many entries are listed.
+pub const MAX_ARCHIVE_ENTRIES: usize = 5000;
+
+/// The entries of a zip file (`None`: not a zip file, or a damaged one).
+pub fn list_zip(full: &FsPath) -> Option<(Vec<ArchiveEntry>, usize)> {
+    let f = std::fs::File::open(full).ok()?;
+    let mut z = zip::ZipArchive::new(std::io::BufReader::new(f)).ok()?;
+    let total = z.len();
+    let mut entries = Vec::with_capacity(total.min(MAX_ARCHIVE_ENTRIES));
+    for i in 0..total.min(MAX_ARCHIVE_ENTRIES) {
+        // The central directory only: nothing is decompressed.
+        let Ok(e) = z.by_index_raw(i) else { continue };
+        entries.push(ArchiveEntry {
+            name: e
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(e.name_raw()).into_owned()),
+            dir: e.is_dir(),
+            size: e.size(),
+            compressed_size: e.compressed_size(),
+        });
+    }
+    Some((entries, total))
+}
+
+/// `GET archive?path=&wt=`: a zip file's listing (read-only; nothing is extracted).
+async fn archive(
+    State(s): State<Arc<AppState>>,
+    Path(pid): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(rt) = s.projects.get(&pid) else {
+        return err(StatusCode::NOT_FOUND, "No such project or worktree.");
+    };
+    let Some(folder) = rt.resolve_worktree(q.get("wt").map(String::as_str)).await else {
+        return err(StatusCode::NOT_FOUND, "No such project or worktree.");
+    };
+    let path = q.get("path").cloned().unwrap_or_default();
+    let Some(full) = resolve(&rt, &folder, &path).await else {
+        return err(StatusCode::FORBIDDEN, "That path is outside the project.");
+    };
+    if !full.is_file() {
+        return err(StatusCode::NOT_FOUND, "No such file.");
+    }
+    match tokio::task::spawn_blocking(move || list_zip(&full)).await {
+        Ok(Some((entries, total))) => axum::Json(json!({
+            "entries": entries,
+            "total": total,
+            "truncated": total > entries.len(),
+        }))
+        .into_response(),
+        _ => err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Not a zip file, or a damaged one.",
+        ),
+    }
 }
 
 fn stamp() -> String {

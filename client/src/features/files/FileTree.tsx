@@ -1,10 +1,10 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  ChevronDown, ChevronRight, EyeOff, Eye, File, FileDiff, Folder, FolderOpen, GitBranch, ListFilter, Loader2, PanelLeftClose, PanelLeftOpen, PenLine, Plus, RefreshCw, Sparkles,
+  ChevronDown, ChevronRight, Download, EyeOff, Eye, File, FileDiff, Folder, FolderOpen, GitBranch, ListFilter, Loader2, PanelLeftClose, PanelLeftOpen, PenLine, Plus, RefreshCw, Sparkles,
 } from "lucide-react";
 import { WorktreeDialog } from "@/features/git/WorktreeDialog";
-import { api, projectApi, type ChangeKind, type FileEntry, type Worktree } from "@/lib/api";
+import { api, projectApi, rawUrl, type ChangeKind, type FileEntry, type Worktree } from "@/lib/api";
 import { useProject } from "@/store/session";
 import { normPath, useWorkspace } from "@/store/workspace";
 import { Button } from "@/components/ui/button";
@@ -299,14 +299,17 @@ function TreeNode(props: {
         dim={entry.ignored}
         marks={marks}
         onClick={() => (entry.dir ? toggle(entry.path) : onOpen(entry.path, false))}
+        download={entry.dir ? undefined : rawUrl(props.pid, entry.path, props.wt, true)}
       />
       {isOpen && <DirChildren {...props} dir={entry.path} depth={depth + 1} />}
     </>
   );
 }
 
-function Row({ name, path, dir, isOpen, depth, dim, marks, onClick, deleted }: {
+function Row({ name, path, dir, isOpen, depth, dim, marks, onClick, deleted, download }: {
   name: string; path: string; dir: boolean; isOpen?: boolean; depth: number; dim?: boolean; marks: Marks; onClick: () => void; deleted?: boolean;
+  /** The file's download link (a button shown on hover). */
+  download?: string;
 }) {
   const change = dir ? undefined : marks.changes.get(path);
   const dirChanged = dir && marks.changedDirs.has(path);
@@ -366,6 +369,19 @@ function Row({ name, path, dir, isOpen, depth, dim, marks, onClick, deleted }: {
           </Tip>
         )}
         {dirChanged && !style && <span className="size-1.5 rounded-full bg-warning/70" />}
+        {download && (
+          <a
+            href={download}
+            download={name}
+            onClick={(e) => e.stopPropagation()}
+            className="hidden rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground group-hover:block"
+            title={`Download ${name}`}
+            aria-label={`Download ${name}`}
+            data-testid="tree-download"
+          >
+            <Download className="size-3" />
+          </a>
+        )}
       </span>
     </div>
   );
