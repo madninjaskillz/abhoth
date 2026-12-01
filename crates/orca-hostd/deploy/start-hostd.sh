@@ -11,15 +11,19 @@ if getent group abhoth-exec >/dev/null 2>&1; then chgrp abhoth-exec /run/abhoth 
 # a tmpfs, so after a reboot it is gone until something writes it; a container started before
 # then makes Docker create an empty DIRECTORY there, and the engine starts without a key. Copy
 # it from persistent storage here (POSTINIT, before the router starts engines), replacing such a
-# directory. $H/etc/engine-key.source holds the source file's path (one line, not the key);
-# without it nothing is written. Failures are logged and do not stop hostd.
+# directory. $H/etc/engine-key.source holds the source file's path (line 1, not the key) and the
+# file's owner as uid:gid (line 2: the user the engine containers run as, since they read it
+# with `cat`; default root:root); without it nothing is written. Failures are logged and do
+# not stop hostd.
 if [ -s "$H/etc/engine-key.source" ]; then
-  KS=$(head -n 1 "$H/etc/engine-key.source")
+  KS=$(sed -n 1p "$H/etc/engine-key.source")
+  KO=$(sed -n 2p "$H/etc/engine-key.source")
   KD=/run/abhoth/secrets
   if [ -s "$KS" ]; then
     install -d -m 0700 -o root -g root "$KD"
     if [ -d "$KD/engine_key" ] && [ ! -L "$KD/engine_key" ]; then rmdir "$KD/engine_key"; fi
-    KT=$(mktemp "$KD/.engine_key.XXXXXX") && cat "$KS" > "$KT" && chmod 0400 "$KT" \
+    KT=$(mktemp "$KD/.engine_key.XXXXXX") && cat "$KS" > "$KT" && chown "${KO:-0:0}" "$KT" \
+      && chmod 0400 "$KT" \
       && mv -f "$KT" "$KD/engine_key" || echo "start-hostd: could not write $KD/engine_key" >&2
   else
     echo "start-hostd: engine key source $KS is missing or empty" >&2
