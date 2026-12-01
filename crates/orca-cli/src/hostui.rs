@@ -132,6 +132,71 @@ fn session_logged(
     Ok((session, services))
 }
 
+/// Router mode with no model yet (the host started before the router answered): the router's
+/// model and metadata for a session about to be made, and their paths as the router overlay
+/// (merged into `overlay`). The session's sub-agents are wired from its config and client when
+/// it is made, so a model the session only learns at its first turn (the lazy path in
+/// `native.rs`) never reaches them: they fail with "no model configured". Unchanged when not
+/// router mode, a model is set, or the router still names none.
+async fn with_router_model(
+    config: OrcaConfig,
+    overlay: Option<ProfileOverlay>,
+) -> (OrcaConfig, Option<ProfileOverlay>) {
+    if config.demo_mode {
+        return (config, overlay);
+    }
+    match orca_core::router_mode::resolve_model(&config, &orca_core::router_mode::probe_client())
+        .await
+    {
+        Some((resolved, paths)) => {
+            let overlay = match overlay {
+                Some(mut o) => {
+                    for p in paths {
+                        if !o.paths.contains(&p) {
+                            o.paths.push(p);
+                        }
+                    }
+                    o
+                }
+                None => ProfileOverlay::new(orca_core::config::schema::ROUTER_OVERLAY, paths),
+            };
+            (resolved, Some(overlay))
+        }
+        None => (config, overlay),
+    }
+}
+
+/// [`with_router_model`] from the synchronous session factory (called on the web server's
+/// runtime): on a thread of its own, so it never blocks inside the caller's runtime.
+fn with_router_model_blocking(config: &OrcaConfig) -> (OrcaConfig, Option<ProfileOverlay>) {
+    if config.demo_mode
+        || !config.lm_studio.is_router()
+        || config.lm_studio.primary_model().is_some()
+    {
+        return (config.clone(), None);
+    }
+    let c = config.clone();
+    let run = move || {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
+            Some(rt.block_on(with_router_model(c, None)))
+        })
+        .join()
+        .ok()
+        .flatten()
+    };
+    let resolved = match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run)
+        }
+        _ => run(),
+    };
+    resolved.unwrap_or_else(|| (config.clone(), None))
+}
+
 /// The client a session started without a model gets once the settings name one (D116).
 fn client_factory() -> orca_webui::native::ClientFactory {
     Arc::new(|config: &OrcaConfig| {
@@ -366,8 +431,11 @@ pub async fn run_with(
     }
     let bus = Arc::new(LiveEventBus::new());
     let questions = Arc::new(QuestionBroker::new(bus.clone()));
+    // Router mode: the session (and its sub-agents) starts on the router's model when it
+    // answers now; otherwise its first turn asks again (native.rs).
+    let (session_config, overlay) = with_router_model(config.clone(), overlay).await;
     let (mut session, mut services) =
-        browser_session(&config, &cwd, &questions, &crate::ToolScope::new())?;
+        browser_session(&session_config, &cwd, &questions, &crate::ToolScope::new())?;
     services
         .start_mcp(&config, &cwd, &mut session.registry)
         .await;
@@ -401,7 +469,9 @@ pub async fn run_with(
         let questions = Arc::new(QuestionBroker::new(bus.clone()));
         // One scope per project, kept when its session is made again for another profile.
         let scope = crate::ToolScope::new();
-        match browser_session(&factory_config, &dir, &questions, &scope) {
+        // Router mode: the router's model now, so the sub-agents wired below have it too.
+        let (session_config, overlay) = with_router_model_blocking(&factory_config);
+        match browser_session(&session_config, &dir, &questions, &scope) {
             Ok((s, svc)) => {
                 // The project's profile and mode: the session is made again with them before
                 // its next turn (C# restarts the worker with --profile / --mode).
@@ -446,6 +516,7 @@ pub async fn run_with(
                     bus,
                     "worker",
                     NativeOptions {
+                        overlay,
                         questions: Some(questions),
                         rebuild: Some(rebuild),
                         ..Default::default()
@@ -879,6 +950,73 @@ fn sync_options(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A router answering every request with `body` (its model list).
+    async fn fake_router(body: serde_json::Value) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ = s.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(reply.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// A project session made from a router-mode config with no model (the host started before
+    /// the router answered) gets the router's model when it is made, not only at its first turn,
+    /// so the sub-agents wired from its client have a model too (they failed with "no model
+    /// configured: set lmStudio.models or pass a model").
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_project_session_in_router_mode_starts_on_the_routers_model() {
+        let mut c = OrcaConfig::default();
+        c.lm_studio.connection = Some("router".into());
+        c.lm_studio.api_key = "abk_test_key_0123456789abcdef".into();
+        assert!(c.lm_studio.models.is_empty());
+        c.lm_studio.base_url = fake_router(json!({"principal": "user:t#1",
+            "models": [{"id": "qwen-test", "contextWindow": 32768, "status": "live", "kind": "local"}]}))
+        .await;
+        let (got, overlay) = with_router_model_blocking(&c);
+        assert_eq!(got.lm_studio.primary_model(), Some("qwen-test"));
+        let overlay = overlay.expect("the router's values go in an overlay");
+        assert_eq!(overlay.profile, orca_core::config::schema::ROUTER_OVERLAY);
+        assert!(overlay.paths.iter().any(|p| p == "lmStudio.models"));
+        // the session's client (which wire_agents hands the sub-agents) has the model
+        let client = crate::wire_host_client(&got, None);
+        assert_eq!(
+            client.settings().default_model.as_deref(),
+            Some("qwen-test")
+        );
+        // a config with its model, or not in router mode, is left as it is
+        let (same, none) = with_router_model_blocking(&got);
+        assert_eq!(same.lm_studio.primary_model(), Some("qwen-test"));
+        assert!(none.is_none());
+    }
+
+    /// The router down: the config is unchanged (the first turn asks again, as before).
+    #[test]
+    fn a_router_that_does_not_answer_leaves_the_config_alone() {
+        let mut c = OrcaConfig::default();
+        c.lm_studio.connection = Some("router".into());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        c.lm_studio.base_url = format!("http://{}/v1", l.local_addr().unwrap());
+        drop(l);
+        let (got, overlay) = with_router_model_blocking(&c);
+        assert!(got.lm_studio.primary_model().is_none());
+        assert!(overlay.is_none());
+    }
 
     fn ev(kind: &str, data: serde_json::Value) -> LiveEvent {
         LiveEvent {
