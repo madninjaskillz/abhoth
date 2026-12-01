@@ -116,8 +116,12 @@ impl Docker {
     }
 }
 
-/// Wrapper key delivery: run the engine through `sh -c 'exec <entrypoint> "$@" FLAG "$(cat PATH)"'`
-/// so the key never appears in `docker inspect`, whatever flags the engine has.
+/// Wrapper key delivery: run the engine through
+/// `sh -c 'k="$(cat PATH)" && [ -n "$k" ] || exit 78; exec <entrypoint> "$@" FLAG "$k"'` so the key
+/// never appears in `docker inspect`, whatever flags the engine has. It fails closed: a key file
+/// that is missing, empty or a directory (Docker creates an empty directory for a bind-mount
+/// source that does not exist yet, e.g. a tmpfs `/run` after a reboot) stops the container
+/// instead of starting the engine with `--api-key ""`, which would serve without auth.
 fn wrap_key(
     mut words: Vec<String>,
     image: Option<&str>,
@@ -140,15 +144,15 @@ fn wrap_key(
         }
         i += 1;
     }
+    let path = shell_quote(path);
     let script = format!(
-        "exec {}\"$@\" {} \"$(cat {})\"",
+        "k=\"$(cat {path})\" && [ -n \"$k\" ] || {{ echo \"engine key {path} is missing or empty: not starting without it\" >&2; exit 78; }}; exec {}\"$@\" {} \"$k\"",
         if entry.is_empty() {
             String::new()
         } else {
             format!("{} ", shell_quote(&entry))
         },
         shell_quote(flag),
-        shell_quote(path)
     );
     let mut out: Vec<String> = words[..cut].to_vec();
     out.extend([
@@ -758,7 +762,7 @@ mod tests {
         assert_eq!(argv[i + 1], "-c");
         assert_eq!(
             argv[i + 2],
-            r#"exec "$@" --api-key "$(cat /run/secrets/engine-key)""#
+            r#"k="$(cat /run/secrets/engine-key)" && [ -n "$k" ] || { echo "engine key /run/secrets/engine-key is missing or empty: not starting without it" >&2; exit 78; }; exec "$@" --api-key "$k""#
         );
         assert_eq!(argv[i + 3], "sh");
         assert_eq!(argv[i + 4], "/app/ninfer-serve");
@@ -799,8 +803,38 @@ mod tests {
         assert_eq!(out[..3], ["--entrypoint", "/bin/sh", "img"]);
         assert_eq!(
             out[4],
-            r#"exec /app/llama-server "$@" --api-key "$(cat /k)""#
+            r#"k="$(cat /k)" && [ -n "$k" ] || { echo "engine key /k is missing or empty: not starting without it" >&2; exit 78; }; exec /app/llama-server "$@" --api-key "$k""#
         );
+    }
+
+    /// The wrapper refuses a key file that is missing, empty or a directory (Docker's
+    /// placeholder for a bind-mount source that did not exist) instead of passing `""`.
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_fails_closed_without_a_key() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |key: &std::path::Path| {
+            let words: Vec<String> = ["img", "echo"].map(String::from).to_vec();
+            let out = wrap_key(words, Some("img"), "--api-key", key.to_str().unwrap()).unwrap();
+            std::process::Command::new("/bin/sh")
+                .args(&out[3..])
+                .output()
+                .unwrap()
+        };
+        let dir = d.path().join("as-dir");
+        std::fs::create_dir(&dir).unwrap();
+        let empty = d.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        for bad in [dir.as_path(), empty.as_path(), &d.path().join("missing")] {
+            let o = run(bad);
+            assert_eq!(o.status.code(), Some(78), "{bad:?}");
+            assert!(o.stdout.is_empty(), "{bad:?}");
+        }
+        let good = d.path().join("key");
+        std::fs::write(&good, "k123\n").unwrap();
+        let o = run(&good);
+        assert!(o.status.success());
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "--api-key k123\n");
     }
 
     #[test]

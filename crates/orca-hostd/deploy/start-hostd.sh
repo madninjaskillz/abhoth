@@ -7,6 +7,24 @@ systemctl stop abhoth-hostd 2>/dev/null
 systemctl reset-failed abhoth-hostd 2>/dev/null
 install -d -m 0750 /run/abhoth
 if getent group abhoth-exec >/dev/null 2>&1; then chgrp abhoth-exec /run/abhoth && chmod g+s /run/abhoth; fi
+# The engines' API key. Engine containers bind-mount /run/abhoth/secrets/engine_key, and /run is
+# a tmpfs, so after a reboot it is gone until something writes it; a container started before
+# then makes Docker create an empty DIRECTORY there, and the engine starts without a key. Copy
+# it from persistent storage here (POSTINIT, before the router starts engines), replacing such a
+# directory. $H/etc/engine-key.source holds the source file's path (one line, not the key);
+# without it nothing is written. Failures are logged and do not stop hostd.
+if [ -s "$H/etc/engine-key.source" ]; then
+  KS=$(head -n 1 "$H/etc/engine-key.source")
+  KD=/run/abhoth/secrets
+  if [ -s "$KS" ]; then
+    install -d -m 0700 -o root -g root "$KD"
+    if [ -d "$KD/engine_key" ] && [ ! -L "$KD/engine_key" ]; then rmdir "$KD/engine_key"; fi
+    KT=$(mktemp "$KD/.engine_key.XXXXXX") && cat "$KS" > "$KT" && chmod 0400 "$KT" \
+      && mv -f "$KT" "$KD/engine_key" || echo "start-hostd: could not write $KD/engine_key" >&2
+  else
+    echo "start-hostd: engine key source $KS is missing or empty" >&2
+  fi
+fi
 exec systemd-run --unit=abhoth-hostd --description="abhoth hostd (GPU clocks, fans, telemetry)" \
   -p Type=notify -p NotifyAccess=main -p WatchdogSec=10 \
   -p Restart=always -p RestartSec=2 -p TimeoutStopSec=30 -p KillMode=mixed \
