@@ -71,6 +71,19 @@ pub fn sender_allowed(sender_url: &str, origin: &str) -> bool {
     origin_of(sender_url) == origin
 }
 
+/// Whether a link the page opens may go to the system browser: web pages and mail only (not
+/// `file:`, `javascript:`, a custom protocol that starts a program, ...).
+pub fn external_link(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" | "https" => rest.starts_with("//") && rest.len() > 2,
+        "mailto" => !rest.is_empty(),
+        _ => false,
+    }
+}
+
 /// Parses an IPC message; `None` for a wrong nonce or anything unknown.
 pub fn parse_command(body: &str, nonce: &str) -> Option<WindowCommand> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -180,6 +193,24 @@ mod tests {
         assert!(!sender_allowed("https://example.com/", o));
         assert!(!sender_allowed("about:blank", o));
         assert!(!sender_allowed("null", o));
+    }
+
+    #[test]
+    fn external_links() {
+        assert!(external_link(
+            "https://hub.test/oauth/authorize?response_type=code&client_id=abhoth-device&state=x"
+        ));
+        assert!(external_link("http://127.0.0.1:8093/"));
+        assert!(external_link("HTTPS://example.com"));
+        assert!(external_link("mailto:someone@example.com"));
+        assert!(!external_link("https:"));
+        assert!(!external_link("https://"));
+        assert!(!external_link("file:///C:/Windows/System32/calc.exe"));
+        assert!(!external_link("javascript:alert(1)"));
+        assert!(!external_link("ms-settings:"));
+        assert!(!external_link("about:blank"));
+        assert!(!external_link("calc.exe"));
+        assert!(!external_link(""));
     }
 
     #[test]

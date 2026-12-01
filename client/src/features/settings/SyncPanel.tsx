@@ -4,7 +4,7 @@
 // revoking it there stops the sync). The key never reaches this page.
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link2, Loader2, LogIn, LogOut } from "lucide-react";
+import { Copy, Link2, Loader2, LogIn, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/misc";
 import { csrfHeaders } from "@/lib/auth";
@@ -39,11 +39,30 @@ export function SyncPanel() {
       setEdited(false);
     },
   });
+  // The hub's sign-in page, once asked for: shown with a Copy button in case no browser opened.
+  const [started, setStarted] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
   const signIn = useMutation({
     mutationFn: () => call("POST", "/sign-in"),
     // The desktop window opens other sites in the system browser; a browser tab opens a new one.
-    onSuccess: (v) => v.url && window.open(v.url, "_blank", "noopener"),
+    onSuccess: (v) => {
+      if (!v.url) throw new Error("The server gave no sign-in address.");
+      setStarted(v.url);
+      setCopied(false);
+      window.open(v.url, "_blank", "noopener");
+    },
   });
+  useEffect(() => {
+    if (q.data?.signedIn) setStarted(null);
+  }, [q.data?.signedIn]);
+  const copy = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  };
   const signOut = useMutation({ mutationFn: () => call("POST", "/sign-out"), onSuccess: (v) => qc.setQueryData(QK, v) });
 
   if (q.isLoading) return <div className="py-4 text-sm text-muted-foreground">Loading…</div>;
@@ -87,6 +106,24 @@ export function SyncPanel() {
           </Button>
         )}
       </div>
+      {started && !s.signedIn && (
+        <div className="space-y-1 rounded-md bg-muted/50 p-2 text-xs" data-testid="sync-sign-in-started">
+          <p>Your browser opened the sign-in page. Sign in there and allow this device; this panel updates when it is done.</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-muted-foreground">No browser opened? Open this link in one on this computer:</span>
+            <input
+              readOnly
+              className="h-7 min-w-0 flex-1 rounded-md border bg-background px-2 font-mono text-xs"
+              value={started}
+              onFocus={(e) => e.currentTarget.select()}
+              data-testid="sync-sign-in-url"
+            />
+            <Button size="sm" variant="outline" type="button" onClick={() => void copy(started)} data-testid="sync-sign-in-copy">
+              <Copy className="size-4" /> {copied ? "Copied" : "Copy link"}
+            </Button>
+          </div>
+        </div>
+      )}
       <p className="text-xs text-muted-foreground">
         The web UI host keeps each session's messages, state and pending questions, and sends answers given there (or on your phone) back to this app. It works while the web UI host is up.
       </p>

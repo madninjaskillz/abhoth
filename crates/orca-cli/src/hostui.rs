@@ -775,12 +775,50 @@ impl LiveSession for FailedSession {
     }
 }
 
+/// Opens `url` in the system browser. `ABHOTH_BROWSER` (a program, run with the URL as its one
+/// argument) replaces the system browser when set: for tests, or to pick another browser.
+///
+/// Windows: ShellExecute, never `cmd /C start`: cmd splits the command line at `&`, so a URL
+/// with a query (`?a=1&b=2`, every sign-in link) was cut short, and the rest ran as a command.
 pub(crate) fn open_browser(url: &str) -> bool {
-    let mut cmd = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    } else if cfg!(target_os = "macos") {
+    if let Some(program) = std::env::var_os("ABHOTH_BROWSER").filter(|p| !p.is_empty()) {
+        return std::process::Command::new(program).arg(url).spawn().is_ok();
+    }
+    #[cfg(windows)]
+    {
+        shell_open(url)
+    }
+    #[cfg(not(windows))]
+    {
+        spawn_opener(url)
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn shell_open(url: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call; the rest may be null.
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Above 32 is success (the HINSTANCE is only a status code).
+    r as isize > 32
+}
+
+#[cfg(not(windows))]
+fn spawn_opener(url: &str) -> bool {
+    let mut cmd = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("open");
         c.arg(url);
         c

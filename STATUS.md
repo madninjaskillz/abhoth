@@ -175,6 +175,13 @@ Updated 2026-11-25. Plan and decisions: [`PORTING.md`](PORTING.md).
   button (also on hover in the Files tree). The raw endpoint streams (ranges, `download=1` for an
   attachment); remote tabs pass its type, length and protections through. The desktop app saves
   downloads to the Downloads folder and the button says where.
+- Desktop links (0.16.71): Sign in with Abhoth (Settings > Shared sessions) did nothing on the
+  desktop app: it opens the hub's sign-in page with `window.open`, and WebView2 drops new-window
+  requests unless the app handles them. `window.open` and `target="_blank"` links (also links in
+  chat) now open in the system browser (web and mail links only; `file:` and other protocols are
+  dropped). Windows opens them with ShellExecute, not `cmd /C start`, which cut a URL short at its
+  first `&`. The panel says the browser opened and offers the link to copy in case it didn't.
+  `ABHOTH_BROWSER` (a program) replaces the system browser.
 
 ### Phase 6: parity sweep, coverage (2026-11-25, D120-D128)
 

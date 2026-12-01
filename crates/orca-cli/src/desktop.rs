@@ -77,6 +77,17 @@ pub fn close_to_tray(home: &Path) -> bool {
 
 /// Why the app stops, on stderr and in a native error box: `abhoth-desktop.exe` has no console,
 /// so without the box it would just vanish (D116).
+/// A link the page opens outside the app: web pages and mail go to the system browser (the
+/// default mail app); anything else (`file:`, other protocols) is dropped.
+fn open_external(url: &str) {
+    let shown = url.split(['?', '#']).next().unwrap_or(url);
+    if !chrome::external_link(url) {
+        tracing::info!("desktop: not opening {shown} (only web and mail links open outside)");
+    } else if !crate::hostui::open_browser(url) {
+        tracing::warn!("desktop: could not open {shown} in the system browser");
+    }
+}
+
 fn report_error(text: &str) {
     eprintln!("abhoth: {text}");
     let _ = rfd::MessageDialog::new()
@@ -486,8 +497,8 @@ pub fn run(raw: Vec<String>) -> i32 {
                     });
             }
             Event::UserEvent(UserEvent::Ready(url)) => {
-                let origin = url.split("/?").next().unwrap_or(&url).to_string();
                 let app_origin = chrome::origin_of(&url);
+                let nav_origin = app_origin.clone();
                 let state = window_state(&window, frameless);
                 let ipc_proxy = proxy.clone();
                 let ipc_origin = app_origin.clone();
@@ -515,12 +526,19 @@ pub fn run(raw: Vec<String>) -> i32 {
                     })
                     .with_navigation_handler(move |to: String| {
                         // Links out of the app open in the system browser.
-                        if to.starts_with(&origin) || to.starts_with("about:") {
+                        if chrome::origin_of(&to) == nav_origin || to.starts_with("about:") {
                             true
                         } else {
-                            let _ = crate::hostui::open_browser(&to);
+                            open_external(&to);
                             false
                         }
+                    })
+                    // `window.open` and `target="_blank"` links (Sign in with Abhoth, links in
+                    // chat): the system browser, never a second app window. Without this
+                    // handler WebView2 drops them silently.
+                    .with_new_window_req_handler(|to: String, _| {
+                        open_external(&to);
+                        wry::NewWindowResponse::Deny
                     });
                 // Linux: into tao's GTK box, so it works on Wayland as well as X11 and follows
                 // the window's size (`build` on a raw handle is X11-only and doesn't resize).
