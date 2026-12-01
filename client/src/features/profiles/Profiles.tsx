@@ -316,7 +316,7 @@ function LayoutTable({ data, onSwitch, onDelete }: { data: ProfileList; onSwitch
   );
 }
 
-const MODE_HELP =
+export const MODE_HELP =
   "auto: the Lead decides when to hand work to helpers. hands-on: the Lead does the work itself. orchestrator: the Lead plans and delegates. peer: parallel pieces go to equal helpers.";
 
 type PickState = { engine: string; engineProfile: string; model: string };

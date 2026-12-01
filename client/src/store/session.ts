@@ -78,7 +78,35 @@ export interface EngineResult {
   auth?: EngineAuth | null;
 }
 
+/** The status line (orca-core live::LiveStatus): context use, the model that answered, the Lead's mode. */
+export interface LiveStatus {
+  /** Size of the next request; 0 = not known (a bridge engine). */
+  contextTokens: number;
+  /** The serving model's window; 0 = not known. */
+  contextWindow: number;
+  /** Based on the server's own count (plus an estimate of newer messages); else an estimate. */
+  exact: boolean;
+  systemTokens: number;
+  toolTokens: number;
+  historyTokens: number;
+  lastPromptTokens?: number | null;
+  /** Where auto-compaction starts; 0 = off. */
+  compactAt: number;
+  compactions: number;
+  lastCompaction?: { before: number; after: number; at: string } | null;
+  /** The model id asked for (may be "auto" or an alias). */
+  model?: string | null;
+  /** The model that answered the last request, when the server said. */
+  servedModel?: string | null;
+  engine: string;
+  /** auto, hands-on, orchestrator or peer; null for a bridge. */
+  mode?: string | null;
+  /** In auto mode, what the Lead chose for this request: delegate, hands-on or answer. */
+  leadChoice?: string | null;
+}
+
 export interface LiveSnapshot {
+  status?: LiveStatus | null;
   engine?: string | null;
   uncensored?: boolean | null;
   pendingQuestions?: LiveQuestion[] | null;
@@ -164,6 +192,8 @@ export interface SessionState {
   agents: LiveAgent[];
   slots?: LiveSlots | null;
   permissions: LivePermission[];
+  /** The status line (context use, model, mode); null until the session sends one. */
+  status?: LiveStatus | null;
   /** Bumped when the agent may have changed files (git panel refreshes). */
   fileEpoch: number;
   /** The running turn's permission answers and notice levels (for its turn-end mood). */
@@ -295,6 +325,8 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
       return { agents: d.agents ?? [] };
     case "slots":
       return { slots: d };
+    case "status":
+      return { status: d };
     case "permission":
       return state.permissions.some((p) => p.id === d.id) ? {} : { permissions: [...state.permissions, d] };
     case "permissionResolved":
@@ -379,6 +411,7 @@ const makeSessionStore = () =>
       agents: s.agents?.agents ?? [],
       slots: s.slots,
       permissions: s.pendingPermissions ?? [],
+      status: s.status ?? null,
     };
     for (const ev of s.currentTurn ?? []) state = { ...state, ...reduce(state, ev) };
     // Still streaming if the turn is running.

@@ -24,7 +24,7 @@ use orca_core::engines::{
 };
 use orca_core::live::{
     LiveAgent, LiveEngineResult, LiveEventBus, LivePermission, LiveQuestion, LiveSnapshot,
-    LiveTranscriptItem, reasons, truncate, types,
+    LiveStatus, LiveTranscriptItem, reasons, truncate, types,
 };
 use orca_core::session::{EngineRef, SessionManager};
 use serde_json::json;
@@ -298,6 +298,19 @@ struct Choice {
 struct LiveObserver {
     bus: Arc<LiveEventBus>,
     started: HashMap<String, Instant>,
+    status: Arc<Mutex<Option<LiveStatus>>>,
+}
+
+/// Keep the status line for snapshots and send it to the browser.
+fn publish_status(bus: &LiveEventBus, keep: &Mutex<Option<LiveStatus>>, status: LiveStatus) {
+    let changed = keep.lock().unwrap().as_ref() != Some(&status);
+    if changed {
+        bus.publish(
+            types::STATUS,
+            serde_json::to_value(&status).unwrap_or_default(),
+        );
+        *keep.lock().unwrap() = Some(status);
+    }
 }
 
 impl AgentObserver for LiveObserver {
@@ -340,6 +353,10 @@ impl AgentObserver for LiveObserver {
 
     fn on_retract(&mut self, assistant: usize, reasoning: usize) {
         self.bus.publish_retract(assistant, reasoning);
+    }
+
+    fn on_status(&mut self, status: &LiveStatus) {
+        publish_status(&self.bus, &self.status, status.clone());
     }
 }
 
@@ -403,6 +420,8 @@ struct Shared {
     agents: Option<Arc<dyn AgentHost>>,
     /// Where the conversation is saved after each turn (restore tabs on launch).
     saved: Mutex<Option<Keep>>,
+    /// The status line as last sent (context use, model, mode).
+    status: Arc<Mutex<Option<LiveStatus>>>,
 }
 
 /// A kept conversation: its file, the restored messages the worker takes before the next
@@ -614,6 +633,7 @@ impl AgentLiveSession {
             engine_ref: Mutex::new(EngineRef::default()),
             agents,
             saved: Mutex::new(None),
+            status: Arc::new(Mutex::new(Some(session.live_status()))),
         });
         // The bridge CLI's progress.js bars show with the agents.
         let weak = Arc::downgrade(&shared);
@@ -989,7 +1009,10 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
     let mut observer = LiveObserver {
         bus: bus.clone(),
         started: HashMap::new(),
+        status: shared.status.clone(),
     };
+    // The model, mode and window this turn runs with (a profile or mode change applies now).
+    publish_status(&bus, &shared.status, session.live_status());
     let bridge = EngineHost::is_bridge(&session.config);
     let (outcome, reason) = if bridge {
         run_bridge(session, shared, text, rx).await
@@ -1016,6 +1039,7 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
     shared.cancel.lock().unwrap().take();
     *shared.history.lock().unwrap() = session.messages.clone();
     save_conversation(session, shared);
+    publish_status(&bus, &shared.status, session.live_status());
     bus.publish_turn_end_with(
         started.elapsed().as_millis() as i64,
         session.total_output_tokens - tokens_before,
@@ -1082,6 +1106,7 @@ impl LiveSession for AgentLiveSession {
                     .unwrap_or_default(),
             ),
             uncensored,
+            status: self.shared.status.lock().unwrap().clone(),
         })
     }
 

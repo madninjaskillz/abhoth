@@ -101,6 +101,7 @@ impl LiveSession for EchoSession {
             engine: Some("native".into()),
             pending_questions: None,
             uncensored: false,
+            status: Some(echo_status(41_200, Some("delegate"))),
         })
     }
     async fn submit_prompt(&self, text: &str, source: &str) -> Option<String> {
@@ -114,6 +115,10 @@ impl LiveSession for EchoSession {
                 .publish(types::USER, json!({"text": text, "source": source}));
             self.bus
                 .publish_text(types::ASSISTANT_DELTA, &format!("echo: {text}"));
+            self.bus.publish(
+                types::STATUS,
+                serde_json::to_value(echo_status(42_400, Some("hands-on"))).unwrap(),
+            );
             self.bus.publish_turn_end(1, 1, "ok");
             return None;
         }
@@ -130,6 +135,10 @@ impl LiveSession for EchoSession {
             bus.publish_tool_call("read_file", r#"{"path": "notes.txt"}"#);
             pause(900).await;
             bus.publish_tool_result("read_file", "Ship the release on Friday.", false, Some(1));
+            bus.publish(
+                types::STATUS,
+                serde_json::to_value(echo_status(43_900, Some("hands-on"))).unwrap(),
+            );
             for word in format!(
                 "
 
@@ -149,6 +158,26 @@ echo: {text}"
     }
     async fn resolve_permission(&self, _id: &str, _decision: &str) -> bool {
         false
+    }
+}
+
+/// The echo session's status line: the router chose the model, the Lead's mode is auto.
+fn echo_status(tokens: i64, choice: Option<&str>) -> orca_core::live::LiveStatus {
+    orca_core::live::LiveStatus {
+        context_tokens: tokens,
+        context_window: 131_072,
+        exact: true,
+        system_tokens: 3_100,
+        tool_tokens: 5_400,
+        history_tokens: tokens - 8_500,
+        last_prompt_tokens: Some(tokens - 900),
+        compact_at: 114_688,
+        model: Some("auto".into()),
+        served_model: Some("qwen3.8-27b".into()),
+        engine: "native".into(),
+        mode: Some("auto".into()),
+        lead_choice: choice.map(str::to_string),
+        ..Default::default()
     }
 }
 
@@ -346,6 +375,10 @@ async fn a_desktop_tab_and_a_browser_share_one_session_on_the_hub() {
     let snap = desk_ws.invoke("GetSnapshot", json!([tab])).await.unwrap();
     assert_eq!(snap["history"][0]["text"], "set up on the web", "{snap}");
     assert_eq!(snap["model"], "echo-model");
+    // The status line (context use, model, mode) comes through too.
+    assert_eq!(snap["status"]["contextWindow"], 131_072, "{snap}");
+    assert_eq!(snap["status"]["servedModel"], "qwen3.8-27b");
+    assert_eq!(snap["status"]["mode"], "auto");
     // A browser on the hub, on the same project.
     let mut web_ws = hub.connect().await;
     web_ws
@@ -383,6 +416,12 @@ async fn a_desktop_tab_and_a_browser_share_one_session_on_the_hub() {
             .iter()
             .any(|e| e["type"] == "assistantDelta" && e["data"]["text"] == "echo: from the web"),
         "{events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e["type"] == "status"
+            && e["data"]["contextTokens"] == 42_400
+            && e["data"]["leadChoice"] == "hands-on"),
+        "the status line reaches the desktop's tab: {events:?}"
     );
     assert_eq!(
         session.prompts(),

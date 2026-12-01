@@ -330,6 +330,27 @@ impl LiveSession for FakeSession {
             engine: Some("native".into()),
             pending_questions: None,
             uncensored: false,
+            // A full context after a compaction, on a model asked for by name.
+            status: Some(orca_core::live::LiveStatus {
+                context_tokens: 101_500,
+                context_window: 131_072,
+                exact: false,
+                system_tokens: 3_100,
+                tool_tokens: 5_400,
+                history_tokens: 93_000,
+                compact_at: 114_688,
+                compactions: 1,
+                last_compaction: Some(orca_core::live::LiveCompaction {
+                    before: 118_000,
+                    after: 36_000,
+                    at: "2026-12-01T10:15:00Z".into(),
+                }),
+                model: Some("qwen3.8-27b".into()),
+                served_model: Some("qwen3.8-27b".into()),
+                engine: "native".into(),
+                mode: Some("orchestrator".into()),
+                ..Default::default()
+            }),
         })
     }
 

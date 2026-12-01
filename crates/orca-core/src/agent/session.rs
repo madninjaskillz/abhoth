@@ -68,6 +68,9 @@ pub trait AgentObserver: Send {
     /// `on_reasoning`: the stream broke mid-reply and the request is asked again, so that text
     /// would otherwise show twice.
     fn on_retract(&mut self, _assistant: usize, _reasoning: usize) {}
+    /// The status line changed: a model response came (its usage and served model), or the
+    /// history was compacted.
+    fn on_status(&mut self, _status: &crate::live::LiveStatus) {}
 }
 
 pub struct NullObserver;
@@ -161,6 +164,11 @@ pub struct AgentSession {
     pub overflow_recovery_used: bool,
     /// What compaction told the user (console lines in C#); a UI drains it.
     pub compaction_notices: Vec<String>,
+    /// Compactions that rewrote the history this session, and the last one (the status line).
+    pub compactions: i64,
+    pub last_compaction: Option<crate::live::LiveCompaction>,
+    /// The prompt size the server reported for the last request.
+    pub last_prompt_tokens: Option<i64>,
     // ---- end context management ----
     /// Run the startup probes (`MaxTokensNegotiator`, context-window detection) before the
     /// first turn. Off by default for library use; the CLI turns it on, as C# always runs them.
@@ -236,6 +244,9 @@ impl AgentSession {
             context_usage: Default::default(),
             overflow_recovery_used: false,
             compaction_notices: Vec::new(),
+            compactions: 0,
+            last_compaction: None,
+            last_prompt_tokens: None,
             startup_probes: false,
             max_tokens_negotiated: false,
             server_identity: crate::client::ServerIdentity::shared(),

@@ -99,6 +99,7 @@ impl LiveSession for AgentSession {
             engine: Some("native".into()),
             pending_questions: (!questions.is_empty()).then_some(questions),
             uncensored: false,
+            status: None,
         })
     }
     async fn submit_prompt(&self, text: &str, source: &str) -> Option<String> {

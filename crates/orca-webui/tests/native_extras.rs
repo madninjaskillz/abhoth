@@ -341,3 +341,67 @@ async fn the_primary_session_keeps_its_profile_and_mode_as_in_csharp() {
     assert!(!r.ok);
     live.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_status_line_says_context_use_the_model_that_answered_and_the_mode() {
+    let mut reply =
+        Reply::text("Done: nothing else to change here.").with_served_header("openai/qwen-real");
+    reply.prompt_tokens = 5000;
+    let server = FakeOpenAi::start(vec![reply]).await;
+    let work = tempfile::tempdir().unwrap();
+    let bus = Arc::new(LiveEventBus::new());
+    let questions = Arc::new(QuestionBroker::new(bus.clone()));
+    let (seen, _sub) = recorder(&bus);
+    let mut c = config(&server.base_url(), "auto");
+    c.context.context_window_size = 32_768;
+    c.agent.lead_mode = "hands-on".into();
+    let live = AgentLiveSession::start_with(
+        session(c, work.path(), &questions),
+        bus.clone(),
+        "headless",
+        NativeOptions::default(),
+    );
+    // Before any turn: the window and mode, the model asked for, nothing served yet.
+    let before = live.get_snapshot().await.unwrap().status.unwrap();
+    assert_eq!(before.context_window, 32_768);
+    assert_eq!(before.model.as_deref(), Some("auto"));
+    assert_eq!(before.served_model, None);
+    assert_eq!(before.mode.as_deref(), Some("hands-on"));
+    assert_eq!(before.engine, "native");
+
+    assert!(live.submit_prompt("say done", "web").await.is_none());
+    until("the turn end", || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == types::TURN_END)
+    })
+    .await;
+    let events = seen.lock().unwrap().clone();
+    let statuses: Vec<_> = events.iter().filter(|(k, _)| k == types::STATUS).collect();
+    assert!(!statuses.is_empty(), "{events:?}");
+    let last = &statuses.last().unwrap().1;
+    assert_eq!(last["servedModel"], "qwen-real", "{last}");
+    assert_eq!(last["model"], "auto");
+    assert_eq!(last["exact"], true, "{last}");
+    assert!(last["contextTokens"].as_i64().unwrap() >= 5000, "{last}");
+    assert_eq!(last["lastPromptTokens"], 5000);
+    assert_eq!(last["contextWindow"], 32_768);
+    assert_eq!(last["mode"], "hands-on");
+    // The status comes before the turn's end, and a client connecting later gets it too.
+    let at_status = events
+        .iter()
+        .rposition(|(k, _)| k == types::STATUS)
+        .unwrap();
+    let at_end = events
+        .iter()
+        .position(|(k, _)| k == types::TURN_END)
+        .unwrap();
+    assert!(at_status < at_end);
+    let snap = live.get_snapshot().await.unwrap();
+    let status = snap.status.unwrap();
+    assert_eq!(status.served_model.as_deref(), Some("qwen-real"));
+    let json = orca_webui::live::snapshot_json(&live.get_snapshot().await.unwrap());
+    assert_eq!(json["status"]["servedModel"], "qwen-real");
+    live.shutdown().await;
+}

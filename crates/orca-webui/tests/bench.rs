@@ -164,6 +164,7 @@ impl LiveSession for RunSession {
             engine: None,
             pending_questions: None,
             uncensored: false,
+            status: None,
         })
     }
     async fn submit_prompt(&self, _text: &str, _source: &str) -> Option<String> {

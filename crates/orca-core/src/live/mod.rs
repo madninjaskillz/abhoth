@@ -49,6 +49,9 @@ pub mod types {
     /// of the current turn's assistant and thinking text (a stream that broke mid-reply is
     /// asked again, `client::reconnect`).
     pub const ASSISTANT_RETRACT: &str = "assistantRetract";
+    /// The session's status line ([`super::LiveStatus`]): context use, the model that answered
+    /// and the Lead's mode. Sent when a turn starts, after each model response and when it ends.
+    pub const STATUS: &str = "status";
 }
 
 /// Why a turn ended, beyond its `outcome` ("done", "error", "cancelled"): the `reason` of a
@@ -562,6 +565,58 @@ pub struct LiveEngineResult {
     pub auth: Option<LiveEngineAuth>,
 }
 
+/// The session's status line as the chat shows it: how full the context is, which model
+/// answered the last request, and how the Lead works.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStatus {
+    /// Size of the next request: the server's last prompt size plus an estimate of what was
+    /// added since (`exact`), else a chars-per-token estimate. 0 = not known (a bridge).
+    pub context_tokens: i64,
+    /// The window of the model serving (configured, lowered to what the server reports).
+    /// 0 = not known.
+    pub context_window: i64,
+    /// `context_tokens` is based on the server's own count (plus newer messages).
+    pub exact: bool,
+    /// Estimated parts of `context_tokens`: the system prompt, the tool definitions, and the
+    /// conversation (the rest).
+    pub system_tokens: i64,
+    pub tool_tokens: i64,
+    pub history_tokens: i64,
+    /// The prompt size the server reported for the last request, when it did.
+    pub last_prompt_tokens: Option<i64>,
+    /// Where auto-compaction starts (tokens), 0 when it is off.
+    pub compact_at: i64,
+    /// Compactions this session, and the last one (tokens before → after, UTC time).
+    pub compactions: i64,
+    pub last_compaction: Option<LiveCompaction>,
+    /// The model id requests ask for (may be `auto` or a gateway alias).
+    pub model: Option<String>,
+    /// The model that answered the last request (the router's `x-served-model`), when known.
+    pub served_model: Option<String>,
+    /// "native", "pi", "claude", "codex".
+    pub engine: String,
+    /// The Lead's configured mode: auto, hands-on, orchestrator or peer (none for a bridge).
+    pub mode: Option<String>,
+    /// What the Lead chose for the current request in auto mode (`lead_mode`): delegate,
+    /// hands-on or answer.
+    pub lead_choice: Option<String>,
+}
+
+/// One compaction: tokens before and after, and when (UTC, ISO 8601).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCompaction {
+    pub before: i64,
+    pub after: i64,
+    pub at: String,
+}
+
+/// UTC now, ISO 8601 (as event times are written).
+pub fn now_utc() -> String {
+    now_iso()
+}
+
 /// Everything a newly connected client needs; live events with seq > `last_seq` follow.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -582,6 +637,9 @@ pub struct LiveSnapshot {
     pub engine: Option<String>,
     pub pending_questions: Option<Vec<LiveQuestion>>,
     pub uncensored: bool,
+    /// The status line (context use, model, mode) as of the last update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<LiveStatus>,
 }
 
 #[cfg(test)]

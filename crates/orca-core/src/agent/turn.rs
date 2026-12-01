@@ -170,6 +170,9 @@ impl AgentSession {
             );
             // Long tool-heavy turns overflow the window mid-loop.
             let compacted = self.maybe_compact().await;
+            if compacted {
+                observer.on_status(&self.live_status());
+            }
             self.inject_task_reminder(&mut s, iteration, compacted);
             self.inject_budget_advisory(&mut s, iteration);
             let closed = self.close_dangling_tool_calls();
@@ -379,6 +382,7 @@ impl AgentSession {
 
             // The server's real prompt size becomes the base for the next estimate.
             self.record_prompt_usage(context_mark, &outcome.usage);
+            observer.on_status(&self.live_status());
 
             self.last_assistant_response = Some(prompts::strip_next_prompt_tag(&response.text));
 

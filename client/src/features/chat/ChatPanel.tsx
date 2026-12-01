@@ -27,6 +27,7 @@ import { AgentChat } from "@/features/agents/AgentChat";
 import { MicButton } from "@/features/mobile/MicButton";
 import { isApp } from "@/lib/app";
 import { promptSourceLabel } from "./promptSource";
+import { StatusStrip } from "./StatusStrip";
 
 export function ChatPanel() {
   // In the tabs view, a sub-agent's tab shows its own conversation in place of the main chat.
@@ -421,6 +422,7 @@ function ComposerOrWatching() {
   if (!readOnly) return <Composer />;
   return (
     <div className="border-t px-3 py-2 text-xs text-muted-foreground" data-testid="bench-watching">
+      <StatusStrip />
       A bench run: you are watching it. Stop it from the Benchmarks page.
     </div>
   );
@@ -466,6 +468,7 @@ function Composer() {
     <EngineBanner flow={engineFlow} />
     <div className="border-t bg-panel/60 px-4 py-3 sm:px-6">
       <div className="w-full">
+        <StatusStrip />
         <div
           className={cn(
             "rounded-lg border bg-background px-2 py-1.5 focus-within:ring-1 focus-within:ring-ring",
