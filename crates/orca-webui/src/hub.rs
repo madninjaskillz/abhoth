@@ -480,6 +480,13 @@ pub async fn dispatch(
 ) -> Result<Value, String> {
     let audit: &AuditLog = &state.audit;
     let pid = arg_str(args, 0).unwrap_or_default();
+    // A remote tab (D161): the session is on the hub; the call goes there.
+    if crate::remote::is_remote_id(&pid) {
+        return match &state.remote_tabs {
+            Some(r) if caller.admin => r.invoke(&pid, method, args).await,
+            _ => Err("No such project.".into()),
+        };
+    }
     // Another user's project is "no such project" (D140).
     if let Some(info) = state.projects.info(&pid)
         && !caller.can_access(info.owner)
@@ -507,7 +514,11 @@ pub async fn dispatch(
                 "prompt",
                 json!({"project": pid, "text": AuditLog::clip(&text, 200)}),
             );
-            Ok(to_json(rt.session.submit_prompt(&text, "web").await))
+            Ok(to_json(
+                rt.session
+                    .submit_prompt(&text, prompt_source(args, 2))
+                    .await,
+            ))
         }
         "SendPromptWithAttachments" => {
             let rt = driven(state, &pid)?;
@@ -541,7 +552,11 @@ pub async fn dispatch(
                 "prompt",
                 json!({"project": pid, "text": AuditLog::clip(&text, 200), "attachments": lines.len()}),
             );
-            Ok(to_json(rt.session.submit_prompt(&prompt, "web").await))
+            Ok(to_json(
+                rt.session
+                    .submit_prompt(&prompt, prompt_source(args, 3))
+                    .await,
+            ))
         }
         "SetEngine" => {
             let rt = driven(state, &pid)?;
@@ -608,6 +623,16 @@ pub async fn dispatch(
             Ok(json!(rt.session.resolve_permission(&id, &decision).await))
         }
         _ => Err(format!("Unknown hub method '{method}'.")),
+    }
+}
+
+/// Where a prompt came from: "web" (a browser), or what a client of the hub says it is
+/// ("desktop": a remote tab in the desktop app, D161; "phone"). Shown on the prompt.
+fn prompt_source(args: &[Value], at: usize) -> &'static str {
+    match args.get(at).and_then(Value::as_str) {
+        Some("desktop") => "desktop",
+        Some("phone") => "phone",
+        _ => "web",
     }
 }
 

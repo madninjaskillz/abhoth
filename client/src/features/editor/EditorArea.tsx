@@ -170,12 +170,13 @@ function TabButton({ active, onClick, children, title, testId }: { active: boole
 
 /** One open file: Monaco with save (Ctrl+S), or its diff against HEAD (read-only, of the current buffer). */
 function FileEditor({ tab, visible }: { tab: EditorTab; visible: boolean }) {
-  const { id: pid } = useProject();
+  const { id: pid, remote } = useProject();
   const qc = useQueryClient();
   const setDirty = useWorkspace((s) => s.setDirty);
   const setDiff = useWorkspace((s) => s.setDiff);
   const setPreview = useWorkspace((s) => s.setPreview);
-  const html = isHtmlPath(tab.path);
+  // No HTML preview in a tab on another server (its preview links are that server's).
+  const html = isHtmlPath(tab.path) && !remote;
   const previewing = html && !!tab.preview && !tab.diff;
   // Once shown, the preview stays mounted (hidden) so its page and history survive a look at the source.
   const [previewMounted, setPreviewMounted] = useState(previewing);

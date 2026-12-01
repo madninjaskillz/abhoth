@@ -5,9 +5,9 @@ import { emptyStateMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, w
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  AlertTriangle, Brain, Check, ChevronRight, CircleStop, Info, Loader2, SendHorizontal, ShieldQuestion, TerminalSquare, Wrench, X,
+  AlertTriangle, Brain, Check, ChevronRight, CircleStop, Cloud, Info, Loader2, SendHorizontal, ShieldQuestion, TerminalSquare, Wrench, X,
 } from "lucide-react";
-import { useConnection, useProject, useSession, type ChatItem } from "@/store/session";
+import { useConnection, useProject, useRemoteLinks, useSession, type ChatItem } from "@/store/session";
 import { cancelTurn, resolvePermission, sendPrompt, sendPromptWithAttachments } from "@/lib/hub";
 import { AttachmentChips, useAttachments } from "./Attachments";
 import { EngineBanner, EnginePicker, useEngineFlow } from "./EnginePicker";
@@ -26,6 +26,7 @@ import { AgentBars, useViewedAgent } from "@/features/agents/AgentBars";
 import { AgentChat } from "@/features/agents/AgentChat";
 import { MicButton } from "@/features/mobile/MicButton";
 import { isApp } from "@/lib/app";
+import { promptSourceLabel } from "./promptSource";
 
 export function ChatPanel() {
   // In the tabs view, a sub-agent's tab shows its own conversation in place of the main chat.
@@ -37,6 +38,7 @@ export function ChatPanel() {
         <AgentChat agent={viewed} />
       ) : (
         <>
+          <RemoteBanner />
           <Transcript />
           <QuestionPrompts />
           <PermissionPrompts />
@@ -128,6 +130,42 @@ function useLiveMood(): Mood | null {
   return liveMood({ busy, pending, elapsedMs: startedAt ? Math.max(now, Date.now()) - startedAt : 0 });
 }
 
+/**
+ * Where a prompt came from, when not from here: a session on another server is shared, and a
+ * prompt typed in the web UI shows "from the web" in the desktop's tab, and the other way round.
+ */
+function SourceLabel({ source }: { source: string }) {
+  const { remote } = useProject();
+  const label = promptSourceLabel(source, !!remote);
+  if (!label) return null;
+  return <div className="mt-1 text-[10px] uppercase tracking-wide text-muted-foreground" data-testid="prompt-source">{label}</div>;
+}
+
+/** A tab connected to a session on another server: say so, and say when its link is down. */
+function RemoteBanner() {
+  const { id: pid, remote } = useProject();
+  const link = useRemoteLinks((s) => s.links[pid]);
+  if (!remote) return null;
+  const down = link && link.state !== "connected";
+  return (
+    <div
+      className={cn(
+        "flex shrink-0 items-center gap-1.5 border-b px-4 py-1 text-[11px]",
+        down ? (link.state === "error" ? "bg-destructive/10 text-destructive" : "bg-warning/10 text-warning") : "text-muted-foreground",
+      )}
+      data-testid="remote-banner"
+      data-state={link?.state ?? "connecting"}
+    >
+      {down && link.state === "connecting" ? <Loader2 className="size-3 animate-spin" /> : <Cloud className="size-3" />}
+      <span className="min-w-0 truncate">
+        {down
+          ? link.text || `Reconnecting to ${remote}…`
+          : `A session on ${remote}: everyone connected to it sees this conversation, and prompts from anyone queue in turn.`}
+      </span>
+    </div>
+  );
+}
+
 /** A list of chat items as the main chat draws them (also a sub-agent's tab). */
 export function TranscriptList({ items, busy, empty, testId = "transcript", workingMood }: { items: ChatItem[]; busy: boolean; empty?: ReactNode; testId?: string; workingMood?: Mood | null }) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -194,9 +232,7 @@ const Item = memo(function Item({ item, media, mood }: { item: ChatItem; media?:
         <div className="flex justify-end">
           <div className="max-w-[85%] rounded-lg rounded-br-sm bg-primary/12 border border-primary/25 px-3 py-2 whitespace-pre-wrap break-words">
             <UserText text={item.text} />
-            {item.source && item.source !== "web" && (
-              <div className="mt-1 text-[10px] uppercase tracking-wide text-muted-foreground">from the {item.source}</div>
-            )}
+            <SourceLabel source={item.source} />
           </div>
         </div>
       );

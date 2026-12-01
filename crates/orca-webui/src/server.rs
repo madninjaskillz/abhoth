@@ -209,6 +209,8 @@ pub struct AppState {
     pub sync_client: Option<Arc<crate::sync_client::SyncClient>>,
     /// Notifications to the users' phones (D160).
     pub push: Arc<crate::push::Push>,
+    /// Tabs that show a session on the session hub (the desktop app, D161); `None`: not here.
+    pub remote_tabs: Option<Arc<crate::remote::RemoteTabs>>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -309,6 +311,10 @@ impl WebUiServer {
         {
             let pm = Arc::downgrade(&projects);
             hub.set_access(Arc::new(move |caller, pid| {
+                // Remote tabs (D161) are the desktop's own user's.
+                if crate::remote::is_remote_id(pid) {
+                    return caller.admin;
+                }
                 pm.upgrade()
                     .and_then(|pm| pm.info(pid))
                     .is_none_or(|info| caller.can_access(info.owner))
@@ -392,6 +398,10 @@ impl WebUiServer {
             login.clone(),
             reqwest::Client::new(),
         ));
+        let sync_client = options
+            .sync
+            .clone()
+            .map(|o| crate::sync_client::SyncClient::new(o, &state_home));
         let state = Arc::new(AppState {
             github_app,
             github_user,
@@ -407,10 +417,10 @@ impl WebUiServer {
             sso: Default::default(),
             synced: Arc::new(crate::synced::Synced::new(Some(state_home.join("synced")))),
             push: push.clone(),
-            sync_client: options
-                .sync
-                .clone()
-                .map(|o| crate::sync_client::SyncClient::new(o, &state_home)),
+            sync_client: sync_client.clone(),
+            remote_tabs: sync_client
+                .as_ref()
+                .map(|c| crate::remote::RemoteTabs::new(c.clone(), &state_home)),
             previews: crate::files::preview::PreviewKeys::new(),
             profiles,
             bench,
@@ -423,6 +433,9 @@ impl WebUiServer {
         });
         if let Some(c) = &state.sync_client {
             c.start(&state);
+        }
+        if let Some(r) = &state.remote_tabs {
+            r.start(&state.hub);
         }
         state
             .synced
@@ -521,6 +534,9 @@ impl WebUiServer {
         };
         self.state.ptys.close_all();
         self.state.hub.stop();
+        if let Some(r) = &self.state.remote_tabs {
+            r.stop();
+        }
         let _ = tx.send(());
         if let Some(task) = self.task.take() {
             // Websockets keep a graceful shutdown waiting: give it a moment, then force it.
@@ -547,6 +563,9 @@ impl WebUiServer {
 
 impl Drop for WebUiServer {
     fn drop(&mut self) {
+        if let Some(r) = &self.state.remote_tabs {
+            r.stop();
+        }
         if let Some(tx) = self.shutdown.take() {
             self.state.ptys.close_all();
             self.state.hub.stop();
@@ -611,9 +630,15 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(crate::sso::routes())
         .merge(crate::synced::routes())
         .merge(crate::sync_client::routes())
+        .merge(crate::remote::routes())
         .merge(crate::push::routes())
         .merge(crate::webparts::routes())
         .fallback(static_or_index)
+        // Remote tabs' project requests go to their hub (D161), after the sign-in check.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::remote::proxy,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::login::login_auth,

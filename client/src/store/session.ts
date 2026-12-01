@@ -425,7 +425,20 @@ export interface ProjectContextValue {
   root: string;
   /** A bench run: no composer, no cancel. */
   readOnly?: boolean;
+  /** A tab connected to a session on another server: that server's host (no terminal there). */
+  remote?: string;
 }
+
+/** The link to another server, per remote tab (hub events `remote` [pid, state, text]). */
+export interface RemoteLink {
+  state: "connected" | "connecting" | "error";
+  text: string;
+}
+
+export const useRemoteLinks = create<{ links: Record<string, RemoteLink>; set: (pid: string, l: RemoteLink) => void }>((set) => ({
+  links: {},
+  set: (pid, l) => set((s) => ({ links: { ...s.links, [pid]: l } })),
+}));
 
 export const ProjectContext = createContext<ProjectContextValue | null>(null);
 

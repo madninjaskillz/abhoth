@@ -1078,3 +1078,20 @@ Sizes are rough (S < 1 day, M 1-3 days, L 3-7 days, XL > 1 week of agent time).
     key; Migo Bridge changes waiting on a desktop join the pending items (kind `config`) and are
     approved from the phone; key requests notify admins. A signed release APK (the user's
     release key, in GitHub secrets) on every release.
+- **D161** (user request 2026-12-01) **Remote tabs: connect a tab to a session on the server**:
+  "if I set up a project on the web UI of the server, I should be able to add that project on my
+  desktop app; when I type into it, users of the website see my prompt, and the other way round."
+  Design in [`docs/design/SESSION-SYNC.md`](docs/design/SESSION-SYNC.md) section 7.
+  - **Desktop** (`orca-webui` `remote.rs`): the [+] tab's "On `<server>`" lists the projects of
+    the server the app is signed in to (Settings > Shared sessions: its hub and key); Connect adds
+    a tab (`remote-<hub hash>-<id>`, kept in `<state>/remote-tabs.json`). Hub calls for it go to
+    the server's own `/hub/ws` over one link per server, with the key; the server's events come
+    back under the tab's id; the tab's file, git and attachment requests are passed to the
+    server's `/api/projects/<id>/…`. Closing the tab only disconnects it.
+  - **One session, many viewers:** the session runs on the server; every browser and desktop
+    attached gets the history on join and every event live (the hub already broadcast a project's
+    events to all its connections). Prompts from anyone queue in arrival order; a prompt says
+    where it came from (`source` `web`, `desktop`, `phone`), shown as "from the …".
+  - **Restarts:** the link resumes within the server's grace period; after a server restart the
+    tab reloads its snapshot, and a call made while the server is down waits up to 90 s.
+  - **Not in a remote tab:** the terminal and the HTML preview (they are the server's).

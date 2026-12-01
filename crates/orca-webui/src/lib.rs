@@ -25,6 +25,7 @@ pub mod profiles;
 pub mod projects;
 pub mod pty;
 pub mod push;
+pub mod remote;
 pub mod router_admin;
 pub mod router_user;
 pub mod server;

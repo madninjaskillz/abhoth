@@ -10,7 +10,7 @@ import { ResizeStrip, WindowControls, onTitleRowPress } from "@/components/Title
 import { Mascot, MascotBadge } from "@/components/Mascot";
 import { PartsMenu } from "@/components/PartsMenu";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { FlaskConical, FolderGit2, Gauge, FolderTree, MessagesSquare, Plus, SquareTerminal, X } from "lucide-react";
+import { Cloud, FlaskConical, FolderGit2, Gauge, FolderTree, MessagesSquare, Plus, SquareTerminal, X } from "lucide-react";
 import { BenchPage, BenchStatusPill, benchStatus } from "@/features/bench/BenchPage";
 import { ServerLayoutControl } from "@/features/profiles/Profiles";
 import { GlancePage } from "@/pages/supervisor/glance/GlancePage";
@@ -135,7 +135,7 @@ export default function App() {
           .filter((p) => mounted.includes(p.id))
           .map((p) => (
             <div key={p.id} className={cn("absolute inset-0", p.id !== active && "hidden")} data-testid="workspace" data-project={p.id}>
-              <ProjectContext.Provider value={{ id: p.id, root: p.path, readOnly: p.readOnly } satisfies ProjectContextValue}>
+              <ProjectContext.Provider value={{ id: p.id, root: p.path, readOnly: p.readOnly, remote: p.remote?.host } satisfies ProjectContextValue}>
                 {narrow ? <NarrowWorkspace visible={p.id === active} /> : <WideWorkspace visible={p.id === active} />}
               </ProjectContext.Provider>
             </div>
@@ -152,7 +152,7 @@ export default function App() {
  * git folded); Ctrl+B and Ctrl+Shift+G toggle them.
  */
 function WideWorkspace({ visible }: { visible: boolean }) {
-  const { id: pid } = useProject();
+  const { id: pid, remote } = useProject();
   const [gitCollapsed, setGitCollapsed] = useGitCollapsed(pid);
   const [filesCollapsed, setFilesCollapsed] = usePanelCollapsed(pid, "files", false);
   usePanelKeys(visible, () => setFilesCollapsed(!filesCollapsed), () => setGitCollapsed(!gitCollapsed));
@@ -171,7 +171,8 @@ function WideWorkspace({ visible }: { visible: boolean }) {
             </>
           )}
           <Panel id="center" order={2} minSize={30}>
-            <EditorArea visible={visible} />
+            {/* No terminal in a tab on another server: it would be that server's shell. */}
+            <EditorArea visible={visible} terminals={!remote} />
           </Panel>
           {!gitCollapsed && (
             <>
@@ -191,11 +192,11 @@ function WideWorkspace({ visible }: { visible: boolean }) {
 function NarrowWorkspace({ visible }: { visible: boolean }) {
   const [tab, setTab] = useState("chat");
   // An engine login runs in the terminal: show it.
-  const { id: pid } = useProject();
+  const { id: pid, remote } = useProject();
   const runNonce = useTerminalRuns((s) => (s.runs[pid]?.code === undefined ? s.runs[pid]?.nonce : undefined));
   useEffect(() => {
-    if (runNonce) setTab("terminal");
-  }, [runNonce]);
+    if (runNonce && !remote) setTab("terminal");
+  }, [runNonce, remote]);
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex h-full flex-col">
       <div className="flex shrink-0 justify-center border-b px-2 py-1.5">
@@ -203,7 +204,7 @@ function NarrowWorkspace({ visible }: { visible: boolean }) {
           <TabsTrigger value="chat" className="flex-1"><MessagesSquare /> Chat</TabsTrigger>
           <TabsTrigger value="files" className="flex-1"><FolderTree /> Files</TabsTrigger>
           <TabsTrigger value="git" className="flex-1"><FolderGit2 /> Git</TabsTrigger>
-          <TabsTrigger value="terminal" className="flex-1"><SquareTerminal /> Term</TabsTrigger>
+          {!remote && <TabsTrigger value="terminal" className="flex-1"><SquareTerminal /> Term</TabsTrigger>}
         </TabsList>
       </div>
       <TabsContent value="chat" className="min-h-0 flex-1 data-[state=inactive]:hidden" forceMount>
@@ -215,9 +216,11 @@ function NarrowWorkspace({ visible }: { visible: boolean }) {
       <TabsContent value="git" className="min-h-0 flex-1 data-[state=inactive]:hidden" forceMount>
         <GitPanel compact />
       </TabsContent>
-      <TabsContent value="terminal" className="min-h-0 flex-1 data-[state=inactive]:hidden" forceMount>
-        <TerminalPanel visible={visible && tab === "terminal"} />
-      </TabsContent>
+      {!remote && (
+        <TabsContent value="terminal" className="min-h-0 flex-1 data-[state=inactive]:hidden" forceMount>
+          <TerminalPanel visible={visible && tab === "terminal"} />
+        </TabsContent>
+      )}
     </Tabs>
   );
 }
@@ -578,14 +581,21 @@ function Header({
         title={`Close ${closing?.name ?? "project"}?`}
         body={
           <div className="space-y-2">
-            <p>
-              This removes the tab from {brandName()}'s project list. The folder <span className="break-all font-mono text-foreground">{closing?.path}</span> is
-              not touched; nothing is deleted. Its session is saved and comes back if you add the folder again.
-            </p>
+            {closing?.remote ? (
+              <p>
+                This disconnects the tab from {closing.remote.host}. The session keeps running there for everyone else connected to it; connect
+                again from the [+] tab.
+              </p>
+            ) : (
+              <p>
+                This removes the tab from {brandName()}'s project list. The folder <span className="break-all font-mono text-foreground">{closing?.path}</span> is
+                not touched; nothing is deleted. Its session is saved and comes back if you add the folder again.
+              </p>
+            )}
             {closeError && <p className="text-destructive">{closeError}</p>}
           </div>
         }
-        confirm="Close tab"
+        confirm={closing?.remote ? "Disconnect" : "Close tab"}
         onConfirm={() => closing && void close(closing)}
         onCancel={() => {
           setClosing(null);
@@ -601,7 +611,13 @@ function ProjectTab({ project, active, onSelect, onClose }: { project: Project; 
   const busy = useStore(store, (s) => s.busy);
   const permissions = useStore(store, (s) => s.permissions.length);
   return (
-    <Tip label={`${project.path}${project.primary ? `\n${project.mode === "tui" ? "Shared with the terminal session" : `This ${brandName()}'s own session`}` : ""}`}>
+    <Tip
+      label={
+        project.remote
+          ? `${project.path}\nA session on ${project.remote.host}: everyone connected to it sees and drives the same conversation`
+          : `${project.path}${project.primary ? `\n${project.mode === "tui" ? "Shared with the terminal session" : `This ${brandName()}'s own session`}` : ""}`
+      }
+    >
       <div
         role="tab"
         aria-selected={active}
@@ -614,6 +630,7 @@ function ProjectTab({ project, active, onSelect, onClose }: { project: Project; 
         data-project={project.id}
       >
         <span className={cn("size-1.5 shrink-0 rounded-full", busy ? "animate-pulse bg-primary" : "bg-muted-foreground/40")} />
+        {project.remote && <Cloud className="size-3 shrink-0 text-primary" aria-label={`On ${project.remote.host}`} data-testid="remote-tab-icon" />}
         <span className={cn("truncate", !project.exists && "line-through")}>{project.name}</span>
         {project.primary && project.mode === "tui" && <span className="rounded border px-1 text-[9px] uppercase text-muted-foreground">tui</span>}
         {permissions > 0 && <span className="rounded bg-warning/20 px-1 text-[10px] text-warning">!</span>}

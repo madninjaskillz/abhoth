@@ -161,6 +161,13 @@ Updated 2026-11-25. Plan and decisions: [`PORTING.md`](PORTING.md).
   `--hostui` too (`--resume <id>` opens in that session's folder), `abhoth --resume` alone picks
   from a list in a terminal, and `abhoth sessions` lists them. The web UI port had never saved
   its sessions (only the REPL did), so tabs always came back empty before this.
+- Remote tabs (0.16.69, D161, `docs/design/SESSION-SYNC.md` 7): the desktop app's [+] tab can
+  open a project session that runs on the server it is signed in to (Settings > Shared
+  sessions) as a tab. The desktop tab and every browser on the server share the one session:
+  the history on attach, each prompt with where it came from, the streamed reply and tool
+  calls. Prompts from anyone queue in turn. The tab's files and git are the server's, and it
+  has no terminal. It rides out a server restart: it reconnects and reloads, and a prompt waits
+  up to 90 s. Closing the tab only disconnects it.
 
 ### Phase 6: parity sweep, coverage (2026-11-25, D120-D128)
 

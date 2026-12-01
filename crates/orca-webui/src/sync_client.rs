@@ -215,6 +215,17 @@ impl SyncClient {
             .or_else(|| self.guess.lock().unwrap().hub.clone())
     }
 
+    /// The hub in use, for remote tabs (`remote.rs`).
+    pub fn hub_url(&self) -> Option<String> {
+        self.hub()
+    }
+
+    /// The hub and the key to use there (remote tabs, `remote.rs`): the device key, else the
+    /// router key when it is a user's own key. Never sent to the page.
+    pub fn credentials(&self) -> Option<(String, String)> {
+        Some((self.hub()?, self.key()?.0))
+    }
+
     fn enabled(&self) -> bool {
         let explicit = self.saved.lock().unwrap().enabled;
         explicit.unwrap_or_else(|| {
@@ -652,7 +663,7 @@ impl SyncClient {
 
 /// TLS for a `wss://` hub: rustls with its own provider (the process may have more than one, so
 /// none is installed globally) and the webpki roots.
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(

@@ -2,7 +2,7 @@ import * as signalR from "@microsoft/signalr";
 import { csrfHeaders } from "@/lib/auth";
 import { WsHubConnection, hubSocketUrl, transportOf, type HubLike, type HubState } from "@/lib/hubConnection";
 import type { QueryClient } from "@tanstack/react-query";
-import { existingSessionStore, sessionStore, useConnection, type EngineResult, type LiveEvent, type LiveSnapshot } from "@/store/session";
+import { existingSessionStore, sessionStore, useConnection, useRemoteLinks, type EngineResult, type LiveEvent, type LiveSnapshot, type RemoteLink } from "@/store/session";
 import { normPath, useWorkspace } from "@/store/workspace";
 import type { EditMarkers } from "@/lib/api";
 import { beginLoad, finishLoad, openedAgents, routeAgentEvents } from "@/features/agents/agentStore";
@@ -129,6 +129,13 @@ function connect(queryClient: QueryClient, transport: "ws" | "signalr") {
     window.dispatchEvent(new CustomEvent("openorca:files", { detail: { pid, folder, dirs } }));
   });
   conn.on("projects", () => void queryClient.invalidateQueries({ queryKey: ["projects"] }));
+  // A tab connected to another server (remote.rs): its link's state, and "reload" after that
+  // server restarted (what happened meanwhile is in its snapshot, not in replayed events).
+  conn.on("remote", (pid: string, state: RemoteLink["state"], text: string) => useRemoteLinks.getState().set(pid, { state, text: text ?? "" }));
+  conn.on("reload", (pid: string) => {
+    if (watched.has(pid) && !loading.has(pid)) void loadSnapshot(conn, pid);
+    void queryClient.invalidateQueries({ predicate: (q) => (q.queryKey as unknown[])[1] === pid });
+  });
 
   conn.onreconnecting(() => setConnection("reconnecting"));
   conn.onreconnected(async () => {

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { brandName } from "@/lib/brand";
-import { useQueryClient } from "@tanstack/react-query";
-import { Folder, GitBranch, Github, Link2, Loader2 } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Cloud, Folder, GitBranch, Github, Link2, Loader2 } from "lucide-react";
 import { FolderPicker } from "./FolderPicker";
 import { CloneProgress, useClonePolling } from "./CloneProgress";
 import { GitHubCloneStep } from "./GitHubClone";
@@ -12,13 +12,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
 import { Mascot } from "@/components/Mascot";
 import { CheckLine, rememberToken, rememberedToken } from "@/features/git/GitHubToken";
 import type { GitHubCheck } from "@/lib/api";
+import { RemoteStep } from "./RemoteStep";
 
 /**
  * The [+] tab's wizard: (a) a folder on the machine Abhoth runs on (picked by browsing that
  * machine's folders), (b) a repository from the user's own GitHub account (this machine's gh or
  * Git Credential Manager sign-in on the desktop, a pasted token, or Sign in with GitHub; D147),
  * or (c) any repository by URL, with an optional pasted token or the machine's
- * own git credentials.
+ * own git credentials; and in the desktop app (d) a project session on the server it is signed in
+ * to (Settings > Shared sessions): a tab that shows and drives that session, shared with everyone
+ * connected to it (remote.rs).
  */
 export function AddProjectDialog({ open, onOpenChange, onAdded }: {
   open: boolean;
@@ -26,6 +29,9 @@ export function AddProjectDialog({ open, onOpenChange, onAdded }: {
   onAdded: (p: Project | { id: string }) => void;
 }) {
   const [mode, setMode] = useState("folder");
+  // The desktop app only: the server it can connect tabs to (404 elsewhere: no such tab).
+  const remote = useQuery({ queryKey: ["remote-status"], queryFn: api.remoteStatus, enabled: open, retry: false, staleTime: 10000 });
+  const server = remote.data?.host ?? null;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -55,6 +61,11 @@ export function AddProjectDialog({ open, onOpenChange, onAdded }: {
             <TabsTrigger value="clone" className="min-w-0 flex-1 px-1.5 sm:px-3" title="Clone a repository (URL)">
               <Link2 /><span className="truncate"><span className="sm:hidden">By URL</span><span className="hidden sm:inline">Clone a repository</span></span>
             </TabsTrigger>
+            {remote.isSuccess && (
+              <TabsTrigger value="remote" className="min-w-0 flex-1 px-1.5 sm:px-3" data-testid="tab-remote" title={server ? `A session on ${server}` : "A session on a server"}>
+                <Cloud /><span className="truncate"><span className="sm:hidden">Server</span><span className="hidden sm:inline">{server ? `On ${server}` : "On a server"}</span></span>
+              </TabsTrigger>
+            )}
           </TabsList>
           <TabsContent value="folder" className="min-h-0 min-w-0">
             {open && <FolderStep onAdded={onAdded} />}
@@ -65,6 +76,11 @@ export function AddProjectDialog({ open, onOpenChange, onAdded }: {
           <TabsContent value="clone" className="min-h-0 min-w-0">
             {open && <CloneStep onAdded={onAdded} />}
           </TabsContent>
+          {remote.isSuccess && (
+            <TabsContent value="remote" className="min-h-0 min-w-0">
+              {open && mode === "remote" && <RemoteStep status={remote.data} onAdded={onAdded} />}
+            </TabsContent>
+          )}
         </Tabs>
       </DialogContent>
     </Dialog>

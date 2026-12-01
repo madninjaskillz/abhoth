@@ -729,6 +729,8 @@ pub fn admin_only(path: &str, method: &Method) -> bool {
         || seg(path, "/api/bench")
         || seg(path, "/api/github/app")
         || seg(path, "/api/desktop")
+        // Remote tabs (D161): the desktop's own sign-in at the hub.
+        || seg(path, "/api/remote")
         // The other parts through this server (Sothoth, ComfyUI, Nodens; webparts.rs).
         || crate::webparts::is_part_path(path)
         || seg(path, "/api/parts")

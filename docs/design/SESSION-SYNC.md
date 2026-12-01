@@ -191,6 +191,68 @@ prefers.
 (DeepThought: `/mnt/Storage/ai/orca/secrets/firebase/service-account.json`, 0600, owner 568,
 mounted read-only with `ABHOTH_FCM_CREDENTIALS` pointing at it).
 
+## 7. Remote tabs: a desktop tab on a session that runs on the server (D161)
+
+The other direction from sections 1-3: a project set up in the web UI on the server is opened in
+the desktop app as a tab, and that tab **is** the server's session. Its tools act on the server's
+project files. Typing in the desktop tab or in any browser on the server drives the one session,
+and everyone attached sees everything: the history on attach, then each prompt (with where it
+came from), the streamed reply, tool calls and results, approvals, questions and the working
+state.
+
+**The flow.** The [+] tab gets **On `<server>`** in the desktop app (`RemoteStep.tsx`). It lists
+the projects of the server the app is signed in to, which is the Shared sessions hub and key from
+section 3. **Connect** opens a tab with a cloud icon. A banner says it is a shared session and
+shows the link's state ("Reconnecting to …"). Closing the tab only disconnects it: the session
+keeps running on the server for everyone else. Without a sign-in, the step says so and opens
+Settings > Shared sessions.
+
+**How it works** (`orca-webui` `remote.rs`):
+
+| | |
+|---|---|
+| tabs | `<state>/remote-tabs.json` (0600): `{id, hub, remoteId, name, path}`; the local id is `remote-<hub hash>-<remote id>`, never a local project's; listed by `GET /api/projects` (admins) with `remote: {hub, host}` |
+| hub calls | `hub.rs` `dispatch` passes a remote tab's calls (`GetSnapshot`, `SendPrompt`, `Cancel`, approvals, answers, agents, engine) to the server's `/hub/ws` over **one link per server**, with the remote id; prompts add the source `desktop` |
+| events | the server's `events`, `markers` and `files` for those projects come back to this app's browsers under the tab's id; its `projects` refreshes the tabs' names (or marks one gone) |
+| HTTP | the middleware after the sign-in check sends `/api/projects/<tab>/…` (files, tree, git, attachments, raw, overrides, settings) to the server's `/api/projects/<id>/…` with the key; cookies, Origin, the launch token and Set-Cookie never cross; `DELETE …/<tab>` forgets the tab, `…/opened` is answered here, `…/pty` and `…/preview` are refused (501) |
+| endpoints | `GET /api/remote` (the server, ready or why not), `GET /api/remote/projects` (its projects, each with the tab it is attached as), `POST /api/remote/attach {id}` → `{id}`; admins only (the desktop's own user), audited (`remote.attach`, `remote.detach`) |
+| hub events to the page | `remote [tab, "connected" \| "connecting" \| "error", text]` (the link's state) and `reload [tab]` (load the snapshot again) |
+
+**Auth.** The link and every passed request carry `Authorization: Bearer` with the app's key: the
+device key from Sign in with Abhoth, else the router key when it is a user's own `abk_` key. The
+key stays in the desktop's process (never in the page, never in a URL). The server applies its
+own rules: the key's user sees their own projects (an admin's include the server's own), and its
+CSRF and Origin rules do not apply to a key. A key the server refuses turns the tab's banner red
+("sign in again"), and nothing is retried until 30 s later. On the desktop, remote tabs belong to
+its admin, who is the desktop's own user.
+
+**Concurrency.** One session, one queue: prompts from any client queue in arrival order and run
+one at a time (the native session always did this). The queue count and the busy state are in
+the snapshot and the events, so every viewer sees "working" and what is queued. A prompt's `user`
+event carries its `source` (`web` for a browser, `desktop` for a remote tab, `phone`). The chat
+labels prompts that did not come from where you are typing: "from the desktop" in the web UI,
+"from the web" in the desktop's tab. The history loaded on attach has no sources.
+
+**Restarts** (as `docs/GRACEFUL-RESTART.md` for the router). The link reconnects (1 s doubling to
+10 s; 45 s of silence counts as a drop). Within the server's grace period it **resumes** and
+nothing is lost, including answers to calls in flight. After a server restart it starts afresh:
+calls in flight fail with "try again", and the page reloads the tab's snapshot. A call made while
+the server is down **waits up to 90 s** for it. A prompt typed during a deploy is therefore
+queued once the new server answers (it drains first, so a prompt sent just before the stop is
+refused with its "restarting" message).
+
+**Not in a remote tab (yet):** the terminal (it would be the server's shell) and the HTML preview
+(its signed links are the server's). The web UI needs nothing new: every browser on the server
+already shares a project's session (each project's events go to every connection that may see
+it), and the desktop's own sessions reach the web UI through section 1.
+
+**Tests:** `crates/orca-webui/tests/remote_tabs.rs`. A desktop and a browser on the hub share one
+session: the history on attach, a prompt from each side seen by both with its source, a second
+page joining later, files through the proxy, no terminal, sign-in required, and disconnecting
+leaves the session on the hub. A refused key and an unknown tab are covered. A remote tab rides
+out a hub restart: a prompt sent while the hub is down waits and runs on the new process, and
+the page is told to reload. The client side is in `client/test/promptSource.test.ts`.
+
 ## Not yet
 
 - Notifications go live when the Firebase project's files arrive (section 6, "Turning

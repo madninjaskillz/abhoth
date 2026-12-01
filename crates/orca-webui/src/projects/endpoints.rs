@@ -117,7 +117,7 @@ async fn list(
         HashMap::new()
     };
     let list = s.projects.list_where(|i| mine(i.owner));
-    let projects: Vec<Value> = list
+    let mut projects: Vec<Value> = list
         .iter()
         .map(|r| {
             let mut v = describe(r);
@@ -127,6 +127,12 @@ async fn list(
             v
         })
         .collect();
+    // Tabs connected to a session on the hub (the desktop app's, D161), after the local ones.
+    if p.admin
+        && let Some(r) = &s.remote_tabs
+    {
+        projects.extend(r.describe());
+    }
     let primary = if list.iter().any(|r| r.is_primary) {
         s.projects.primary.id.clone()
     } else {

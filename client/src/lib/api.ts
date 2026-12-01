@@ -689,6 +689,23 @@ export interface Project {
   readOnly?: boolean;
   /** Who owns it (username; an admin's `?all=1` list). */
   owner?: string;
+  /** A tab connected to a project session on another server (the desktop app, remote.rs). */
+  remote?: { hub: string; host: string };
+}
+
+/** `GET /api/remote`: the server this app can connect tabs to (its Shared sessions sign-in). */
+export interface RemoteStatus {
+  hub: string | null;
+  host: string | null;
+  /** Signed in there: its projects can be listed. */
+  ready: boolean;
+  problem: string | null;
+  tabs: number;
+}
+
+/** One of that server's projects; `attached`: the tab it is already open in here. */
+export interface RemoteProject extends Project {
+  attached: string | null;
 }
 
 export interface ProjectList {
@@ -856,6 +873,10 @@ export const api = {
   projects: () => request<ProjectList>("GET", "/api/projects"),
   addFolder: (path: string, name?: string) => request<Project>("POST", "/api/projects", { path, name }),
   removeProject: (id: string) => request<{ ok: boolean }>("DELETE", `/api/projects/${id}`),
+  /** Tabs connected to a session on another server (desktop app). 404: not available here. */
+  remoteStatus: () => request<RemoteStatus>("GET", "/api/remote"),
+  remoteProjects: () => request<{ hub: string; host: string; projects: RemoteProject[] }>("GET", "/api/remote/projects"),
+  remoteAttach: (id: string) => request<{ id: string }>("POST", "/api/remote/attach", { id }),
   /** The tab now shown: the desktop app reopens it when started from its install folder. */
   projectOpened: (id: string) => request<{ ok: boolean }>("POST", `/api/projects/${encodeURIComponent(id)}/opened`),
   bench: () => request<BenchState>("GET", "/api/bench"),
