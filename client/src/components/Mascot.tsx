@@ -55,7 +55,7 @@ export const useMoods = create<{ on: boolean; set: (on: boolean) => void }>((set
  * The Abhoth mascot (a purple hooded creature). On dark surfaces it sits on a soft lavender glow
  * (large). `mood`: one of its faces in place of the neutral one, faded in when it changes.
  */
-export function Mascot({ size = 128, className, glow = true, mood }: { size?: 64 | 96 | 128 | 160; className?: string; glow?: boolean; mood?: Mood | null }) {
+export function Mascot({ size = 128, className, glow = true, mood }: { size?: number; className?: string; glow?: boolean; mood?: Mood | null }) {
   const src = mood ? moodSrc(mood, size) : size <= 64 ? mascot128 : mascot256;
   return (
     <div className={cn("relative mx-auto", className)} style={{ width: size, height: size }} aria-hidden data-mood={mood ?? undefined}>

@@ -1,7 +1,7 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { brandName } from "@/lib/brand";
-import { Mascot, MoodBadge, WorkingMascot, useMoods } from "@/components/Mascot";
-import { emptyStateMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, workingRow, LONG_TURN_MS, type Mood } from "@/lib/moods";
+import { MoodBadge, WorkingMascot, useMoods } from "@/components/Mascot";
+import { chatMascotMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, workingRow, LONG_TURN_MS, type Mood } from "@/lib/moods";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
@@ -28,6 +28,8 @@ import { MicButton } from "@/features/mobile/MicButton";
 import { isApp } from "@/lib/app";
 import { promptSourceLabel } from "./promptSource";
 import { StatusStrip } from "./StatusStrip";
+import { ChatMascot } from "./ChatMascot";
+import { chatMascotSpace, emptyChatTop } from "@/lib/chatMascot";
 
 export function ChatPanel() {
   // In the tabs view, a sub-agent's tab shows its own conversation in place of the main chat.
@@ -109,7 +111,23 @@ function Transcript() {
   const items = useSession((s) => s.items);
   const busy = useSession((s) => s.busy);
   const working = useLiveMood();
-  return <TranscriptList items={items} busy={busy} empty={<EmptyState />} workingMood={working} />;
+  const moodsOn = useMoods((s) => s.on);
+  const last = useMemo(() => lastMood(items), [items]);
+  const scroller = useRef<HTMLDivElement>(null);
+  // The big mascot in the corner (ChatMascot); while it shows, the working row leaves out its own.
+  const [cornerShown, setCornerShown] = useState(false);
+  const [emptyTop, setEmptyTop] = useState("3rem");
+  const [space, setSpace] = useState(0);
+  const onSize = useCallback((width: number, size: number) => {
+    setEmptyTop(emptyChatTop(width, size));
+    setSpace(chatMascotSpace(size));
+  }, []);
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden" style={{ ["--chat-empty-top" as string]: emptyTop }}>
+      <ChatMascot scroller={scroller} mood={chatMascotMood({ on: moodsOn, busy, live: working, last })} onShown={setCornerShown} onSize={onSize} />
+      <TranscriptList items={items} busy={busy} empty={<EmptyState />} workingMood={working} scrollerRef={scroller} cornerMascot={cornerShown} topSpace={space} />
+    </div>
+  );
 }
 
 /** The working mascot's face (lib/moods.ts liveMood): surprised while you are asked, sleepy on a long turn. */
@@ -168,8 +186,23 @@ function RemoteBanner() {
 }
 
 /** A list of chat items as the main chat draws them (also a sub-agent's tab). */
-export function TranscriptList({ items, busy, empty, testId = "transcript", workingMood }: { items: ChatItem[]; busy: boolean; empty?: ReactNode; testId?: string; workingMood?: Mood | null }) {
-  const scroller = useRef<HTMLDivElement>(null);
+export function TranscriptList({
+  items, busy, empty, testId = "transcript", workingMood, scrollerRef, cornerMascot = false, topSpace = 0,
+}: {
+  items: ChatItem[];
+  busy: boolean;
+  empty?: ReactNode;
+  testId?: string;
+  workingMood?: Mood | null;
+  /** The scrolling element, for the corner mascot (Transcript). */
+  scrollerRef?: RefObject<HTMLDivElement>;
+  /** The big corner mascot is showing the live face: the working row shows a spinner in its place. */
+  cornerMascot?: boolean;
+  /** Room left above the first message (px) so a short chat starts under the corner mascot; it scrolls away. */
+  topSpace?: number;
+}) {
+  const own = useRef<HTMLDivElement>(null);
+  const scroller = scrollerRef ?? own;
   const stick = useRef(true);
   // Each media file once per turn, outside the collapsible blocks (see planMedia).
   const media = useMemo(() => planMedia(items), [items]);
@@ -189,15 +222,20 @@ export function TranscriptList({ items, busy, empty, testId = "transcript", work
   }, [items]);
 
   return (
-    <div ref={scroller} onScroll={onScroll} className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6" data-testid={testId}>
+    <div ref={scroller} onScroll={onScroll} className="relative z-[1] flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6" data-testid={testId}>
       {items.length === 0 && empty}
-      <div className="w-full space-y-3">
+      {items.length > 0 && topSpace > 0 && <div aria-hidden style={{ height: topSpace }} data-testid="chat-mascot-space" />}
+      <div className="w-full space-y-3" data-transcript-items>
         {items.map((item) => (
           <Item key={item.key} item={item} media={media.get(item.key)?.join("\n")} mood={moods?.get(item.key)} />
         ))}
         {working.show && (
           <div className="flex items-center gap-3 pt-1 text-xs text-muted-foreground" data-testid="working">
-            <WorkingMascot mood={workingMood} size={working.size} /> {working.label}
+            {/* The same box either way, so the row (and what covers the corner) does not move. */}
+            <span className="relative inline-flex shrink-0 items-center justify-center" style={{ width: working.size, height: working.size }}>
+              {cornerMascot ? <Loader2 className="size-5 animate-spin" data-testid="working-spinner" /> : <WorkingMascot mood={workingMood} size={working.size} />}
+            </span>{" "}
+            {working.label}
           </div>
         )}
       </div>
@@ -205,13 +243,11 @@ export function TranscriptList({ items, busy, empty, testId = "transcript", work
   );
 }
 
+/** The empty chat's words; the mascot is the big one in the corner (ChatMascot). */
 function EmptyState() {
   const mode = useSession((s) => s.mode);
-  const moodsOn = useMoods((s) => s.on);
-  const last = useSession((s) => lastMood(s.items));
   return (
-    <div className="mx-auto mt-12 max-w-md text-center text-muted-foreground" data-testid="chat-empty">
-      <Mascot size={128} className="mb-5" mood={moodsOn ? emptyStateMood(last) : null} />
+    <div className="mx-auto max-w-md text-center text-muted-foreground" style={{ marginTop: "var(--chat-empty-top, 3rem)" }} data-testid="chat-empty">
       <div className="mb-2 text-lg font-semibold text-foreground">{brandName()}</div>
       <p className="text-sm">
         {mode === "tui"

@@ -122,6 +122,15 @@ export function emptyStateMood(last: Mood | null): Mood {
   return last ?? "sleepy";
 }
 
+/**
+ * The large mascot in the chat's corner: while a turn runs, the live face (none: the neutral
+ * mascot); idle, the last turn's face, or sleepy before any turn. Moods off: always neutral.
+ */
+export function chatMascotMood(s: { on: boolean; busy: boolean; live: Mood | null; last: Mood | null }): Mood | null {
+  if (!s.on) return null;
+  return s.busy ? s.live : emptyStateMood(s.last);
+}
+
 /** The browser setting (localStorage) that turns moods off; on unless it says "0". */
 export const MOODS_PREF = "abhoth.moods";
 
