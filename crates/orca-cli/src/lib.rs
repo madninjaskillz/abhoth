@@ -281,8 +281,12 @@ pub fn wire_agents(
 ) -> Result<Arc<AgentManager>> {
     let config = session.config.clone();
     let cwd = session.ctx.cwd.clone();
-    // Sub-agents send through the session's client (its usage logging and routing).
-    let client: Arc<dyn AgentChatClient> = Arc::new(session.client.clone());
+    // Sub-agents send through the session's client (its usage logging and routing): the one
+    // it has when they send, since the session may make its client again after this
+    // (`AgentSession::sync_agents`).
+    let shared_client =
+        orca_core::client::SharedClient::new(session.client.clone(), config.clone());
+    let client: Arc<dyn AgentChatClient> = Arc::new(shared_client.clone());
     let mut types = AgentTypeRegistry::new();
     // Pi profile with pi.agentTools: Pi's agent types (scout, planner, reviewer, worker).
     if orca_tools_pi::is_pi_profile(&config.tool_profile) && config.pi.agent_tools {
@@ -331,17 +335,16 @@ pub fn wire_agents(
     );
     orchestrator.set_use_streaming(true);
     // Sub-agents' context compaction uses the session's LLM summariser.
-    orchestrator.set_compactor(Some(Arc::new(orca_core::agent::SessionCompactor::new(
-        session.client.clone(),
-        config.clone(),
+    orchestrator.set_compactor(Some(Arc::new(orca_core::agent::SessionCompactor::shared(
+        shared_client.clone(),
     ))));
     orchestrator.set_system_prompt_factory(Some(pi_agents::pi_prompt_factory(
         &session.config,
         session.ctx.cwd.clone(),
     )));
     let shared = SharedPipeline::new();
-    let factory_client = session.client.clone();
-    let factory: ClientFactory = Arc::new(move || factory_client.clone());
+    let factory_client = shared_client.clone();
+    let factory: ClientFactory = Arc::new(move || factory_client.client());
     orchestrator.set_executor(Some(Arc::new(SessionToolExecutor::new(
         config,
         session.registry.clone(),
@@ -362,6 +365,7 @@ pub fn wire_agents(
             .is_some_and(|o| o.get_all_agents().iter().any(|a| a.letter() == letter))
     })));
     session.orchestrator = Some(orchestrator);
+    session.agent_client = Some(shared_client);
     session.sub_agent_pipeline = Some(shared);
     Ok(manager)
 }

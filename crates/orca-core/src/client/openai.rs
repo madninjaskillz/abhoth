@@ -95,6 +95,10 @@ pub struct ClientSettings {
     pub api_key: String,
     /// The model used when a request names none.
     pub default_model: Option<String>,
+    /// Sent when neither the request nor `default_model` names one, instead of failing with
+    /// [`ChatError::NoModel`]: "auto" on a router (its pick) for a client made before the
+    /// router's model was known. Not a model choice: `default_model` stays None.
+    pub fallback_model: Option<String>,
     /// Time allowed until the response headers arrive (`lmStudio.timeoutSeconds`).
     pub request_timeout: Duration,
     /// Longest gap between streamed chunks (`lmStudio.streamingTimeoutSeconds`).
@@ -127,6 +131,7 @@ impl ClientSettings {
             base_url: base_url.into(),
             api_key: api_key.into(),
             default_model,
+            fallback_model: None,
             request_timeout: Duration::from_secs(120),
             idle_timeout: Duration::from_secs(120),
             echo_reasoning: false,
@@ -232,6 +237,7 @@ impl OpenAiClient {
             .model
             .clone()
             .or_else(|| self.settings.default_model.clone())
+            .or_else(|| self.settings.fallback_model.clone())
             .ok_or(ChatError::NoModel)?;
         // Key order as the OpenAI .NET SDK writes it (checked by the cross-check harness):
         // temperature, top_p, messages, max_completion_tokens, presence_penalty, stream,

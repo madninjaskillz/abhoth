@@ -214,7 +214,9 @@ struct LeadState {
 }
 
 pub struct AgentOrchestrator {
-    config: OrcaConfig,
+    /// The session's settings; [`Self::set_config`] replaces them when the session's change
+    /// (its model resolved after the agents were wired), so later agents follow.
+    config: RwLock<Arc<OrcaConfig>>,
     types: RwLock<AgentTypeRegistry>,
     provider: Arc<dyn AgentClientProvider>,
     compactor: RwLock<Option<Arc<dyn ConversationCompactor>>>,
@@ -249,7 +251,7 @@ impl AgentOrchestrator {
         cwd: impl Into<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            config,
+            config: RwLock::new(Arc::new(config)),
             types: RwLock::new(types),
             provider,
             compactor: RwLock::new(None),
@@ -272,8 +274,18 @@ impl AgentOrchestrator {
         })
     }
 
-    pub fn config(&self) -> &OrcaConfig {
-        &self.config
+    /// The current settings (a snapshot; [`Self::set_config`] may replace them).
+    pub fn config(&self) -> Arc<OrcaConfig> {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Replace the settings agents start with (the session's, after its client or model
+    /// changed). Running agents keep reading the new ones from their next request on.
+    pub fn set_config(&self, config: OrcaConfig) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
     }
 
     pub fn cwd(&self) -> &std::path::Path {
@@ -399,7 +411,7 @@ impl AgentOrchestrator {
         if call_id.is_empty() {
             return;
         }
-        let images = crate::client::tool_images::tool_result_images(result, &self.config);
+        let images = crate::client::tool_images::tool_result_images(result, &self.config());
         if !images.is_empty() {
             self.tool_images
                 .lock()
@@ -513,14 +525,14 @@ impl AgentOrchestrator {
     /// How many more agents may be created, or None without a cap.
     pub fn agents_left(&self) -> Option<i32> {
         let scheduled = self.agents_created();
-        (self.config.agent.max_agents > 0)
-            .then(|| (self.config.agent.max_agents - scheduled).max(0))
+        (self.config().agent.max_agents > 0)
+            .then(|| (self.config().agent.max_agents - scheduled).max(0))
     }
 
     /// The remaining agent budget for the Lead (swarm mode), or None.
     pub fn budget_note(&self) -> Option<String> {
-        let max = self.config.agent.max_agents;
-        if !is_swarm(&self.config) || max <= 0 {
+        let max = self.config().agent.max_agents;
+        if !is_swarm(&self.config()) || max <= 0 {
             return None;
         }
         let left = self.agents_left().unwrap_or(0);
@@ -544,7 +556,7 @@ impl AgentOrchestrator {
 
     /// The error for a call that would create `new_agents` agents past agent.maxAgents.
     pub fn cap_error(&self, new_agents: i32) -> Option<String> {
-        let max = self.config.agent.max_agents;
+        let max = self.config().agent.max_agents;
         let used = {
             let c = self.create.lock().unwrap_or_else(|e| e.into_inner());
             if max <= 0 || c.scheduled + new_agents <= max {
@@ -788,7 +800,7 @@ impl AgentOrchestrator {
         options: SpawnOptions,
     ) -> (Arc<AgentContext>, Option<AgentTypeDefinition>) {
         let mut create = self.create.lock().unwrap_or_else(|e| e.into_inner());
-        let max_depth = self.config.agent.max_spawn_depth;
+        let max_depth = self.config().agent.max_spawn_depth;
         create.next_number += 1;
         let number = create.next_number;
         let label = labels::derive(options.label.as_deref(), Some(task), Some(agent_type));
@@ -835,17 +847,17 @@ impl AgentOrchestrator {
         } else if let Some(reserved) = options.schedule_position {
             reserved
         } else {
-            match Self::try_reserve_positions(&mut create, self.config.agent.max_agents, 1) {
+            match Self::try_reserve_positions(&mut create, self.config().agent.max_agents, 1) {
                 Some(p) => p,
                 None => {
                     drop(create);
                     let error = self.cap_error(1).unwrap_or_else(|| {
-                        format!("Agent cap ({}) reached.", self.config.agent.max_agents)
+                        format!("Agent cap ({}) reached.", self.config().agent.max_agents)
                     });
                     let mut create = self.create.lock().unwrap_or_else(|e| e.into_inner());
                     tracing::warn!(
                         "Blocked spawn: agent cap {} reached: {task}",
-                        self.config.agent.max_agents
+                        self.config().agent.max_agents
                     );
                     let ctx = failed(&mut create, error);
                     return (ctx, None);
@@ -856,13 +868,13 @@ impl AgentOrchestrator {
         let type_def = self.resolve_type(agent_type);
         let scheduled_provider = options.provider.clone().or_else(|| {
             if type_def.model.is_none() {
-                self.config.agent.provider_at(position.max(0) as usize)
+                self.config().agent.provider_at(position.max(0) as usize)
             } else {
                 None
             }
         });
         let has_schedule = self
-            .config
+            .config()
             .agent
             .provider_schedule
             .as_ref()
@@ -875,15 +887,15 @@ impl AgentOrchestrator {
                     .unwrap_or_else(|| crate::config::AgentConfig::LOCAL_PROVIDER.to_string())
             })
         });
-        let lead_delegates = (is_orchestrator_lead(&self.config)
-            || is_auto_lead(&self.config)
-            || self.config.agent.peer_mode)
+        let lead_delegates = (is_orchestrator_lead(&self.config())
+            || is_auto_lead(&self.config())
+            || self.config().agent.peer_mode)
             && Self::current_agent().is_none();
         let color_slot = options
             .letter_slot
             .unwrap_or_else(|| self.next_color_slot(&mut create, &[]));
         let max_iterations = options.max_iterations.unwrap_or_else(|| {
-            iterations_for(&self.config, &type_def.name, type_def.max_iterations)
+            iterations_for(&self.config(), &type_def.name, type_def.max_iterations)
         });
         let ctx = Arc::new(AgentContext::new(AgentSpec {
             number,
@@ -993,13 +1005,13 @@ impl AgentOrchestrator {
             let mut create = self.create.lock().unwrap_or_else(|e| e.into_inner());
             Self::try_reserve_positions(
                 &mut create,
-                self.config.agent.max_agents,
+                self.config().agent.max_agents,
                 specs.len() as i32,
             )
         };
         let Some(first_position) = first_position else {
             return Err(self.cap_error(specs.len() as i32).unwrap_or_else(|| {
-                format!("Agent cap ({}) reached.", self.config.agent.max_agents)
+                format!("Agent cap ({}) reached.", self.config().agent.max_agents)
             }));
         };
         let letters = self.reserve_letters(specs.len());
@@ -1009,7 +1021,7 @@ impl AgentOrchestrator {
             .find(|&i| specs[i].after.as_ref().is_none_or(|a| a.is_empty()))
             .filter(|_| specs.len() >= 2 && self.provider.uses_slots());
         let gate = Arc::new(tokio::sync::Semaphore::new(
-            self.config.agent.max_concurrent.max(1) as usize,
+            self.config().agent.max_concurrent.max(1) as usize,
         ));
         let done: Vec<tokio::sync::watch::Sender<Option<Arc<AgentContext>>>> = specs
             .iter()
@@ -1189,7 +1201,7 @@ impl AgentOrchestrator {
         let timeout_seconds = context
             .timeout_seconds_override
             .or(type_def.timeout_seconds)
-            .unwrap_or(self.config.agent.timeout_seconds);
+            .unwrap_or(self.config().agent.timeout_seconds);
         let mut client = self.client_for_type(type_def);
         let mut route: Option<ProviderRoute> = None;
         // The agent's own slot or provider client: its flow's app-wide calls go there too.
@@ -1577,7 +1589,7 @@ impl AgentOrchestrator {
     ) -> Result<(), String> {
         let default_model = type_def.model.is_none() && context.provider().is_none();
         let max_iterations = context.max_iterations_override.unwrap_or_else(|| {
-            iterations_for(&self.config, &type_def.name, type_def.max_iterations)
+            iterations_for(&self.config(), &type_def.name, type_def.max_iterations)
         });
         {
             let mut s = context.state();
@@ -1585,17 +1597,17 @@ impl AgentOrchestrator {
             s.iteration_count = 0;
         }
         let mut reasoning = if default_model {
-            AdaptiveReasoning::for_config(&self.config.agent.reasoning, false)
+            AdaptiveReasoning::for_config(&self.config().agent.reasoning, false)
         } else {
             None
         };
 
         let mut filtered = self.filter_tools_for_type(type_def);
         let next_depth = depth + 1;
-        if next_depth >= self.config.agent.max_spawn_depth {
+        if next_depth >= self.config().agent.max_spawn_depth {
             filtered.retain(|t| !activity::is_agent_tool(&t.name));
         }
-        let native = self.config.lm_studio.native_tool_calling;
+        let native = self.config().lm_studio.native_tool_calling;
         // Every request (the final summary included) sends the same tools.
         let request_tools: Vec<ToolDefinition> = if native { filtered.clone() } else { Vec::new() };
         context.state().request_tools = Some(request_tools.clone());
@@ -1607,7 +1619,7 @@ impl AgentOrchestrator {
                 if !native {
                     system_prompt = append_text_tool_instructions(&system_prompt, &filtered);
                 }
-                let user = if self.config.agent.preload_brief_files {
+                let user = if self.config().agent.preload_brief_files {
                     brief_files::append(&context.task, &self.cwd)
                 } else {
                     context.task.clone()
@@ -1680,7 +1692,7 @@ impl AgentOrchestrator {
         }
 
         let tool_timeout =
-            Duration::from_secs(self.config.agent.tool_timeout_seconds.max(1) as u64);
+            Duration::from_secs(self.config().agent.tool_timeout_seconds.max(1) as u64);
         let mut narration = String::new();
         // A read-only agent (the planner) has a hard limit: no extensions.
         let mut budget = StepBudget::new(
@@ -1688,17 +1700,18 @@ impl AgentOrchestrator {
             if context.read_only {
                 0
             } else {
-                self.config.agent.iteration_extensions
+                self.config().agent.iteration_extensions
             },
         );
         let mut budget_notice: Option<String> = None;
         let mut cut_offs_in_a_row = 0;
         let mut reasoning_cap = if self.use_streaming() && default_model {
-            ReasoningCap::for_config(&self.config, false)
+            ReasoningCap::for_config(&self.config(), false)
         } else {
             None
         };
-        let peer_guard_on = self.config.agent.peer_mode && self.config.agent.peer_repetition_guard;
+        let peer_guard_on =
+            self.config().agent.peer_mode && self.config().agent.peer_repetition_guard;
 
         let mut iteration: i32 = 0;
         while iteration < budget.max() {
@@ -1745,7 +1758,7 @@ impl AgentOrchestrator {
                 .await;
 
             let mut options = ChatOptions {
-                temperature: Some(self.config.lm_studio.temperature),
+                temperature: Some(self.config().lm_studio.temperature),
                 max_output_tokens: self.max_output_tokens_for(context, route),
                 tools: request_tools.clone(),
                 model_from_client: true,
@@ -1824,7 +1837,7 @@ impl AgentOrchestrator {
                     .state()
                     .conversation
                     .add_assistant_message(cut_off_stub(&response.text, found.as_deref()));
-                let limit = self.config.agent.peer_max_cut_offs_in_a_row;
+                let limit = self.config().agent.peer_max_cut_offs_in_a_row;
                 if (limit > 0 && cut_offs_in_a_row >= limit) || iteration >= budget.max() - 1 {
                     tracing::warn!(
                         "Sub-agent #{}: {cut_offs_in_a_row} replies in a row stopped or cut off; ending with a partial report",
@@ -1947,7 +1960,7 @@ impl AgentOrchestrator {
                     .execute_tool_call(context, type_def, call, &args, next_depth, tool_timeout)
                     .await;
                 round.push((call.name.clone(), context.state().last_tool_call_failed));
-                if self.config.agent.repeat_call_notes {
+                if self.config().agent.repeat_call_notes {
                     let note = {
                         let s = context.state();
                         crate::chat::repeat_call_note::note_for(
@@ -2083,7 +2096,7 @@ impl AgentOrchestrator {
             prompt.push_str("\n\n");
             prompt.push_str(PROGRESS_HINT);
         }
-        if is_swarm(&self.config) {
+        if is_swarm(&self.config()) {
             prompt.push_str("\n\n");
             prompt.push_str(SWARM_WORKER_HINT);
         }
@@ -2242,7 +2255,7 @@ impl AgentOrchestrator {
             activity: Some(described),
         });
         let started = Instant::now();
-        let max_depth = self.config.agent.max_spawn_depth;
+        let max_depth = self.config().agent.max_spawn_depth;
         let (result, is_error) = if !is_tool_allowed(type_def, tool_name) {
             tracing::warn!(
                 "Agent {} ({}) attempted disallowed tool: {tool_name}",
@@ -2351,20 +2364,37 @@ impl AgentOrchestrator {
             }
             return;
         }
+        // After a failed summary the model is left out for a few checks; past the hard limit
+        // the history is still pruned (no model call).
+        let use_model = plan.action != CompactionAction::Full
+            || !context.state().compaction_backoff.skip_model();
+        if !use_model && !settings.should_compact(plan.tokens_before) {
+            tracing::info!(
+                "Compaction skipped for agent {}: its last summary failed, backing off",
+                context.id
+            );
+            return;
+        }
         tracing::info!("Compaction plan for agent {}: {plan}", context.id);
         context.state().current_activity = Some("compacting".into());
-        let compactor = self
-            .compactor
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let (rewritten, _) = planner::apply(
+        let compactor = if use_model {
+            self.compactor
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        } else {
+            None
+        };
+        let (rewritten, report) = planner::apply(
             &mut conversation,
             &plan,
             context_config,
             compactor.as_deref(),
         )
         .await;
+        if compactor.is_some() && plan.action == CompactionAction::Full {
+            context.state().compaction_backoff.record(&report);
+        }
         tracing::info!(
             "Compaction done for agent {}: ~{} -> ~{} tokens ({})",
             context.id,
@@ -2387,7 +2417,7 @@ impl AgentOrchestrator {
 
     /// The context settings an agent's compaction uses: its provider's window when it has one.
     fn context_for(&self, route: Option<&ProviderRoute>) -> crate::config::ContextConfig {
-        let mut c = self.config.context.clone();
+        let mut c = self.config().context.clone();
         if let Some(window) = route.and_then(|r| r.context_window).filter(|w| *w > 0) {
             c.context_window_size = window;
             c.effective_keep_first_tokens = c.compute_effective_keep_first_tokens();
@@ -2405,13 +2435,13 @@ impl AgentOrchestrator {
         if type_def.model.is_none() && context.provider().is_none() {
             request_parameters::apply(
                 options,
-                &self.config,
-                self.config.lm_studio.primary_model(),
+                &self.config(),
+                self.config().lm_studio.primary_model(),
                 false,
             );
             request_parameters::apply_effort(
                 options,
-                self.config.agent.reasoning.effort_for(false).as_deref(),
+                self.config().agent.reasoning.effort_for(false).as_deref(),
             );
         } else if context.provider().is_some()
             && let Some(effort) = context.effort.as_deref().filter(|e| !e.trim().is_empty())
@@ -2430,9 +2460,9 @@ impl AgentOrchestrator {
             context
                 .max_output_tokens_override
                 .or(route.and_then(|r| r.max_tokens))
-                .or(self.config.lm_studio.max_tokens),
-            if self.config.agent.peer_mode {
-                self.config.agent.peer_max_tokens
+                .or(self.config().lm_studio.max_tokens),
+            if self.config().agent.peer_mode {
+                self.config().agent.peer_max_tokens
             } else {
                 0
             },
@@ -2454,7 +2484,7 @@ impl AgentOrchestrator {
             .unwrap_or_else(partial_report_request);
         context.state().conversation.add_user_message(request);
         let mut options = ChatOptions {
-            temperature: Some(self.config.lm_studio.temperature),
+            temperature: Some(self.config().lm_studio.temperature),
             max_output_tokens: self.max_output_tokens_for(context, None),
             tools: tools.to_vec(),
             model_from_client: true,

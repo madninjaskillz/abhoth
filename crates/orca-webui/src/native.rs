@@ -792,6 +792,9 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
             session.set_system_prompt(system);
             prepared = true;
         }
+        // The agents were wired with the client and settings the session started with; it may
+        // have made a new client above (the router's model, a new key) or taken new settings.
+        session.sync_agents();
         rt.block_on(run_one(&mut session, &shared, &text, &source));
     }
 }

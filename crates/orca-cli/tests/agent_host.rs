@@ -258,3 +258,79 @@ async fn wired_sub_agents_get_the_advertised_tools_and_the_session_compactor() {
     assert!(names.iter().any(|n| n == "think"));
     assert!(o.has_compactor());
 }
+
+/// A web project session made before the router answered: no model, so its client has none.
+/// The Lead makes a new client once the model is known (native.rs); the agents wired with the
+/// old one must follow it.
+fn modelless_router_session(
+    work: &std::path::Path,
+    base_url: String,
+) -> (orca_core::agent::AgentSession, orca_cli::ToolServices) {
+    let mut config = OrcaConfig::default();
+    config.lm_studio.base_url = base_url;
+    config.lm_studio.connection = Some("router".into());
+    config.lm_studio.models = Vec::new();
+    let (registry, services) = orca_cli::build_registry_in(&config, work);
+    let client = orca_core::client::client_from_config_or_unset(
+        &config,
+        Arc::new(orca_core::client::ServedModels::new()),
+    );
+    let session = orca_core::agent::AgentSession::new(
+        config,
+        client,
+        registry,
+        orca_abstractions::ToolContext::new(work),
+    );
+    (session, services)
+}
+
+#[tokio::test]
+async fn agents_spawned_after_the_session_makes_a_new_client_use_it() {
+    let server = orca_testkit::FakeOpenAi::start(vec![orca_testkit::Reply::text("done")]).await;
+    let work = tempfile::tempdir().unwrap();
+    let (mut session, services) = modelless_router_session(work.path(), server.base_url());
+    orca_cli::wire_agents(&mut session, &services.agent_tools, None, true, None).unwrap();
+
+    // The Lead's first turn: the router's model is resolved and the client made again.
+    session.config.lm_studio.models = vec!["routed-model".into()];
+    session.config.context.context_window_size = 61_440;
+    session.client = orca_core::client::client_from_config(
+        &session.config,
+        Arc::new(orca_core::client::ServedModels::new()),
+    )
+    .unwrap();
+    session.sync_agents();
+
+    let o = session.orchestrator.clone().unwrap();
+    assert_eq!(o.config().lm_studio.primary_model(), Some("routed-model"));
+    assert_eq!(o.config().context.context_window_size, 61_440);
+    let agent = o.spawn_agent("say done", "general").await;
+    assert_eq!(agent.error(), None);
+    let requests = server.requests();
+    assert!(!requests.is_empty());
+    assert!(
+        requests.iter().all(|r| r.body["model"] == "routed-model"),
+        "{:?}",
+        requests
+            .iter()
+            .map(|r| r.body["model"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn an_agent_with_no_model_on_a_router_gets_the_routers_pick() {
+    // Never synced (the Lead has not had a turn): the model-less client asks for "auto"
+    // instead of failing with "no model configured".
+    let server = orca_testkit::FakeOpenAi::start(vec![orca_testkit::Reply::text("done")]).await;
+    let work = tempfile::tempdir().unwrap();
+    let (mut session, services) = modelless_router_session(work.path(), server.base_url());
+    orca_cli::wire_agents(&mut session, &services.agent_tools, None, true, None).unwrap();
+
+    let o = session.orchestrator.clone().unwrap();
+    let agent = o.spawn_agent("say done", "general").await;
+    assert_eq!(agent.error(), None);
+    let requests = server.requests();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|r| r.body["model"] == "auto"));
+}

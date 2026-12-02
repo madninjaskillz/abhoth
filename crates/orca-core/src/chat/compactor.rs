@@ -27,6 +27,9 @@ use crate::config::{ContextConfig, OrcaConfig};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CompactionReport {
     pub notices: Vec<String>,
+    /// The model summary failed (the history was only pruned, if at all). Callers back off
+    /// ([`CompactionBackoff`]) instead of asking again on the next request.
+    pub failed: bool,
 }
 
 impl CompactionReport {
@@ -39,6 +42,51 @@ impl CompactionReport {
     /// Whether any notice contains `needle`.
     pub fn mentions(&self, needle: &str) -> bool {
         self.notices.iter().any(|n| n.contains(needle))
+    }
+}
+
+/// After a failed model summary, the next few compaction checks skip the model (doubling: 2,
+/// 4, 8, then 16 checks) instead of paying for the same failing request on every turn. While
+/// it waits, a conversation past the hard limit is still pruned without the model.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CompactionBackoff {
+    failures: u32,
+    skip_left: u32,
+}
+
+impl CompactionBackoff {
+    /// Most checks skipped after one failure.
+    pub const MAX_SKIP: u32 = 16;
+
+    /// Whether this check should leave the model out (and count it).
+    pub fn skip_model(&mut self) -> bool {
+        if self.skip_left == 0 {
+            return false;
+        }
+        self.skip_left -= 1;
+        true
+    }
+
+    /// The outcome of a compaction that asked the model.
+    pub fn record(&mut self, report: &CompactionReport) {
+        if report.failed {
+            self.failures = self.failures.saturating_add(1);
+            self.skip_left = 2u32
+                .saturating_pow(self.failures.min(4))
+                .min(Self::MAX_SKIP);
+            tracing::warn!(
+                "Compaction failed {} time(s) in a row: the next {} check(s) skip the model summary",
+                self.failures,
+                self.skip_left
+            );
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    /// Failed summaries in a row.
+    pub fn failures(&self) -> u32 {
+        self.failures
     }
 }
 
@@ -64,6 +112,15 @@ pub struct LlmCompactor<'a> {
 
 /// Summaries smaller than this get lifted to it where the window has room.
 const SMALL_WINDOW_FLOOR_TOKENS: i32 = 4096;
+
+/// A summary cut off at the token cap is still used when it has at least this much text: the
+/// start of a checkpoint (goal, progress, decisions) is worth far more than failing, pruning
+/// and asking again, which costs a whole summary request per turn.
+pub const MIN_PARTIAL_SUMMARY_CHARS: usize = 600;
+
+/// Appended to a summary that hit the token cap.
+pub const PARTIAL_SUMMARY_NOTE: &str =
+    "\n\n(This summary was cut short at its length limit; details after this point are lost.)";
 
 static THINK_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").unwrap());
@@ -138,7 +195,7 @@ impl<'a> LlmCompactor<'a> {
             ChatMessage::system(SUMMARIZATION_SYSTEM_PROMPT),
             ChatMessage::user(prompt_text),
         ];
-        let options = ChatOptions {
+        let mut options = ChatOptions {
             temperature: Some(0.3),
             max_output_tokens: Some(self.resolve_max_output_tokens(
                 pi_max_tokens,
@@ -148,26 +205,40 @@ impl<'a> LlmCompactor<'a> {
             model: self.config.lm_studio.primary_model().map(str::to_string),
             ..ChatOptions::default()
         };
+        // No thinking: a summary needs none, and a thinking model given the server's default
+        // spends the whole output cap reasoning (seen: 9.8k of a 9.8k cap, no summary, every
+        // turn). The router and llama.cpp-style servers read enable_thinking; the Anthropic
+        // client maps it to no extended thinking.
+        crate::client::request_parameters::skip_thinking(&mut options);
         let response = self
             .client
             .complete(self.actor, &request, &options)
             .await
             .map_err(|e| e.to_string())?;
-        // Pi getSummarizationFailure: a length stop is a partial summary and must not become a
-        // checkpoint.
-        if response.finish_reason.as_deref() == Some("length") {
-            return Err(format!(
-                "{label} failed: generation hit the token cap and the summary is incomplete"
-            ));
-        }
-        if !response.tool_calls.is_empty() {
-            return Err(format!("{label} attempted to call a tool"));
-        }
         // Thinking models may inline their reasoning; the checkpoint is the answer only.
         let text = THINK_BLOCK.replace_all(&response.text, "");
         let text = THINK_UNCLOSED.replace_all(&text, "");
         // The file lists are appended deterministically; drop any the model echoed.
-        Ok(compaction::strip_file_lists(text.trim()))
+        let text = compaction::strip_file_lists(text.trim());
+        if response.finish_reason.as_deref() == Some("length") {
+            // Pi getSummarizationFailure treats a length stop as a failure. Failing here only
+            // prunes, and the next request asks for the same summary again, so a summary with
+            // real content is kept, marked as cut short.
+            if text.chars().count() < MIN_PARTIAL_SUMMARY_CHARS {
+                return Err(format!(
+                    "{label} failed: generation hit the token cap and the summary is incomplete"
+                ));
+            }
+            tracing::warn!(
+                "{label} hit the token cap: keeping the {} chars it wrote",
+                text.chars().count()
+            );
+            return Ok(format!("{text}{PARTIAL_SUMMARY_NOTE}"));
+        }
+        if !response.tool_calls.is_empty() {
+            return Err(format!("{label} attempted to call a tool"));
+        }
+        Ok(text)
     }
 
     /// Pi caps a summary at 0.8 x reserveTokens (0.5 x for a turn prefix). Small windows get a
@@ -277,6 +348,7 @@ impl ConversationCompactor for LlmCompactor<'_> {
             .await
         {
             Ok(summary) if summary.trim().is_empty() => {
+                report.failed = true;
                 report.notice("Failed to generate summary — empty response.");
                 self.fall_back_to_pruning(conversation, &prep, &settings, &mut report);
             }
@@ -299,6 +371,7 @@ impl ConversationCompactor for LlmCompactor<'_> {
                 ));
             }
             Err(e) => {
+                report.failed = true;
                 tracing::error!("Failed to compact conversation: {e}");
                 report.notice(format!("Failed to compact: {e}"));
                 self.fall_back_to_pruning(conversation, &prep, &settings, &mut report);

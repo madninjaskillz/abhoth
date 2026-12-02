@@ -61,6 +61,8 @@ pub struct AgentState {
     pub request_tools: Option<Vec<ToolDefinition>>,
     /// The tool call it ran last returned an error.
     pub last_tool_call_failed: bool,
+    /// Skips the model summary for a while after it failed.
+    pub compaction_backoff: crate::chat::compactor::CompactionBackoff,
     pub(super) cancellation: Option<CancelToken>,
 }
 

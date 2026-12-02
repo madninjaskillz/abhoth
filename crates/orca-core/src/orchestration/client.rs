@@ -60,6 +60,31 @@ impl AgentChatClient for OpenAiClient {
     }
 }
 
+/// The session's client as it is when the request is made (see [`crate::client::SharedClient`]).
+#[async_trait::async_trait]
+impl AgentChatClient for crate::client::SharedClient {
+    async fn complete(
+        &self,
+        actor: &str,
+        messages: &[ChatMessage],
+        options: &ChatOptions,
+    ) -> Result<ChatResponse, ChatError> {
+        self.client().complete(actor, messages, options).await
+    }
+
+    async fn stream(
+        &self,
+        actor: &str,
+        messages: &[ChatMessage],
+        options: &ChatOptions,
+        on_event: &mut (dyn FnMut(StreamEvent) -> StreamControl + Send),
+    ) -> Result<ChatResponse, ChatError> {
+        self.client()
+            .stream_with_control(actor, messages, options, on_event)
+            .await
+    }
+}
+
 /// A named provider an agent runs on (agent.providerSchedule): its client and limits
 /// (`AgentProviderRoute`).
 #[derive(Clone)]

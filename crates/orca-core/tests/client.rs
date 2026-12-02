@@ -603,3 +603,41 @@ fn tool_parameters_use_the_meai_wire_shape() {
         json!({"type": "object", "required": [], "properties": {}, "additionalProperties": false})
     );
 }
+
+#[test]
+fn a_router_client_made_without_a_model_asks_for_the_routers_pick() {
+    let mut config = OrcaConfig::default();
+    config.lm_studio.base_url = "http://127.0.0.1:9/v1".into();
+    config.lm_studio.models = Vec::new();
+    config.lm_studio.connection = Some("router".into());
+    let client =
+        orca_core::client::client_from_config_or_unset(&config, Arc::new(ServedModels::new()));
+    // Not a model choice: the session still sees none (D116 asks the router again).
+    assert_eq!(client.settings().default_model, None);
+    let body = client
+        .build_body(&[ChatMessage::user("x")], &ChatOptions::default(), false)
+        .unwrap();
+    assert_eq!(body["model"], "auto");
+    // A model the request names wins.
+    let named = ChatOptions {
+        model: Some("m".into()),
+        ..ChatOptions::default()
+    };
+    let body = client
+        .build_body(&[ChatMessage::user("x")], &named, false)
+        .unwrap();
+    assert_eq!(body["model"], "m");
+}
+
+#[test]
+fn a_server_client_made_without_a_model_still_refuses() {
+    let mut config = OrcaConfig::default();
+    config.lm_studio.base_url = "http://127.0.0.1:9/v1".into();
+    config.lm_studio.models = Vec::new();
+    let client =
+        orca_core::client::client_from_config_or_unset(&config, Arc::new(ServedModels::new()));
+    let err = client
+        .build_body(&[ChatMessage::user("x")], &ChatOptions::default(), false)
+        .unwrap_err();
+    assert!(matches!(err, ChatError::NoModel));
+}

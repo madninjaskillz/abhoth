@@ -12,6 +12,7 @@ pub mod reconnect;
 pub mod request_parameters;
 pub mod served_models;
 pub mod server_identity;
+pub mod shared;
 pub mod tool_images;
 pub mod types;
 pub mod uncensored_gate;
@@ -21,6 +22,7 @@ pub use backend::{ChatBackend, is_transport_failure};
 pub use openai::{ChatError, ClientSettings, OpenAiClient, SseParser};
 pub use served_models::{ServedModel, ServedModels};
 pub use server_identity::{ServerIdentity, ServerInfo, ServerKind};
+pub use shared::SharedClient;
 pub use types::*;
 pub use usage::{
     ProviderUsage, ProviderUsageLedger, RequestStats, ServerTimings, UsageLoggingBackend,
@@ -40,6 +42,9 @@ pub fn f32_json(v: f32) -> Value {
         .map(Value::from)
         .unwrap_or(Value::Null)
 }
+
+/// The model name a router answers with its own pick (Sothoth's `auto`).
+pub const ROUTER_AUTO_MODEL: &str = "auto";
 
 /// A client for the main model server described by `lmStudio` (`LmStudioClientFactory`).
 pub fn client_from_config(
@@ -66,6 +71,11 @@ pub fn client_from_config_or_unset(
         None => {
             let lm = &config.lm_studio;
             let mut settings = ClientSettings::new(lm.base_url.clone(), lm.resolve_api_key(), None);
+            // A router picks a model itself: requests that name none (sub-agents wired before
+            // the router's model was known) get its pick rather than failing.
+            if lm.is_router() {
+                settings.fallback_model = Some(ROUTER_AUTO_MODEL.to_string());
+            }
             settings.request_timeout =
                 std::time::Duration::from_secs(lm.timeout_seconds.max(1) as u64);
             OpenAiClient::new(settings, served)

@@ -166,6 +166,9 @@ pub struct AgentSession {
     pub compaction_notices: Vec<String>,
     /// Compactions that rewrote the history this session, and the last one (the status line).
     pub compactions: i64,
+    /// Skips the model summary for a while after it failed
+    /// ([`crate::chat::compactor::CompactionBackoff`]).
+    pub compaction_backoff: crate::chat::compactor::CompactionBackoff,
     pub last_compaction: Option<crate::live::LiveCompaction>,
     /// The prompt size the server reported for the last request.
     pub last_prompt_tokens: Option<i64>,
@@ -181,6 +184,9 @@ pub struct AgentSession {
     pub probe_http: reqwest::Client,
     /// Sub-agents (spawn tools, lead mode, delegated checks); None = no agent tools wired.
     pub orchestrator: Option<Arc<crate::orchestration::AgentOrchestrator>>,
+    /// The client and settings the sub-agents read on every request; [`Self::sync_agents`]
+    /// brings them to this session's current ones. None = no agents wired.
+    pub agent_client: Option<crate::client::SharedClient>,
     /// The pipeline state shared with sub-agents' tool calls (see `sub_agent_tools`).
     pub sub_agent_pipeline: Option<super::sub_agent_tools::SharedPipeline>,
     /// Called when the Lead would end its turn (`CollectBackgroundWork`): a message to continue
@@ -255,6 +261,8 @@ impl AgentSession {
                 .build()
                 .expect("reqwest client builds with static settings"),
             orchestrator: None,
+            agent_client: None,
+            compaction_backoff: Default::default(),
             sub_agent_pipeline: None,
             collect_background: None,
             early_runs: None,
@@ -333,6 +341,18 @@ impl AgentSession {
 
     /// The model requests go to: the failover position in `lmStudio.models`, else the
     /// client's default.
+    /// Bring the sub-agents to this session's current client and settings (after the client
+    /// was made again: the router's model resolved, a new key, settings changed). Agents
+    /// spawned from now on, and running agents' next requests, use them.
+    pub fn sync_agents(&self) {
+        if let Some(shared) = &self.agent_client {
+            shared.set(self.client.clone(), self.config.clone());
+        }
+        if let Some(orchestrator) = &self.orchestrator {
+            orchestrator.set_config(self.config.clone());
+        }
+    }
+
     pub fn active_model(&self) -> Option<String> {
         if self.model_index > 0
             && let Some(m) = self.config.lm_studio.models.get(self.model_index)

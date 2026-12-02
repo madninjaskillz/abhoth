@@ -324,7 +324,7 @@ async fn compact_empty_summary_response_leaves_conversation_unchanged() {
 }
 
 #[tokio::test]
-async fn compact_length_stop_is_a_failure_not_a_checkpoint() {
+async fn compact_short_length_stop_is_a_failure_not_a_checkpoint() {
     let server = FakeOpenAi::start(vec![
         Reply::text("## Goal\npartial").with_finish_reason("length"),
     ])
@@ -335,6 +335,80 @@ async fn compact_length_stop_is_a_failure_not_a_checkpoint() {
 
     assert_eq!(c.messages().len(), 8);
     assert!(report.mentions("token cap"));
+    assert!(report.failed);
+}
+
+#[tokio::test]
+async fn compact_long_length_stop_keeps_the_partial_summary_marked_as_cut_short() {
+    // A summary with real content that hit the cap is kept: failing would only prune, and the
+    // next request would ask for (and pay for) the same summary again.
+    let partial = format!(
+        "## Goal\nPort the console.\n## Progress\n{}",
+        "- did a thing\n".repeat(60)
+    );
+    let server = FakeOpenAi::start(vec![Reply::text(partial).with_finish_reason("length")]).await;
+    let mut c = build_conversation(4);
+
+    let report = compact(&server, &default_config(), &mut c, None).await;
+
+    assert!(!report.failed);
+    assert!(report.mentions("Compacted"));
+    let summary = summary_of(&c.messages()[0]);
+    assert!(summary.starts_with("## Goal\nPort the console."));
+    assert!(summary.contains("cut short at its length limit"));
+    assert!(!c.messages().iter().any(|m| text(m) == "user message 1"));
+}
+
+#[tokio::test]
+async fn compact_summary_request_switches_thinking_off() {
+    // A thinking model on the server's default spent its whole cap reasoning (9.8k of 9.8k
+    // output tokens, no summary) on every turn; the summary request asks for no thinking.
+    let server = FakeOpenAi::start(vec![Reply::text(SUMMARY)]).await;
+    let mut c = build_conversation(4);
+
+    compact(&server, &default_config(), &mut c, None).await;
+
+    let body = &server.requests()[0].body;
+    assert_eq!(
+        body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn compact_success_is_not_a_failure() {
+    let server = FakeOpenAi::start(vec![Reply::text(SUMMARY)]).await;
+    let mut c = build_conversation(4);
+
+    let report = compact(&server, &default_config(), &mut c, None).await;
+
+    assert!(!report.failed);
+}
+
+#[test]
+fn backoff_skips_the_model_for_doubling_runs_of_checks_and_resets_on_success() {
+    use orca_core::chat::compactor::CompactionBackoff;
+    let failed = CompactionReport {
+        failed: true,
+        ..Default::default()
+    };
+    let mut b = CompactionBackoff::default();
+    assert!(!b.skip_model());
+
+    // 2, 4, 8, 16, 16 skipped checks after 1..5 failures in a row
+    for expected in [2, 4, 8, 16, 16] {
+        b.record(&failed);
+        let mut skipped = 0;
+        while b.skip_model() {
+            skipped += 1;
+        }
+        assert_eq!(skipped, expected);
+    }
+    assert_eq!(b.failures(), 5);
+
+    b.record(&CompactionReport::default());
+    assert_eq!(b.failures(), 0);
+    assert!(!b.skip_model());
 }
 
 #[tokio::test]

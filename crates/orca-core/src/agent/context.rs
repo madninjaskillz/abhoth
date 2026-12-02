@@ -86,6 +86,17 @@ impl AgentSession {
             settings.trigger_tokens(),
             settings.keep_recent_tokens
         );
+        // After a failed summary the model is left out for a few checks; past the hard limit
+        // the history is still pruned (no model call).
+        let use_model =
+            plan.action != CompactionAction::Full || !self.compaction_backoff.skip_model();
+        if !use_model && !settings.should_compact(tokens) {
+            tracing::info!(target: crate::agent::log_lines::LOOP,
+                "Compaction skipped: the last summary failed ({} in a row), backing off",
+                self.compaction_backoff.failures()
+            );
+            return false;
+        }
         let (rewritten, report) = {
             let compactor = LlmCompactor::new(&self.client, &self.config, &self.actor)
                 .with_text_tool_call_parser(&parse_text_tool_calls);
@@ -93,10 +104,13 @@ impl AgentSession {
                 &mut conversation,
                 &plan,
                 &self.config.context,
-                Some(&compactor as &dyn ConversationCompactor),
+                use_model.then_some(&compactor as &dyn ConversationCompactor),
             )
             .await
         };
+        if use_model && plan.action == CompactionAction::Full {
+            self.compaction_backoff.record(&report);
+        }
         tracing::info!(target: crate::agent::log_lines::LOOP,
             "Compaction done: ~{} -> ~{} tokens ({})",
             plan.tokens_before,
@@ -289,13 +303,17 @@ impl AgentSession {
 /// sub-agents' compaction: requests go through the session's client (in an agent's flow, its
 /// slot when sticky slots are on) labelled with the agent's id.
 pub struct SessionCompactor {
-    client: crate::client::OpenAiClient,
-    config: crate::config::OrcaConfig,
+    shared: crate::client::SharedClient,
 }
 
 impl SessionCompactor {
     pub fn new(client: crate::client::OpenAiClient, config: crate::config::OrcaConfig) -> Self {
-        Self { client, config }
+        Self::shared(crate::client::SharedClient::new(client, config))
+    }
+
+    /// Over the session's current client and settings (they may change after wiring).
+    pub fn shared(shared: crate::client::SharedClient) -> Self {
+        Self { shared }
     }
 }
 
@@ -310,7 +328,9 @@ impl ConversationCompactor for SessionCompactor {
         let actor = crate::orchestration::AgentOrchestrator::current_agent()
             .map(|a| a.id.clone())
             .unwrap_or_else(|| "lead".to_string());
-        LlmCompactor::new(&self.client, &self.config, &actor)
+        let client = self.shared.client();
+        let config = self.shared.config();
+        LlmCompactor::new(&client, &config, &actor)
             .with_text_tool_call_parser(&parse_text_tool_calls)
             .compact_conversation(conversation, extra_instructions, context)
             .await
