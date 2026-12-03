@@ -8,6 +8,9 @@
 
 pub mod device;
 pub mod media;
+// Shared with the desktop (the main workspace's orca-core): why an HTTP request failed.
+#[path = "../../../crates/orca-core/src/net_error.rs"]
+pub mod net_error;
 pub mod proxy;
 
 #[cfg(feature = "app")]

@@ -171,10 +171,11 @@ impl SyncClient {
             sign_ins: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             cmds: Mutex::new(None),
-            http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(20))
-                .build()
-                .unwrap_or_default(),
+            http: orca_core::net_error::with_bundled_roots(
+                reqwest::Client::builder().timeout(Duration::from_secs(20)),
+            )
+            .build()
+            .unwrap_or_default(),
         });
         if fresh {
             c.save();
@@ -396,7 +397,12 @@ impl SyncClient {
             {
                 return Err(LinkError::Refused);
             }
-            Ok(Err(e)) => return Err(LinkError::Other(format!("Could not reach the hub: {e}"))),
+            Ok(Err(e)) => {
+                return Err(LinkError::Other(format!(
+                    "Could not reach the hub: {}",
+                    orca_core::net_error::describe(&e, false, true)
+                )));
+            }
             Ok(Ok(s)) => s,
         };
         let (mut sink, mut stream) = socket.split();
@@ -586,7 +592,12 @@ impl SyncClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("Could not reach the hub: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Could not reach the hub: {}",
+                    orca_core::net_error::describe_http_error(&e)
+                )
+            })?;
         let status = r.status();
         let v: Value = r.json().await.unwrap_or(Value::Null);
         if !status.is_success() {

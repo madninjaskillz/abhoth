@@ -27,6 +27,7 @@ getrandom.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+webpki-root-certs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-version.workspace = true
@@ -36,6 +37,8 @@ axum.workspace = true
 indexmap.workspace = true
 tempfile.workspace = true
 orca-testkit.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

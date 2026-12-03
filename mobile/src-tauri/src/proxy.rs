@@ -34,6 +34,7 @@ use crate::device::{
     CALLBACK_PATH, DEVICE_TOKEN_PATH, Saved, Store, TokenRequest, TokenResponse, authorize_url,
     newer, origin, random,
 };
+use crate::net_error::describe_http_error;
 
 pub const COOKIE: &str = "abhoth_app";
 /// Where releases are listed (the in-app update check).
@@ -107,13 +108,7 @@ pub async fn start(
         store,
         saved: Mutex::new(saved),
         sign_ins: Mutex::new(HashMap::new()),
-        http: tls_roots(
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none()),
-        )
-        .build()
-        .unwrap_or_default(),
+        http: http_client(),
     });
     let router = routes(app.clone());
     tokio::spawn(async move {
@@ -280,7 +275,7 @@ async fn connect(State(app): State<Arc<App>>, axum::Json(b): axum::Json<Value>) 
     let probe = app
         .http
         .get(format!("{hub}/api/auth/state"))
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
         .send()
         .await;
     match probe {
@@ -297,7 +292,7 @@ async fn connect(State(app): State<Arc<App>>, axum::Json(b): axum::Json<Value>) 
         Err(e) => {
             return fail(
                 StatusCode::BAD_GATEWAY,
-                &format!("Could not reach {hub}: {e}"),
+                &format!("Could not reach {hub}: {}", describe_http_error(&e)),
             );
         }
     }
@@ -380,7 +375,12 @@ async fn callback(State(app): State<Arc<App>>, Query(q): Query<CallbackQuery>) -
         .await
     {
         Ok(r) => r,
-        Err(e) => return page("Not signed in", &format!("Could not reach the web UI: {e}")),
+        Err(e) => {
+            return page(
+                "Not signed in",
+                &format!("Could not reach the web UI: {}", describe_http_error(&e)),
+            );
+        }
     };
     let ok = r.status().is_success();
     let v: Value = r.json().await.unwrap_or(Value::Null);
@@ -430,12 +430,38 @@ async fn sign_out(State(app): State<Arc<App>>) -> Response {
 }
 
 /// HTTPS on Android: reqwest's usual verifier (rustls-platform-verifier) needs a JNI set-up
-/// there and panics without it, dropping the request (the update check's "Failed to fetch"). The
-/// same system CA certificates are read from disk instead (Android 14+ keeps them in the
-/// Conscrypt module). Certificates the user installed are not readable by apps, so a hub behind
-/// a private CA needs plain HTTP on the home network or a public certificate.
+/// there and panics without it (and this build aborts on a panic), so the client verifies with
+/// rustls against the system CA certificates read from disk (Android 14+ keeps them in the
+/// Conscrypt module) plus the roots bundled in the app, for a phone whose store predates a
+/// newer root. Each file is parsed on its own and one that does not parse is skipped: a single
+/// odd file must not leave the app with no client. Certificates the user installed are not
+/// readable by apps, so a hub behind a private CA needs plain HTTP on the home network.
+fn http_client() -> reqwest::Client {
+    let base = || {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+    };
+    tls_roots(base()).build().unwrap_or_else(|_| {
+        // A system certificate the verifier would not take: the bundled roots alone. Never
+        // reqwest's default client here (on Android its verifier panics, see `tls_roots`).
+        base()
+            .tls_certs_only(crate::net_error::bundled_roots())
+            .build()
+            .expect("an HTTPS client with the bundled roots")
+    })
+}
+
 #[cfg(target_os = "android")]
 fn tls_roots(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let mut roots = system_roots();
+    roots.extend(crate::net_error::bundled_roots());
+    b.tls_certs_only(roots)
+}
+
+/// The system store's certificates (the first of its folders that has any).
+#[cfg(target_os = "android")]
+fn system_roots() -> Vec<reqwest::Certificate> {
     let mut roots = Vec::new();
     for dir in [
         "/apex/com.android.conscrypt/cacerts",
@@ -446,16 +472,21 @@ fn tls_roots(b: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         };
         for e in rd.flatten() {
             if let Ok(pem) = std::fs::read(e.path()) {
-                if let Ok(c) = reqwest::Certificate::from_pem(&pem) {
-                    roots.push(c);
-                }
+                roots.extend(parse_roots(&pem));
             }
         }
         if !roots.is_empty() {
             break;
         }
     }
-    b.tls_certs_only(roots)
+    roots
+}
+
+/// One store file's certificates, parsed now (DER) so a bad one is dropped here rather than
+/// failing the whole client when it is built.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn parse_roots(pem: &[u8]) -> Vec<reqwest::Certificate> {
+    reqwest::Certificate::from_pem_bundle(pem).unwrap_or_default()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -486,7 +517,7 @@ async fn update_check(State(app): State<Arc<App>>) -> Response {
         Err(e) => {
             return fail(
                 StatusCode::BAD_GATEWAY,
-                &format!("Could not reach GitHub: {e}"),
+                &format!("Could not reach GitHub: {}", describe_http_error(&e)),
             );
         }
     };
@@ -605,7 +636,10 @@ async fn proxy(State(app): State<Arc<App>>, req: Request) -> Response {
             }
             return fail(
                 StatusCode::BAD_GATEWAY,
-                &format!("The web UI host is not reachable: {e}"),
+                &format!(
+                    "The web UI host is not reachable: {}",
+                    describe_http_error(&e)
+                ),
             );
         }
     };
@@ -792,6 +826,33 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let app = start(d.path(), "0.16.43", "android").await.unwrap();
         (app, d)
+    }
+
+    #[test]
+    fn store_files_parse_one_by_one_and_bad_ones_are_dropped() {
+        // Android's files: the PEM, then `openssl x509 -text` output.
+        let root = include_bytes!("../../../crates/orca-core/tests/fixtures/tls/old-root.pem");
+        let mut android = root.to_vec();
+        android.extend_from_slice(
+            b"Certificate:
+    Data:
+        Version: 3 (0x2)
+",
+        );
+        assert_eq!(parse_roots(&android).len(), 1);
+        assert!(
+            parse_roots(
+                b"-----BEGIN CERTIFICATE-----
+not base64!
+-----END CERTIFICATE-----
+"
+            )
+            .is_empty()
+        );
+        assert!(parse_roots(b"").is_empty());
+        // The client builds, and with roots to spare.
+        let _ = http_client();
+        assert!(crate::net_error::bundled_roots().len() > 100);
     }
 
     fn client() -> reqwest::Client {

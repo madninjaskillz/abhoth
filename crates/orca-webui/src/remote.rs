@@ -42,6 +42,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use orca_core::net_error::{describe, describe_http_error};
+
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -246,12 +248,14 @@ impl RemoteTabs {
             tabs: Mutex::new(tabs),
             links: Mutex::new(HashMap::new()),
             hub: Mutex::new(Weak::new()),
-            http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                // The key goes to the hub only: never follow a redirect elsewhere.
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default(),
+            http: orca_core::net_error::with_bundled_roots(
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    // The key goes to the hub only: never follow a redirect elsewhere.
+                    .redirect(reqwest::redirect::Policy::none()),
+            )
+            .build()
+            .unwrap_or_default(),
             refreshing: AtomicBool::new(false),
         })
     }
@@ -393,7 +397,13 @@ impl RemoteTabs {
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| format!("Could not reach {}: {e}", host_of(hub)))?;
+            .map_err(|e| {
+                format!(
+                    "Could not reach {}: {}",
+                    host_of(hub),
+                    describe_http_error(&e)
+                )
+            })?;
         match r.status().as_u16() {
             200 => {}
             401 | 403 => {
@@ -770,8 +780,9 @@ async fn connect_once(
         }
         Ok(Err(e)) => {
             return Err(LinkEnd::Other(format!(
-                "Could not reach {}: {e}",
-                host_of(hub)
+                "Could not reach {}: {}",
+                host_of(hub),
+                describe(&e, false, true)
             )));
         }
         Ok(Ok(s)) => s,
@@ -986,7 +997,11 @@ pub async fn proxy(State(state): State<Arc<AppState>>, req: Request<Body>, next:
         Err(e) => {
             return error(
                 StatusCode::BAD_GATEWAY,
-                &format!("Could not reach {}: {e}", host_of(&hub)),
+                &format!(
+                    "Could not reach {}: {}",
+                    host_of(&hub),
+                    describe_http_error(&e)
+                ),
             );
         }
     };

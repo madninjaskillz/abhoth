@@ -15,6 +15,7 @@ pub mod local_sothoth;
 pub mod logging;
 pub mod media_route;
 pub mod names;
+pub mod net_error;
 pub mod orchestration;
 pub mod profiles;
 pub mod progress;
