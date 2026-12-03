@@ -7,7 +7,7 @@ import { QuestionPrompts } from "@/features/chat/QuestionPrompts";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/misc";
 import { agentColor, cn } from "@/lib/utils";
-import { tabState, transcriptItems } from "./agentTabs";
+import { statusLabel, tabState, transcriptItems } from "./agentTabs";
 import { agentTranscriptKey, useAgentTranscripts, useAgentUi } from "./agentStore";
 
 /**
@@ -56,12 +56,13 @@ export function AgentChat({ agent }: { agent: LiveAgent }) {
           className={cn(
             "rounded px-1.5 py-0.5 text-[10px] uppercase tracking-wide",
             state === "running" && "bg-primary/15 text-primary",
-            state === "done" && "bg-success/15 text-success",
+            state === "done" && agent.status.toLowerCase() !== "completedpartial" && "bg-success/15 text-success",
+            agent.status.toLowerCase() === "completedpartial" && "bg-warning/15 text-warning",
             state === "failed" && "bg-destructive/15 text-destructive",
             (state === "waiting" || state === "idle") && "bg-muted text-muted-foreground",
           )}
         >
-          {agent.status}
+          {statusLabel(agent.status)}
           {state === "running" && agent.progress != null ? ` ${Math.round(agent.progress * 100)}%` : ""}
         </span>
         {agent.activity && active && <span className="hidden truncate text-muted-foreground sm:inline">{agent.activity}</span>}

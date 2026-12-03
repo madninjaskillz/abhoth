@@ -8,7 +8,7 @@ import { modelLabel } from "@/features/agents/modelLabel";
 import { agentColor, cn } from "@/lib/utils";
 import { Tip } from "@/components/ui/misc";
 import { MascotThinking } from "@/components/Mascot";
-import { buildTabs, selectedTab, type AgentTab } from "./agentTabs";
+import { buildTabs, selectedTab, statusLabel, type AgentTab } from "./agentTabs";
 import { useAgentUi } from "./agentStore";
 
 /**
@@ -195,7 +195,7 @@ function Bar({ agent, live, localModel }: { agent: LiveAgent; live: LiveLayout |
       </div>
       {agent.isLead && running && <MascotThinking />}
       <span className={cn("w-14 text-right tabular-nums", running ? "text-foreground" : "text-muted-foreground")}>
-        {running && agent.progress != null ? `${Math.round(pct * 100)}%` : agent.status}
+        {running && agent.progress != null ? `${Math.round(pct * 100)}%` : statusLabel(agent.status)}
       </span>
       <Tip label={<span>slot {agent.slot ?? "—"} · {model.tip}{detail ? <><br />{detail}</> : null}</span>}>
         <span className="hidden sm:inline-flex items-center gap-1 text-muted-foreground max-w-[14rem] truncate">

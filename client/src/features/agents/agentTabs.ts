@@ -72,6 +72,16 @@ export function tabState(status: string): TabState {
   }
 }
 
+/** An agent's status word for display: the server's enum names (e.g. "CompletedPartial") as words. */
+export function statusLabel(status: string): string {
+  switch (status.toLowerCase()) {
+    case "completedpartial":
+      return "partial";
+    default:
+      return status.replace(/([a-z])([A-Z])/g, "$1 $2");
+  }
+}
+
 /** One tab per agent, the Lead first (running while the session is busy). */
 export function buildTabs(agents: LiveAgent[], busy: boolean): AgentTab[] {
   const lead = agents.find((a) => a.isLead);

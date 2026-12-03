@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  VIEW_KEY, applyDelta, applyEntry, buildTabs, fromWire, loadView, saveView, selectedTab, tabState, transcriptItems,
+  VIEW_KEY, applyDelta, applyEntry, buildTabs, fromWire, loadView, saveView, selectedTab, statusLabel, tabState, transcriptItems,
   type AgentEntry, type AgentTranscriptWire, type ViewStorage,
 } from "../src/features/agents/agentTabs.ts";
 
@@ -135,4 +135,12 @@ test("a status entry is a notice; errors show as errors; dropped entries are men
   s = applyEntry(s, entry(12, "status", "failed: boom", { isError: true }));
   const n = s.items.at(-1);
   assert.ok(n?.kind === "notice" && n.level === "error");
+});
+
+test("status words read as words (CompletedPartial is not run together)", () => {
+  assert.equal(statusLabel("CompletedPartial"), "partial");
+  assert.equal(statusLabel("completedpartial"), "partial");
+  assert.equal(statusLabel("Completed"), "Completed");
+  assert.equal(statusLabel("running"), "running");
+  assert.equal(statusLabel("SomethingNew"), "Something New");
 });

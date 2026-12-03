@@ -34,23 +34,34 @@ class AbhothBridge(private val activity: Activity) {
         fun attach(activity: Activity, webView: WebView) {
             webView.addJavascriptInterface(AbhothBridge(activity), "AbhothNative")
             webView.setBackgroundColor(BACKGROUND)
-            val root = (webView.parent as? View) ?: webView
-            root.setBackgroundColor(BACKGROUND)
             activity.window.decorView.setBackgroundColor(BACKGROUND)
             WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
                 isAppearanceLightStatusBars = false
                 isAppearanceLightNavigationBars = false
             }
-            ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            // The bars' room is padding on the webview's PARENT (the activity's content frame):
+            // a WebView ignores its own padding (the page is still drawn under the bars), and
+            // wry calls this before setContentView, so the parent is not there yet. Insets only
+            // arrive once the webview is in the window, by when it has its parent. Consuming
+            // them also keeps the page's env(safe-area-inset-*) at 0, so nothing pads twice.
+            ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
                 val b = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars() or
                         WindowInsetsCompat.Type.displayCutout() or
                         WindowInsetsCompat.Type.ime()
                 )
-                v.setPadding(b.left, b.top, b.right, b.bottom)
+                val frame = v.parent as? View
+                if (frame != null) {
+                    frame.setBackgroundColor(BACKGROUND)
+                    if (frame.paddingLeft != b.left || frame.paddingTop != b.top ||
+                        frame.paddingRight != b.right || frame.paddingBottom != b.bottom
+                    ) {
+                        frame.setPadding(b.left, b.top, b.right, b.bottom)
+                    }
+                }
                 WindowInsetsCompat.CONSUMED
             }
-            ViewCompat.requestApplyInsets(root)
+            webView.post { ViewCompat.requestApplyInsets(webView) }
             backButton(activity, webView)
         }
 
