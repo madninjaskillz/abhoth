@@ -184,7 +184,15 @@ pub async fn chat(st: Arc<AppState>, ctx: RequestCtx, headers: HeaderMap, raw: B
     if snap.deployments_named(&model).is_empty()
         && let Some(pick) = auto_model(&snap)
     {
-        tracing::info!("chat: model '{model}' is not offered here: auto -> '{pick}'");
+        // Say what happens: the name has no deployment now (an unknown name, or a route whose
+        // model runs on no serving card), and which one answers instead.
+        if model.is_empty() || model == AUTO {
+            tracing::info!("chat: model '{model}': auto -> '{pick}'");
+        } else {
+            tracing::info!(
+                "chat: no deployment serves model '{model}' now (unknown, or its model runs on no serving card): answered by '{pick}' instead"
+            );
+        }
         rec.set("asked", model.clone());
         body.insert("model".into(), json!(pick));
         model = pick;

@@ -152,6 +152,30 @@ async fn unlabelled_instances_are_adopted_from_the_active_layout_or_marked_unkno
 }
 
 #[tokio::test]
+async fn a_twin_profile_reads_back_as_the_active_layouts() {
+    // Two profiles render the same container: the running one is the active layout's, so the
+    // card is in sync (0.16.80: the first match was taken, the card "drifted", reconcile
+    // restarted Qwen4 again and again).
+    let (mut h, w, _) = host_with(crate::control::resolve::tests::with_twin());
+    let c = h.cfg();
+    let twin = spec_of(&h, "ninfer", "4lane-twin", "dense");
+    let label = resolve::py_json(&resolve::flat_spec(&c, &ExecHost::schema_spec(&twin)).unwrap());
+    w.lock()
+        .unwrap()
+        .containers
+        .insert("ninfer-a".into(), (true, label));
+    h.active = Arc::new(|| Some("dense-twin".into()));
+    let o = h.observe().await.unwrap();
+    assert_eq!(o.spec["A"], twin);
+    let want = wiring::target_spec(&c, "gpu", "dense-twin", &[]).unwrap();
+    assert_eq!(o.spec["A"], want["A"], "in sync with the layout");
+    // under the other layout the same container is that layout's profile
+    h.active = Arc::new(|| Some("dense-x2".into()));
+    let o = h.observe().await.unwrap();
+    assert_eq!(o.spec["A"], spec_of(&h, "ninfer", "4lane", "dense"));
+}
+
+#[tokio::test]
 async fn start_stop_hooks_locks_and_readings() {
     let (h, w, fake) = host();
     let s = spec_of(&h, "ninfer", "4lane", "dense");

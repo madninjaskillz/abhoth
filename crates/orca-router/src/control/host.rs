@@ -354,10 +354,17 @@ impl HostOps for ExecHost {
                 if !o.running {
                     continue;
                 }
+                // Among specs that share the label, the active layout's card wins: a container
+                // that runs what the layout wants is in sync (no drift, no restart).
+                let want = active.as_ref().and_then(|a| a.get(card));
                 let spec = o
                     .spec_raw
                     .as_ref()
-                    .and_then(|raw| resolve::spec_from_label(&c, card, raw))
+                    .and_then(|raw| {
+                        resolve::spec_from_label_preferring(&c, card, raw, |s| {
+                            want.is_some_and(|w| wiring::spec_of(&c, s) == *w)
+                        })
+                    })
                     .map(|s| wiring::spec_of(&c, &s))
                     .or_else(|| {
                         // No (known) label: adopt the active layout's spec when the engine matches.

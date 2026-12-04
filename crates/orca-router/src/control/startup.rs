@@ -443,6 +443,12 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
         }
         efforts.insert(card.clone(), running_efforts(c, s));
     }
+    // A route to a catalog model that runs now gets a deployment of its own on the cards that
+    // run it (below, like every other: the running profile's window, sampling and effort
+    // rules). Without one, `qwen4-35b-a3b` (a reject-when-cold route) was "not offered here"
+    // and went to `auto`, which picked the file's ninfer live-pool name for the same cards.
+    let fresh = running_route_deployments(c, run, rc);
+    rc.deployments.extend(fresh);
     // Card names follow LiteLLM's: every alias goes to the cards that serve now.
     let serving: Vec<String> = rc
         .upstreams
@@ -529,6 +535,76 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
             }
         }
     }
+}
+
+/// Deployments for the routes of `router.toml` whose targets are catalog models running now on
+/// a local card that serves (online, not held, not a Cloud provider's), when the file and the
+/// on-demand names have none of that name. A route's first targets with such a card win, else
+/// its fallback targets'. Pool, card and upstream routes stay the file's.
+fn running_route_deployments(
+    c: &ControlConfig,
+    run: &Running,
+    rc: &RouterConfig,
+) -> Vec<Deployment> {
+    let mut out: Vec<Deployment> = Vec::new();
+    for (name, r) in &c.routes {
+        if rc.deployments.iter().any(|d| &d.name == name) {
+            continue;
+        }
+        let targets = r
+            .same_as
+            .as_ref()
+            .and_then(|s| c.routes.get(s))
+            .map(|b| &b.targets)
+            .unwrap_or(&r.targets);
+        let only_models = !targets.is_empty()
+            && targets.iter().all(|t| {
+                t.model.is_some() && t.pool.is_none() && t.card.is_none() && t.upstream.is_none()
+            });
+        if !only_models {
+            continue;
+        }
+        let mut cards: Vec<String> = Vec::new();
+        for fallback in [false, true] {
+            for t in targets.iter().filter(|t| t.fallback == fallback) {
+                for (id, u) in &rc.upstreams {
+                    if u.online
+                        && !u.held
+                        && !u.cloud
+                        && u.catalog_model.as_deref() == t.model.as_deref()
+                        && !cards.contains(id)
+                    {
+                        cards.push(id.clone());
+                    }
+                }
+            }
+            if !cards.is_empty() {
+                break;
+            }
+        }
+        let Some(first) = cards.first().cloned() else {
+            continue;
+        };
+        let served_id = rc.upstreams[&first].served_id.clone();
+        if served_id.is_empty() {
+            continue;
+        }
+        // cards that serve the model under another id would get the wrong name
+        cards.retain(|k| rc.upstreams[k].served_id == served_id);
+        let mut d = Deployment {
+            name: name.clone(),
+            served_id,
+            cards,
+            ..Deployment::default()
+        };
+        if let Some(s) = run.spec.get(&first) {
+            let s = split_engine(c, s);
+            d.model_info
+                .insert("engine".into(), Value::String(s.engine.clone()));
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// (effort_levels, thinking_off) of a running spec: its model's artifact params, else its
@@ -1780,6 +1856,106 @@ mod tests {
             rc2.deployments[0].effort_levels().unwrap(),
             ["none", "low", "medium", "xhigh"]
         );
+    }
+
+    #[test]
+    fn a_route_to_a_running_model_gets_its_own_deployment() {
+        // Qwen4's case: a reject-when-cold route to a catalog model that runs on a card the
+        // file wrote a ninfer live-pool name for. The route must be served as itself, with
+        // the running artifact's effort rules, not "not offered here" and `auto`.
+        let mut c = crate::control::validate::tests::sample();
+        let server = c.servers.keys().next().unwrap().clone();
+        c.routes.insert(
+            "dense-direct".into(),
+            crate::control::schema::Route {
+                targets: vec![crate::control::schema::Target {
+                    model: Some("dense".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        c.models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap()
+            .params = Some(crate::control::schema::RequestParams {
+            effort_levels: Some(["none", "low", "high", "xhigh"].map(String::from).to_vec()),
+            thinking_off: Some("enable_thinking".into()),
+            ..Default::default()
+        });
+        let mut rc = RouterConfig::default();
+        for (card, port) in [("A", 8094), ("B", 8096)] {
+            rc.upstreams.insert(
+                card.into(),
+                serde_json::from_value(serde_json::json!({
+                    "url": format!("http://h:{port}"), "engine": "ninfer", "lanes": 4,
+                    "servedId": "inkling-2-mini"
+                }))
+                .unwrap(),
+            );
+        }
+        rc.deployments.push(Deployment {
+            name: "live".into(),
+            served_id: "inkling-2-mini".into(),
+            cards: vec!["A".into(), "B".into()],
+            ..Deployment::default()
+        });
+        let mut spec = Spec::new();
+        spec.insert("A".into(), CardSpec::new("ninfer", "4lane", "dense", 4));
+        spec.insert("B".into(), CardSpec::off());
+        let mut run = Running {
+            layout: Some("L".into()),
+            spec,
+            ready: vec!["A".into()],
+            known: true,
+        };
+        let mut rc1 = rc.clone();
+        overlay(&c, &server, &run, &mut rc1);
+        let d = rc1
+            .deployments
+            .iter()
+            .find(|d| d.name == "dense-direct")
+            .expect("a deployment for the route");
+        assert!(!d.relay);
+        assert_eq!(d.cards, ["A"]);
+        assert_eq!(d.served_id, rc1.upstreams["A"].served_id);
+        assert_ne!(d.served_id, "inkling-2-mini");
+        assert_eq!(d.model_info["engine"], "ninfer");
+        assert_eq!(d.effort_levels().unwrap(), ["none", "low", "high", "xhigh"]);
+        assert_eq!(d.thinking_off_effort().as_deref(), Some("enable_thinking"));
+        assert!(d.model_info.contains_key("max_input_tokens"));
+        // the on-demand route keeps its relay name; pool and card routes stay the file's
+        assert!(
+            rc1.deployments
+                .iter()
+                .any(|d| d.name == "small-model" && d.relay)
+        );
+        assert!(!rc1.deployments.iter().any(|d| d.name == "dense-27b"));
+        // nothing runs the model (or its card is not ready): no deployment
+        run.ready.clear();
+        let mut rc2 = rc.clone();
+        overlay(&c, &server, &run, &mut rc2);
+        assert!(!rc2.deployments.iter().any(|d| d.name == "dense-direct"));
+        // a file deployment of that name wins
+        run.ready = vec!["A".into()];
+        let mut rc3 = rc.clone();
+        rc3.deployments.push(Deployment {
+            name: "dense-direct".into(),
+            served_id: "x".into(),
+            cards: vec!["B".into()],
+            ..Deployment::default()
+        });
+        overlay(&c, &server, &run, &mut rc3);
+        let n: Vec<_> = rc3
+            .deployments
+            .iter()
+            .filter(|d| d.name == "dense-direct")
+            .collect();
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].cards, ["B"]);
     }
 
     #[test]

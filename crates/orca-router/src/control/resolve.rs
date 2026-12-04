@@ -773,20 +773,72 @@ pub fn known_specs(c: &ControlConfig, card: &str) -> Vec<CardSpec> {
     out
 }
 
-/// The spec whose label equals `flat` (layoutctl's `norm_card` form), if any. Several specs
-/// may share a label (Strata labels carry only engine and slots); the first known one wins,
-/// layouts before picks.
-pub fn spec_from_label(c: &ControlConfig, card: &str, flat: &Value) -> Option<CardSpec> {
+/// Every known spec whose label equals `flat` (layoutctl's `norm_card` form), layouts before
+/// picks. Several specs may share a label: Strata labels carry only engine and slots, and two
+/// profiles (or two layouts' cards) can render the same options.
+pub fn specs_from_label(c: &ControlConfig, card: &str, flat: &Value) -> Vec<CardSpec> {
     let want = py_json(flat);
-    known_specs(c, card).into_iter().find(|s| {
-        flat_spec(c, s)
-            .map(|f| py_json(&f) == want)
-            .unwrap_or(false)
-    })
+    known_specs(c, card)
+        .into_iter()
+        .filter(|s| {
+            flat_spec(c, s)
+                .map(|f| py_json(&f) == want)
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// The spec whose label equals `flat`, if any: the first known one (layouts before picks).
+pub fn spec_from_label(c: &ControlConfig, card: &str, flat: &Value) -> Option<CardSpec> {
+    spec_from_label_preferring(c, card, flat, |_| false)
+}
+
+/// [`spec_from_label`], but among specs that share the label the one `preferred` accepts
+/// wins (the active layout's card): a container that runs exactly what the layout wants is in
+/// sync, whichever other profile happens to render the same options. Taking the first match
+/// instead read Qwen4's container back as a twin profile, called the card drifted, and the
+/// reconcile restarted it over and over.
+pub fn spec_from_label_preferring(
+    c: &ControlConfig,
+    card: &str,
+    flat: &Value,
+    preferred: impl Fn(&CardSpec) -> bool,
+) -> Option<CardSpec> {
+    let all = specs_from_label(c, card, flat);
+    match all.iter().position(&preferred) {
+        Some(i) => all.into_iter().nth(i),
+        None => all.into_iter().next(),
+    }
+}
+
+/// Pairs of a card's known specs for the same engine and model under different profiles whose
+/// labels are the same (the profiles render identical options), for the config check: a
+/// running container cannot tell them apart.
+pub fn label_twins(c: &ControlConfig, card: &str) -> Vec<(CardSpec, CardSpec)> {
+    let specs = known_specs(c, card);
+    let labels: Vec<Option<String>> = specs
+        .iter()
+        .map(|s| flat_spec(c, s).ok().map(|f| py_json(&f)))
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..specs.len() {
+        for j in i + 1..specs.len() {
+            let (a, b) = (&specs[i], &specs[j]);
+            if labels[i].is_some()
+                && labels[i] == labels[j]
+                && a.engine == b.engine
+                && a.model == b.model
+                && a.profile != b.profile
+            {
+                out.push((specs[i].clone(), specs[j].clone()));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::control::validate::tests::sample;
 
@@ -933,6 +985,62 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The sample plus profile `4lane-twin` (a copy of ninfer's `4lane`: the same label) and
+    /// layout `dense-twin` that runs it on both cards (after `dense-x2`, which runs `4lane`).
+    pub(crate) fn with_twin() -> ControlConfig {
+        let mut c = sample();
+        let e = c.engines.get_mut("ninfer").unwrap();
+        let p = e.profiles["4lane"].clone();
+        e.profiles.insert("4lane-twin".into(), p);
+        let mut l = c.layouts["dense-x2"].clone();
+        for card in l.cards.values_mut() {
+            if let crate::control::schema::LayoutCard::Spec(s) = card {
+                s.profile = "4lane-twin".into();
+            }
+        }
+        c.layouts.insert("dense-twin".into(), l);
+        c
+    }
+
+    #[test]
+    fn twin_profiles_read_back_as_the_preferred_one() {
+        let c = with_twin();
+        let (one, twin) = (
+            spec("ninfer", "4lane", "dense"),
+            spec("ninfer", "4lane-twin", "dense"),
+        );
+        let f = flat_spec(&c, &twin).unwrap();
+        assert_eq!(f, flat_spec(&c, &one).unwrap(), "the twins share a label");
+        let all = specs_from_label(&c, "A", &f);
+        assert!(all.contains(&one) && all.contains(&twin), "{all:?}");
+        // the first known one (dense-x2's) without a preference: what made the drift loop
+        assert_eq!(spec_from_label(&c, "A", &f), Some(one.clone()));
+        // the active layout's card wins among the twins
+        assert_eq!(
+            spec_from_label_preferring(&c, "A", &f, |s| *s == twin),
+            Some(twin.clone())
+        );
+        // a preference no twin meets falls back to the first
+        assert_eq!(
+            spec_from_label_preferring(&c, "A", &f, |s| s.profile == "2lane"),
+            Some(one.clone())
+        );
+        // the config check names the pair once, not once per card
+        let t = label_twins(&c, "A");
+        assert!(
+            t.iter()
+                .any(|(a, b)| a.profile == "4lane" && b.profile == "4lane-twin"),
+            "{t:?}"
+        );
+        assert!(label_twins(&sample(), "A").is_empty());
+        let warns: Vec<_> = crate::control::validate::validate(&c)
+            .into_iter()
+            .filter(|i| i.message.contains("cannot tell them apart"))
+            .collect();
+        assert_eq!(warns.len(), 1, "{warns:#?}");
+        assert_eq!(warns[0].path, "engines.ninfer.profiles.4lane-twin");
     }
 
     #[test]

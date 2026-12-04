@@ -679,10 +679,86 @@ pub fn suggested_paths(c: &ControlConfig, server: &str) -> PathRules {
         }
     }
     read.insert("/run".into());
+    // The folders of the model files this server's engines load: a start first checks the file
+    // is there (`file-exists`), so a strict host must let it read them. Without this a model
+    // kept outside the download folder (Qwen4 from the RAM disk /mnt/ramdisk/qwen4) needed a
+    // hand-added rule, which the next export dropped. Where this machine can see the file, the
+    // folder a symlink points to is added too. Folders already under a rule add nothing.
+    let mut models: BTreeSet<String> = BTreeSet::new();
+    for p in model_files(c, server, &expand) {
+        if let Some(d) = dir(&p) {
+            models.insert(d);
+        }
+        if let Ok(real) = std::fs::canonicalize(&p)
+            && let Some(d) = real.to_str().and_then(dir)
+            && d.starts_with('/')
+        {
+            models.insert(d);
+        }
+    }
+    let covered = |p: &str, set: &BTreeSet<String>| {
+        set.iter().any(|pre| {
+            let pre = pre.trim_end_matches('/');
+            p != pre && (p.starts_with(&format!("{pre}/")) || pre.is_empty())
+        })
+    };
+    for d in &models {
+        if !covered(d, &read) && !covered(d, &write) && !write.contains(d) && !covered(d, &models) {
+            read.insert(d.clone());
+        }
+    }
     PathRules {
         read: read.into_iter().collect(),
         write: write.into_iter().collect(),
     }
+}
+
+/// The host paths of the model files (and their mmproj) that engines with a card on `server`
+/// load, as the start renders them: absolute, or under the engine's `model_dir`. Paths that
+/// still hold a placeholder after the server's variables are skipped.
+fn model_files(c: &ControlConfig, server: &str, expand: &dyn Fn(&str) -> String) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in c.models.values() {
+        if m.servers
+            .as_ref()
+            .is_some_and(|s| !s.iter().any(|x| x == server))
+        {
+            continue;
+        }
+        for (eid, a) in &m.artifacts {
+            let Some(e) = c.engines.get(eid) else {
+                continue;
+            };
+            let here = e
+                .port
+                .cards()
+                .into_iter()
+                .any(|card| c.cards.get(card).is_some_and(|cd| cd.server == server));
+            if !here || a.file.is_empty() {
+                continue;
+            }
+            let path = if a.file.starts_with('/') {
+                a.file.clone()
+            } else {
+                match &e.model_dir {
+                    Some(md) => format!("{}/{}", expand(md).trim_end_matches('/'), a.file),
+                    None => continue,
+                }
+            };
+            if path.contains('{') || !path.starts_with('/') {
+                continue;
+            }
+            // The mmproj sits beside the model (`/models/{value}` in the container).
+            if let Some(mm) = a.options.get("mmproj").and_then(Value::as_str)
+                && !mm.contains('/')
+                && let Some((parent, _)) = path.rsplit_once('/')
+            {
+                out.push(format!("{parent}/{mm}"));
+            }
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// `hostctl export --config router.toml --server ID [--out FILE]`.
@@ -736,6 +812,82 @@ mod tests {
         assert!(!why.contains("timeout over"), "{why}");
         r.timeout += Duration::from_secs(1);
         assert!(al.check(&r).unwrap_err().contains("timeout over"));
+    }
+
+    #[test]
+    fn model_folders_are_read_paths_and_survive_the_export() {
+        let mut c = sample();
+        // Qwen4's shape: an absolute file on a RAM disk outside every other rule, an mmproj
+        // beside it.
+        let a = c
+            .models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap();
+        a.file = "/mnt/ramdisk/qwen4/Qwen4-00001-of-00002.gguf".into();
+        a.options.insert("mmproj".into(), json!("mmproj-F16.gguf"));
+        let p = suggested_paths(&c, "gpu");
+        assert!(p.read.contains(&"/mnt/ramdisk/qwen4".to_string()), "{p:?}");
+        // the export carries it, so `file-exists` on the model passes on a strict host
+        let al = Allowlist::parse(&export(&c, "gpu", p.clone()).unwrap()).unwrap();
+        let fe = |path: &str| {
+            req(
+                Op::Builtin {
+                    name: "file-exists".into(),
+                    args: json!({"path": path}),
+                },
+                false,
+            )
+        };
+        al.check(&fe("/mnt/ramdisk/qwen4/Qwen4-00001-of-00002.gguf"))
+            .unwrap();
+        assert!(al.check(&fe("/mnt/ramdisk/other/x.gguf")).is_err());
+        // a model under the engine's model_dir (already a write rule) adds no read rule
+        let md = expand_vars_for_test(&c, "gpu", c.engines["ninfer"].model_dir.as_deref().unwrap());
+        assert!(
+            !p.read.iter().any(|r| r.starts_with(&format!("{md}/"))),
+            "{p:?}"
+        );
+        // a folder that is already a write rule is not repeated as a read rule
+        a_in_write(&mut c, &p);
+        // a model for another server adds nothing here
+        c.models.get_mut("dense").unwrap().servers = Some(vec!["elsewhere".into()]);
+        assert!(
+            !suggested_paths(&c, "gpu")
+                .read
+                .contains(&"/mnt/ramdisk/qwen4".to_string())
+        );
+    }
+
+    fn a_in_write(c: &mut ControlConfig, p: &PathRules) {
+        let w = p.write.first().expect("a write rule").clone();
+        let a = c
+            .models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap();
+        let old = std::mem::replace(&mut a.file, format!("{w}/m.gguf"));
+        let q = suggested_paths(c, "gpu");
+        assert!(!q.read.contains(&w), "{q:?}");
+        c.models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap()
+            .file = old;
+    }
+
+    fn expand_vars_for_test(c: &ControlConfig, server: &str, t: &str) -> String {
+        let mut s = t.to_string();
+        for (k, v) in &c.servers[server].vars {
+            s = s.replace(&format!("{{var:{k}}}"), v);
+        }
+        s
     }
 
     #[test]

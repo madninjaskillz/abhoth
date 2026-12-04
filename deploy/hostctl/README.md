@@ -69,7 +69,9 @@ What the file holds:
   export is installed. Switches that only use existing commands keep working.
 - `[builtins]`: the builtins allowed (`allow`) and those allowed as root (`root`).
 - `[paths]`: path prefixes builtins may read or write (`json-set` files, model directories
-  for restores, lock files). Narrow them to what you expect.
+  for restores, lock files, and the folder of every model file the server's engines load,
+  plus a symlink's target folder when the exporting machine can see it). Narrow them to what
+  you expect. A rule added by hand is lost at the next export unless the config implies it.
 - `[hostd]` (optional): the host daemon's socket and allowed methods (telemetry, fans,
   clocks: SUPERVISOR.md).
 - `audit_log`: every request, with its result, one JSON line each.

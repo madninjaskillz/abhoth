@@ -109,6 +109,7 @@ pub fn validate(c: &ControlConfig) -> Vec<Issue> {
     standing(c, &mut v);
     models(c, &mut v);
     layouts(c, &mut v);
+    label_twins(c, &mut v);
     if let Some(l) = &c.on_demand.return_layout
         && !c.layouts.contains_key(l)
     {
@@ -125,6 +126,33 @@ pub fn validate(c: &ControlConfig) -> Vec<Issue> {
     access(c, &mut v);
     v.sort_by(|a, b| b.level.cmp(&a.level).then(a.path.cmp(&b.path)));
     v
+}
+
+/// Two profiles of one engine that render the same label for the same model: a running
+/// container reads back as either, so the router prefers the active layout's (0.16.80), but a
+/// switch or an on-demand pick between them changes nothing that runs.
+fn label_twins(c: &ControlConfig, v: &mut Vec<Issue>) {
+    // One warning per profile pair (whatever the card or model), naming the models it hits.
+    let mut pairs: indexmap::IndexMap<(String, String, String), Vec<String>> =
+        indexmap::IndexMap::new();
+    for card in c.cards.keys() {
+        for (a, b) in super::resolve::label_twins(c, card) {
+            let models = pairs.entry((a.engine, a.profile, b.profile)).or_default();
+            if !models.contains(&a.model) {
+                models.push(a.model);
+            }
+        }
+    }
+    for ((engine, a, b), models) in pairs {
+        v.push(Issue::warn(
+            format!("engines.{}.profiles.{}", key(&engine), key(&b)),
+            format!(
+                "renders the same container as profile `{a}` (model {}): a running container \
+                 cannot tell them apart (drop one, or make an option differ)",
+                models.join(", ")
+            ),
+        ));
+    }
 }
 
 /// D153 phase 5: standing engines are packages on servers with a Docker API, and fit.

@@ -11,6 +11,12 @@
 //!   `extra_body.chat_template_kwargs`: `"drop"` removes `reasoning_effort` everywhere (ninfer
 //!   400s the combination); a level sets the top-level `reasoning_effort` to it (Inkling: its
 //!   template ignores enable_thinking, effort none = 0). Applied instead of the clamp.
+//! - **`thinking_off = "enable_thinking"`** (0.16.80, Qwen4 on llama.cpp): the engine turns
+//!   thinking off only by `chat_template_kwargs.enable_thinking = false`; its template knows
+//!   no effort "none" (and llama.cpp drops "off" before the template sees it, so the model
+//!   thinks at its default). A request for effort `none` or `off`, or with `enable_thinking:
+//!   false` anywhere, loses every `reasoning_effort` and gets
+//!   `chat_template_kwargs.enable_thinking = false`. Other efforts are clamped as usual.
 
 use serde_json::{Map, Value};
 
@@ -85,6 +91,47 @@ pub fn thinking_off(body: &Map<String, Value>) -> bool {
     })
 }
 
+/// The `thinking_off` rule of engines that switch thinking off only through the chat
+/// template's `enable_thinking` kwarg (llama.cpp with Qwen4's template).
+pub const ENABLE_THINKING: &str = "enable_thinking";
+
+/// Did the client ask for no thinking by effort (`none` or `off` in any holder)?
+fn asks_no_thinking(body: &Map<String, Value>) -> bool {
+    HOLDERS.iter().any(|p| {
+        holder(body, p)
+            .and_then(|h| h.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "none" | "off"))
+    })
+}
+
+/// Thinking off the template's way: no `reasoning_effort` anywhere (the template refuses one
+/// beside enable_thinking=false, llama.cpp drops "none"), `chat_template_kwargs.enable_thinking
+/// = false`. Returns true when the body changed.
+fn kwargs_off(body: &mut Map<String, Value>) -> bool {
+    let mut changed = false;
+    for p in HOLDERS {
+        if let Some(h) = holder_mut(body, p)
+            && h.remove("reasoning_effort").is_some()
+        {
+            changed = true;
+        }
+    }
+    let kw = body
+        .entry("chat_template_kwargs")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !kw.is_object() {
+        *kw = Value::Object(Map::new());
+        changed = true;
+    }
+    let kw = kw.as_object_mut().expect("an object");
+    if kw.get("enable_thinking") != Some(&Value::Bool(false)) {
+        kw.insert("enable_thinking".into(), Value::Bool(false));
+        changed = true;
+    }
+    changed
+}
+
 /// Apply the hook's rules for one deployment. Returns true when the body changed.
 pub fn apply(
     body: &mut Map<String, Value>,
@@ -97,7 +144,11 @@ pub fn apply(
         return false;
     }
     let mut changed = false;
-    if let Some(off) = off
+    if off == Some(ENABLE_THINKING) {
+        if thinking_off(body) || asks_no_thinking(body) {
+            return kwargs_off(body);
+        }
+    } else if let Some(off) = off
         && thinking_off(body)
     {
         for (i, p) in HOLDERS.iter().enumerate() {
@@ -144,6 +195,80 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect()
+    }
+
+    fn qwen4() -> Vec<String> {
+        ["none", "low", "high", "xhigh"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn enable_thinking_rule_turns_effort_none_into_the_template_kwarg() {
+        let off = Some(ENABLE_THINKING);
+        let kw_off = json!({"enable_thinking": false});
+        // effort none / off (any case, any holder): no effort, the kwarg off
+        for body in [
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning_effort": "off"}),
+            json!({"reasoning_effort": " None "}),
+            json!({"chat_template_kwargs": {"reasoning_effort": "off"}}),
+            json!({"extra_body": {"reasoning_effort": "none"}}),
+        ] {
+            let (out, changed) = run(body.clone(), Some(qwen4()), off);
+            assert!(changed, "{body}");
+            assert_eq!(out["chat_template_kwargs"], kw_off, "{body} -> {out}");
+            assert!(out.get("reasoning_effort").is_none(), "{out}");
+            assert!(
+                out["chat_template_kwargs"]
+                    .get("reasoning_effort")
+                    .is_none()
+            );
+            assert!(
+                out.get("extra_body")
+                    .is_none_or(|e| e.get("reasoning_effort").is_none()),
+                "{out}"
+            );
+        }
+        // enable_thinking=false anywhere, with an effort the template would refuse beside it
+        let (out, _) = run(
+            json!({"reasoning_effort": "high", "enable_thinking": false,
+                   "chat_template_kwargs": {"foo": 1}}),
+            Some(qwen4()),
+            off,
+        );
+        assert_eq!(
+            out,
+            json!({"enable_thinking": false,
+                   "chat_template_kwargs": {"foo": 1, "enable_thinking": false}})
+        );
+        // already right: unchanged
+        let (out, changed) = run(
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            Some(qwen4()),
+            off,
+        );
+        assert!(!changed);
+        assert_eq!(
+            out,
+            json!({"chat_template_kwargs": {"enable_thinking": false}})
+        );
+        // a real effort passes as the template knows it; others clamp to its levels
+        for (asked, sent) in [
+            ("high", "high"),
+            ("low", "low"),
+            ("xhigh", "xhigh"),
+            ("medium", "low"),
+            ("max", "xhigh"),
+        ] {
+            let (out, _) = run(json!({"reasoning_effort": asked}), Some(qwen4()), off);
+            assert_eq!(out, json!({"reasoning_effort": sent}), "{asked}");
+        }
+        // no effort, thinking on: untouched
+        let (out, changed) = run(json!({"messages": []}), Some(qwen4()), off);
+        assert!(!changed);
+        assert_eq!(out, json!({"messages": []}));
     }
 
     #[test]

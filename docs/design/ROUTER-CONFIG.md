@@ -783,6 +783,14 @@ among that target's upstreams.
 `model` in the forwarded body is rewritten to the chosen upstream's served id (built). Route
 names may not collide with served ids of other models unless `same_as` says so.
 
+A route whose targets are all catalog models, and whose model runs now on a card that serves,
+gets a deployment of its own on those cards (0.16.80), with the running profile's window and
+sampling and the running artifact's effort rules, unless `router.json` or an on-demand name
+already has one of that name. Before, such a route (Qwen4's `qwen4-35b-a3b`, cold `reject`)
+had no deployment: chat logged it as "not offered here" and `auto` sent it to the file's ninfer
+live-pool name on the same cards, with that name's rules. A name with no deployment that
+serves now still goes to `auto`, and the log says so in those words.
+
 ### 4.5 Template variables
 
 Every substitution is **shell-quoted as one word** (a list variable becomes several quoted
@@ -880,6 +888,12 @@ read it from the label, systemd and process from a sidecar file the start wrote.
 
 - Boot is the one exception: at boot (no engines running), reconcile starts the active layout
   **as the file defines it now** (layoutctl does the same).
+- A running container is read back from its spec label. When several known specs render the
+  same label (two profiles with identical options, or Strata's engine-and-slots labels), the
+  active layout's card wins (0.16.80): a container that runs exactly what the layout wants is
+  in sync, never drift. The first match used to win, so a twin profile listed earlier made
+  the reconcile restart Qwen4 on every backoff. The config check warns about profiles of one
+  engine that render the same container for a model.
 
 ### 4.10 Versioning, backups, audit
 
@@ -1381,6 +1395,10 @@ router container ──SSH (ed25519, pinned host key)──▶ gpu-host sshd
   file.toml`, which shows a diff). The UI shows "hostctl allowlist out of date" with the
   missing template ids until the hash matches, and plans that need a missing template are
   refused. Template edits therefore need a person with root on the host, on purpose.
+  The export's read paths include the folder of every model file (and mmproj) the server's
+  engines load, and where a symlink there points when the exporting machine can see it
+  (0.16.80): a model outside the download folder, such as Qwen4 on the RAM disk
+  `/mnt/ramdisk/qwen4`, needs no hand-added rule that the next export would drop.
 - **Builtins** in hostctl cover what is awkward in bash and safety-critical: `flock` (hold
   named locks for a job's lifetime), `gpu-free-wait`, `numa-room`, `json-set`, `restore-file`
   (copy from the archive manifest with sha256 check and rate log), `oom-kills`, `proc-scan`
@@ -1866,7 +1884,7 @@ Per engine (and per model artifact, which wins), `params` sets:
 | Setting | Effect | DeepThought values |
 |---|---|---|
 | `effort_levels` | clamp `reasoning_effort` (accepted passes; else highest below, never `none` unless asked; else lowest above) | ninfer `none, low, medium, xhigh` |
-| `thinking_off` | when `enable_thinking: false` anywhere (top level, `chat_template_kwargs`, `extra_body`, nested): `drop` the effort, or set a level | ninfer `drop`; Inkling artifact `none` |
+| `thinking_off` | when `enable_thinking: false` anywhere (top level, `chat_template_kwargs`, `extra_body`, nested): `drop` the effort, or set a level. `enable_thinking` (0.16.80) is for templates that switch thinking off only by that kwarg: effort `none` or `off`, or `enable_thinking: false` anywhere, becomes `chat_template_kwargs.enable_thinking = false` with no `reasoning_effort` (llama.cpp drops `none`/`off` before the template, so the model thought anyway); other efforts clamp as usual | ninfer `drop`; Inkling artifact `none`; Qwen4 artifact (llama.cpp) `enable_thinking` |
 | `default_effort` | added when the client sent none | Strata `low` |
 | `drop` | fields removed | ninfer `response_format` |
 | `strict_fields` + `allow_fields` | only listed top-level fields pass (engines that 400 unknown fields) | ninfer (list verified in shadow, since `uncensored` passes today) |
