@@ -47,7 +47,10 @@ test("cards: uuid, server, numbers; what each layout runs on them with lanes", (
   assert.equal(v.on_demand, true);
   assert.equal(v.managed, false);
   const runs = cardRuns(data, "B");
-  assert.deepEqual(runs, [{ layout: "x2", title: "Both", engine: "ninfer", profile: "4lane", model: "dense", lanes: 4 }], "same resolves to the card before");
+  assert.deepEqual(runs, [{ layout: "x2", title: "Both", engine: "ninfer", engineTitle: "ninfer", profile: "4lane", model: "dense", lanes: 4 }], "same resolves to the card before");
+  const titled = { ...data, engines: { ninfer: { ...((data.engines as Obj).ninfer as Obj), title: "NInfer-V100 (fork)" } } };
+  assert.equal(cardRuns(titled, "B")[0].engineTitle, "NInfer-V100 (fork)", "runs show the engine's title, keep its id");
+  assert.equal(cardRuns(titled, "B")[0].engine, "ninfer");
   assert.deepEqual(usedBy(data, "servers", "gpu"), ["card A", "card B"]);
   assert.deepEqual(usedBy(data, "engines", "ninfer"), ["layout x2"]);
 });
@@ -64,6 +67,20 @@ test("engines: per-card ports, profiles (lanes) checked and kept", () => {
   assert.deepEqual(v.profiles, { "4lane": { lanes: 8, vram_gib: 7.5 } });
   assert.deepEqual(v.run, { docker: ["x"] }, "the start command is kept");
   assert.deepEqual(engineValue({ ...f, port: "8080" }, undefined).port, 8080);
+});
+
+test("engines: title, description and source are edited; empty ones are left out", () => {
+  const f = engineForm("ninfer", (data.engines as Obj).ninfer);
+  assert.deepEqual([f.title, f.description, f.source], ["", "", ""]);
+  const v = engineValue({ ...f, title: " NInfer-V100 ", description: "Our V100 fork.\nTwo lines.", source: "https://github.com/x/ninfer @ abc123" }, (data.engines as Obj).ninfer);
+  assert.equal(v.title, "NInfer-V100");
+  assert.equal(v.description, "Our V100 fork.\nTwo lines.");
+  assert.equal(v.source, "https://github.com/x/ninfer @ abc123");
+  const back = engineForm("ninfer", v);
+  assert.equal(back.source, "https://github.com/x/ninfer @ abc123");
+  const cleared = engineValue({ ...back, description: "  ", source: "" }, v);
+  assert.ok(!("description" in cleared) && !("source" in cleared), "cleared fields are removed, not saved empty");
+  assert.equal(cleared.title, "NInfer-V100");
 });
 
 test("layouts: off / same / runs, checked against engines, profiles and models", () => {

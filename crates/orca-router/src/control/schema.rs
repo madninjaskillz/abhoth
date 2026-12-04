@@ -629,8 +629,19 @@ pub enum StartOrder {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Engine {
+    /// The display name (`Llama-Original`, `Strata-V100 (our fork)`). The id stays what cards,
+    /// models, caps, probes, logs and container names refer to; a rename touches only this.
     #[serde(default)]
     pub title: String,
+    /// Why this engine is special: what it is, what it adds over its upstream, what it is for.
+    /// Shown, never used. Routers before 0.16.78 refuse the field (`deny_unknown_fields`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Where it comes from: the upstream project (a URL) and, for a fork, which fork and branch
+    /// or commit (`https://github.com/jmnargi/Strata-V100 (fork of Niko1221/Strata), main + our
+    /// sm_70 patches`). Shown, never used. Routers before 0.16.78 refuse the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default)]
     pub api: ApiKind,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1027,6 +1038,12 @@ pub struct SpecLabel {
     /// A build left out of the label (ninfer's `stock`: older specs compare equal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omit_build: Option<String>,
+    /// The engine name the label carries, when not this engine's id: an engine split off
+    /// another (`ninfer-merged` from `ninfer`) keeps writing and reading the old name, so the
+    /// containers it already runs are adopted as its own, with no restart. Routers before
+    /// 0.16.78 refuse the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 impl Default for SpecLabel {
@@ -1038,6 +1055,7 @@ impl Default for SpecLabel {
             .map(String::from)
             .to_vec(),
             omit_build: None,
+            engine: None,
         }
     }
 }

@@ -23,6 +23,8 @@ export interface Telemetry {
 
 export interface EngineView {
   engine: string;
+  /** The engine's display name (its config title), when it has one. */
+  title?: string;
   profile: string;
   model: string;
   servedId: string;

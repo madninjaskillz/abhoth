@@ -78,6 +78,9 @@ fn gpu_word() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct EngineView {
     pub engine: String,
+    /// The engine's display name (`[engines.<id>] title`), when it has one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
     pub profile: String,
     pub model: String,
     pub served_id: String,

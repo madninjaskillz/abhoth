@@ -19,7 +19,11 @@ struct World {
 }
 
 fn host() -> (ExecHost, Arc<Mutex<World>>, FakeExecutor) {
-    let c = Arc::new(sample());
+    host_with(sample())
+}
+
+fn host_with(c: ControlConfig) -> (ExecHost, Arc<Mutex<World>>, FakeExecutor) {
+    let c = Arc::new(c);
     let w = Arc::new(Mutex::new(World::default()));
     let ww = w.clone();
     let cc = c.clone();
@@ -239,4 +243,90 @@ async fn preconditions_refuse_unrenderable_specs() {
     t.insert("A".into(), spec_of(&h, "ninfer", "4lane", "dense"));
     t.insert("B".into(), CardSpec::off());
     h.preconditions(&t).await.unwrap();
+}
+
+/// `sample()` with ninfer's 4-lane profile split off into `ninfer-merged` (same container name,
+/// ports and launch settings; its label still says `ninfer`), the dense model's file and the
+/// dense-x2 layout moved with it.
+fn split(mut c: ControlConfig) -> ControlConfig {
+    let mut m = c.engines["ninfer"].clone();
+    m.title = "ninfer fork".into();
+    m.spec_label.engine = Some("ninfer".into());
+    let p = c
+        .engines
+        .get_mut("ninfer")
+        .unwrap()
+        .profiles
+        .shift_remove("4lane")
+        .unwrap();
+    m.profiles.clear();
+    m.profiles.insert("4lane".into(), p);
+    c.engines.insert("ninfer-merged".into(), m);
+    let d = c.models.get_mut("dense").unwrap();
+    let mut a = d.artifacts["ninfer"].clone();
+    a.profiles = vec!["4lane".into()];
+    d.artifacts.get_mut("ninfer").unwrap().profiles = vec!["2lane".into()];
+    d.artifacts.insert("ninfer-merged".into(), a);
+    for l in c.layouts.values_mut() {
+        for s in l.cards.values_mut() {
+            if let schema::LayoutCard::Spec(s) = s
+                && s.engine == "ninfer"
+                && s.profile == "4lane"
+            {
+                s.engine = "ninfer-merged".into();
+            }
+        }
+    }
+    c
+}
+
+#[tokio::test]
+async fn a_split_engine_adopts_the_container_its_old_id_started() {
+    // What runs: started under `ninfer` before the split, with that label.
+    let before = sample();
+    let old = wiring::spec_of(
+        &before,
+        &schema::CardSpec {
+            engine: "ninfer".into(),
+            profile: "4lane".into(),
+            model: "dense".into(),
+            devices: Vec::new(),
+        },
+    );
+    let label =
+        resolve::py_json(&resolve::flat_spec(&before, &ExecHost::schema_spec(&old)).unwrap());
+    let after = split(sample());
+    assert!(
+        crate::control::validate::validate(&after)
+            .iter()
+            .all(|i| i.level != crate::control::validate::Level::Error),
+        "{:?}",
+        crate::control::validate::validate(&after)
+    );
+    let (mut h, w, _) = host_with(after.clone());
+    h.active = Arc::new(|| Some("dense-x2".into()));
+    w.lock()
+        .unwrap()
+        .containers
+        .insert("ninfer-a".into(), (true, label.clone()));
+    let o = h.observe().await.unwrap();
+    // seen once, as the new engine's, and just what the active layout wants: no switch
+    assert_eq!(o.spec["A"].engine, "ninfer-merged");
+    assert!(
+        !o.spec["A"].detail.contains_key("unknown"),
+        "{:?}",
+        o.spec["A"]
+    );
+    assert!(!o.foreign.contains_key("A"), "{:?}", o.foreign);
+    let want = wiring::target_spec(&after, "gpu", "dense-x2", &[]).unwrap();
+    assert_eq!(o.spec["A"], want["A"]);
+    // and the label it would start with is the one that runs (same container, same text)
+    let new = resolve::flat_spec(&after, &ExecHost::schema_spec(&o.spec["A"])).unwrap();
+    assert_eq!(resolve::py_json(&new), label);
+    assert_eq!(
+        resolve::instance_ref(&after, "A", "ninfer-merged")
+            .unwrap()
+            .name,
+        "ninfer-a"
+    );
 }

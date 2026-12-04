@@ -336,6 +336,11 @@ impl ControlBackend for ConfigBackend {
                             }),
                         engine: own.or(held_by).map(|i| EngineView {
                             engine: i.engine.clone(),
+                            title: c
+                                .engines
+                                .get(&i.engine)
+                                .map(|e| e.title.trim().to_string())
+                                .unwrap_or_default(),
                             profile: i
                                 .spec
                                 .as_ref()

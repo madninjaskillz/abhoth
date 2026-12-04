@@ -275,7 +275,13 @@ pub fn flat_spec(c: &ControlConfig, spec: &CardSpec) -> Result<Value, String> {
     let mut m = serde_json::Map::new();
     let has = |k: &str| keys.contains(&k);
     if has("engine") {
-        m.insert("engine".into(), Value::String(spec.engine.clone()));
+        // An engine split off another labels as the old one (`spec_label.engine`).
+        let name = e
+            .spec_label
+            .engine
+            .clone()
+            .unwrap_or_else(|| spec.engine.clone());
+        m.insert("engine".into(), Value::String(name));
     }
     if has("slots") {
         m.insert("slots".into(), Value::from(prof.lanes));

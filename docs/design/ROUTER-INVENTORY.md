@@ -167,10 +167,30 @@ A new **Inventory** tab, first in the in-app Router config pane and second in th
   `nvidia-smi` on the server; new GPUs are added as cards by UUID with the next free letter,
   existing ones show their card), **Engines…** per card (ticks per kind; only engines able to run
   that kind are offered).
-- **Engines**: each engine's kinds, formats, cards and probe state; its **capability page**
-  (effective capabilities, sources, the probe's findings, models it runs, overrides with
+- **Engines**: each engine's title, description (why it is special) and source (the upstream
+  and, for a fork, which fork), kinds, formats, cards and probe state. The title, description
+  and source are edited on its capability page (or in Servers & layouts → Engines) and are
+  shown only: a rename changes `title`, never the id cards, models, `caps.inherits`, probes,
+  request logs and container names refer to. Pages show titles and keep the id in small print
+  or a tooltip. A package install fills `source` from the manifest and keeps an existing title,
+  description and source. Routers before 0.16.78 refuse `description` and `source` (unknown
+  fields), so roll back with the backed-up file; a title change alone loads everywhere.
+  Its **capability page** (effective capabilities, sources, the probe's findings, models it runs, overrides with
   `inherits` / add / remove / probe on-off) and **Add a fork** (copies the launch settings, sets
   `caps.inherits`).
+- **Splitting an engine without a restart** (0.16.78; done for `ninfer-merged`, split off
+  `ninfer`): the new engine copies the old one's launch settings, container name template and
+  ports, takes over the builds and profiles that are the other fork's, and sets
+  `[engines.<new>.spec_label] engine = "<old>"`, so the label it writes and reads still says the
+  old id. A container the old id started is then the new engine's (the label matches one of its
+  specs), observe sees the shared container once, and a layout repointed at the new engine is
+  in sync: reconcile adopts it, nothing restarts. Move the models' files (`artifacts.<old>` →
+  `artifacts.<new>`, dividing `profiles`), the layouts' and on-demand picks' `engine`, the cards'
+  `engines` lists and `primary` / `prefer`. The control plane keeps the config it started with
+  until the router restarts (the routes and admin pages read the saved one at once); the
+  routes map a spec adopted under the old id to the engine that now has its profile. With
+  `hostctl = "strict"`, re-export and install the allowlist before saving: the new engine's
+  commands have new ids.
 - **Models**: grouped by kind, with format / architecture / quant, the primary and where the
   router would put it now. A model's page lists **every engine with its reason**, the primary
   (radio), the order of the others (up/down), `allow anyway` / `never`, and the card-by-card

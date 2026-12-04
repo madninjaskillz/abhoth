@@ -177,6 +177,7 @@ fn card(id: &str, label: &str, engine: Option<EngineView>, t: Telemetry, lanes: 
 fn inkling(since: i64) -> EngineView {
     EngineView {
         engine: "ninfer".into(),
+        title: "ninfer (V100 fork)".into(),
         profile: "merged-inkling-4lane".into(),
         model: "inkling2-mini".into(),
         served_id: "inkling-2-mini".into(),

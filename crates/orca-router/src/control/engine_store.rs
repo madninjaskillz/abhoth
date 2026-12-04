@@ -871,6 +871,10 @@ pub fn engine_edits(
     if !params.is_empty() {
         e["package"]["params"] = json!(params);
     }
+    // Where it comes from: the manifest's upstream project.
+    if !m.source.trim().is_empty() {
+        e["source"] = json!(m.source.trim());
+    }
     if let Some(h) = meth.health.http.clone() {
         e["health"] = json!({ "path": h });
     }
@@ -905,6 +909,16 @@ pub fn engine_edits(
         }
         ports.insert(card.to_string(), json!(port));
         e["port"] = Value::Object(ports);
+        // ...and the names the admin gave it (a rename is not undone by an install on a card).
+        if !old.title.trim().is_empty() {
+            e["title"] = json!(old.title);
+        }
+        if let Some(d) = &old.description {
+            e["description"] = json!(d);
+        }
+        if let Some(s) = &old.source {
+            e["source"] = json!(s);
+        }
     }
     edits.push(Edit {
         path: vec!["engines".into(), engine.into()],

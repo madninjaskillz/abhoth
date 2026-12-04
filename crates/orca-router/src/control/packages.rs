@@ -378,6 +378,39 @@ mod tests {
 
         let e = &c2.engines["kokoro"];
         assert_eq!(e.driver, DriverKind::Package);
+        // Where it comes from: the manifest's upstream.
+        assert_eq!(
+            e.source.as_deref(),
+            Some("https://github.com/hexgrad/kokoro")
+        );
+        assert_eq!(e.description, None);
+        // An install again (another card, an update) keeps the admin's names.
+        let mut renamed = c2.clone();
+        let r0 = renamed.engines.get_mut("kokoro").expect("kokoro");
+        r0.title = "Kokoro-82M (stock)".into();
+        r0.description = Some("The video pipeline's voice.".into());
+        r0.source = Some("https://github.com/hexgrad/kokoro @ v0.9.4".into());
+        let again = engine_store::engine_edits(
+            &renamed,
+            "kokoro",
+            &p.manifest,
+            &inst,
+            "A",
+            &Default::default(),
+            "default",
+        );
+        let again = crate::control_api::form::apply_edits(&new, &again).expect("edits");
+        let c3: ControlConfig = toml::from_str(&again).expect("parses");
+        let k = &c3.engines["kokoro"];
+        assert_eq!(k.title, "Kokoro-82M (stock)");
+        assert_eq!(
+            k.description.as_deref(),
+            Some("The video pipeline's voice.")
+        );
+        assert_eq!(
+            k.source.as_deref(),
+            Some("https://github.com/hexgrad/kokoro @ v0.9.4")
+        );
         let port = *e.port.get("A").expect("port");
         assert!(port >= engine_store::FIRST_PORT);
         let iref = crate::control::resolve::instance_ref(&c2, "A", "kokoro").expect("iref");

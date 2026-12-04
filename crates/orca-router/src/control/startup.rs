@@ -325,6 +325,33 @@ pub fn on_demand_models(c: &ControlConfig) -> IndexMap<String, OnDemandModel> {
 }
 
 /// The overlay: what `router.toml` and the running cards change in a loaded `router.json`.
+/// What runs, named as the config names it now: a spec adopted under an engine whose profile
+/// has since moved to an engine split off it (`spec_label.engine` = the old id) is that
+/// engine's (the control plane keeps its start-up config until the next start; the routes
+/// read the saved one).
+fn split_engine(c: &ControlConfig, s: &CardSpec) -> CardSpec {
+    let has = |e: &str| {
+        c.engines
+            .get(e)
+            .is_some_and(|x| x.profiles.contains_key(&s.profile))
+    };
+    if s.is_off() || has(&s.engine) {
+        return s.clone();
+    }
+    match c
+        .engines
+        .iter()
+        .find(|(id, e)| e.spec_label.engine.as_deref() == Some(s.engine.as_str()) && has(id))
+    {
+        Some((id, _)) => {
+            let mut n = s.clone();
+            n.engine = id.clone();
+            n
+        }
+        None => s.clone(),
+    }
+}
+
 pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterConfig) {
     // Cloud providers are cards of their own (D156), whatever runs on the GPUs.
     super::cloud::expand(c, rc);
@@ -386,6 +413,7 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
         let Some(up) = rc.upstreams.get_mut(card) else {
             continue;
         };
+        let s = &split_engine(c, s);
         if s.is_off() {
             up.online = false;
             up.catalog_model = None;
@@ -1515,6 +1543,35 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_spec_follows_its_profile_to_the_engine_split_off() {
+        let mut c = crate::control::validate::tests::sample();
+        let mut m = c.engines["ninfer"].clone();
+        m.spec_label.engine = Some("ninfer".into());
+        let p = c
+            .engines
+            .get_mut("ninfer")
+            .unwrap()
+            .profiles
+            .shift_remove("4lane")
+            .unwrap();
+        m.profiles.clear();
+        m.profiles.insert("4lane".into(), p);
+        c.engines.insert("ninfer-merged".into(), m);
+        // adopted at start under the old id, read with the saved (split) config
+        let s = split_engine(&c, &CardSpec::new("ninfer", "4lane", "dense", 4));
+        assert_eq!(
+            (s.engine.as_str(), s.profile.as_str()),
+            ("ninfer-merged", "4lane")
+        );
+        // a profile the engine still has, and off, stay as they are
+        assert_eq!(
+            split_engine(&c, &CardSpec::new("ninfer", "2lane", "dense", 2)).engine,
+            "ninfer"
+        );
+        assert!(split_engine(&c, &CardSpec::off()).is_off());
+    }
 
     #[test]
     fn ports_are_replaced() {

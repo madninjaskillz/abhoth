@@ -441,7 +441,9 @@ managed  = false
 
 # ── engines: reusable definitions (4.4) ────────────────────────────────────────────────────
 [engines.ninfer]
-title        = "ninfer"
+title        = "ninfer"                  # display name only; the id (`ninfer`) is what everything refers to
+# description = "..."                    # why it is special (0.16.78; shown, never used)
+# source      = "https://github.com/..." # upstream and, for a fork, which fork/branch/commit (0.16.78)
 api          = "openai-chat"             # what it speaks: openai-chat | openai-responses | anthropic-messages
 also_speaks  = ["openai-responses"]      # passthrough when the client speaks it too (10.1)
 driver       = "docker"                  # docker | compose | systemd | process | template (5.2)
@@ -749,7 +751,7 @@ stream_note = "reasoning"
 |---|---|---|---|
 | `servers.<id>` | short id | host, exec (local/ssh), SSH settings, vars, locks, readiness, post-check, templates | one orchestrator lock per server |
 | `cards.<id>` | letter or name | server, `gpu_uuid` (required), label, VRAM, reserve, CPU set, clock expectation, `managed`, `on_demand` | `admin_state` (online/offline/excluded, with who and why) is runtime, in `router.db` |
-| `engines.<id>` | engine kind | API kind, driver and its inputs, ports per card, key ref, health, verify, stop, ordering, coupling group, hooks, defaults, builds, request params | the lifecycle unit is (card, engine) |
+| `engines.<id>` | engine kind | title, description and source (shown only: what it is, why it is special, where it comes from), API kind, driver and its inputs, ports per card, key ref, health, verify, stop, ordering, coupling group, hooks, defaults, builds, request params | the lifecycle unit is (card, engine) |
 | `engines.<id>.profiles.<id>` | profile | lanes, ctx, VRAM, build, options, env, NUMA mems | profiles.json `engineProfiles` |
 | `models.<id>` | catalog key | title, vision, artifacts per engine (file, served id, VRAM, options, fitting profiles, restore source, params) | profiles.json `models` |
 | `layouts.<id>` | layout id | per card `{engine, profile, model}` / `"same"` / `"off"`, mode, client tuning, aliases, title/description | profiles.json `profiles` |

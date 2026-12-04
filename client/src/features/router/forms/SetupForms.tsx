@@ -192,7 +192,7 @@ function CardRow({ id, c, data, onEdit, onRemove }: { id: string; c: Obj; data: 
         </div>
         {runs.length > 0 && (
           <div className="text-muted-foreground">
-            {runs.map((r) => `${r.layout}: ${r.engine}/${r.profile}${r.lanes ? ` (${r.lanes} lanes)` : ""} ${r.model}`).join(" · ")}
+            {runs.map((r) => `${r.layout}: ${r.engineTitle}/${r.profile}${r.lanes ? ` (${r.lanes} lanes)` : ""} ${r.model}`).join(" · ")}
           </div>
         )}
       </div>
@@ -302,7 +302,7 @@ function CardDialog({ state, existing, servers, data, busy, error, onClose, onSu
         <div className="rounded-md border p-2 text-xs" data-testid="card-runs">
           <div className="mb-1 font-medium">In the layouts</div>
           {runs.map((r) => (
-            <div key={r.layout} className="flex gap-2"><span className="font-mono">{r.layout}</span><span className="text-muted-foreground">{r.engine} / {r.profile}{r.lanes ? ` · ${r.lanes} lanes` : ""} · {r.model}</span></div>
+            <div key={r.layout} className="flex gap-2"><span className="font-mono">{r.layout}</span><span className="text-muted-foreground" title={r.engine}>{r.engineTitle} / {r.profile}{r.lanes ? ` · ${r.lanes} lanes` : ""} · {r.model}</span></div>
           ))}
         </div>
       )}
@@ -327,6 +327,8 @@ function EnginesSection({ d, submit, busy, error }: SectionProps) {
           <div key={eid} className="flex items-start gap-2 rounded-md border px-3 py-2" data-testid="engine-row" data-engine={eid}>
             <div className="min-w-0 flex-1 text-xs">
               <div className="text-sm font-medium">{str(eo.title) || eid} <span className="font-mono text-xs text-muted-foreground">{eid} · {str(eo.driver)}</span></div>
+              {str(eo.description) && <div className="line-clamp-2 text-muted-foreground" data-testid="engine-row-description">{str(eo.description)}</div>}
+              {str(eo.source) && <div className="truncate text-[11px] text-muted-foreground" title={str(eo.source)}>from {str(eo.source)}</div>}
               <div className="mt-1 flex flex-wrap gap-1">
                 {Object.entries(obj(eo.profiles)).map(([pid, p]) => <Badge key={pid} variant="outline">{pid}: {String(obj(p).lanes ?? "?")} lanes</Badge>)}
               </div>
@@ -380,7 +382,11 @@ function EngineDialog({ state, existing, busy, error, onClose, onSubmit }: { sta
     >
       <Grid>
         <Field label="Id" error={errs.id}><Text value={f.id} onChange={set("id")} mono testid="engine-id" /></Field>
-        <Field label="Title"><Text value={f.title} onChange={set("title")} /></Field>
+        <Field label="Title" hint="The name every page shows; the id stays."><Text value={f.title} onChange={set("title")} testid="engine-title" /></Field>
+        <Field label="Source" hint="The upstream project and, for a fork, which fork (URL, branch or commit)." wide><Text value={f.source} onChange={set("source")} placeholder="https://github.com/owner/repo" testid="engine-source" /></Field>
+        <Field label="Description" hint="Why it is special: what it adds over its upstream, what it is for." wide>
+          <textarea className={area} value={f.description} onChange={(e) => set("description")(e.target.value)} data-testid="engine-description" />
+        </Field>
         <Field label="Driver"><Select value={f.driver} onChange={set("driver")} options={DRIVERS} /></Field>
         <Field label="Served model id" hint="What the engine answers to."><Text value={f.servedId} onChange={set("servedId")} mono /></Field>
         <Field label="Image"><Text value={f.image} onChange={set("image")} mono /></Field>
@@ -495,7 +501,7 @@ function LayoutDialog({ state, existing, data, busy, error, onClose, onSubmit }:
                 <Select value={s.kind} onChange={(v) => setSlot(c, { kind: v as LayoutForm["cards"][string]["kind"] })} options={[["unset", "not in layout"], ["off", "off"], ["same", "same as before"], ["spec", "runs…"]]} />
                 {s.kind === "spec" ? (
                   <>
-                    <Select value={s.engine} onChange={(v) => setSlot(c, { engine: v, profile: "" })} options={["", ...Object.keys(engines)]} />
+                    <Select value={s.engine} onChange={(v) => setSlot(c, { engine: v, profile: "" })} options={[["", ""], ...Object.keys(engines).map((id) => [id, str(obj(engines[id]).title) || id] as [string, string])]} />
                     <Select value={s.profile} onChange={(v) => setSlot(c, { profile: v })} options={["", ...profiles]} />
                     {models.length ? <Select value={s.model} onChange={(v) => setSlot(c, { model: v })} options={["", ...models]} /> : <Text value={s.model} onChange={(v) => setSlot(c, { model: v })} mono placeholder="model" />}
                   </>

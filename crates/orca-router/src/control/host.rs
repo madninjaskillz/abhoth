@@ -344,6 +344,12 @@ impl HostOps for ExecHost {
                     continue;
                 }
                 let (o, name) = self.status(&c, card, engine).await?;
+                // An engine split off another shares its container name (`ninfer-merged` and
+                // `ninfer` both run `ninfer-{card_lc}`): one container, seen once (its label
+                // says which engine it is), never a "second engine on the card".
+                if ours.contains(&name) {
+                    continue;
+                }
                 ours.push(name.clone());
                 if !o.running {
                     continue;
@@ -358,7 +364,11 @@ impl HostOps for ExecHost {
                         active
                             .as_ref()
                             .and_then(|a| a.get(card))
-                            .filter(|s| s.engine == *engine)
+                            .filter(|s| {
+                                s.engine == *engine
+                                    || resolve::instance_ref(&c, card, &s.engine)
+                                        .is_ok_and(|i| i.name == name)
+                            })
                             .cloned()
                     })
                     .unwrap_or_else(|| {

@@ -66,6 +66,10 @@ export interface Probe { stamp: string; version?: string; archsSeen?: string[]; 
 export interface InvEngine {
   id: string;
   title?: string | null;
+  /** Why this engine is special (`[engines.<id>] description`). */
+  description?: string | null;
+  /** Where it comes from: the upstream project and, for a fork, which fork (`source`). */
+  source?: string | null;
   kinds: ModelKind[];
   driver: string;
   image?: string | null;
@@ -288,6 +292,25 @@ export const KIND_LABELS: Record<ModelKind, string> = {
 };
 
 /** Engines that can run a type at all (by their capabilities). */
+/** The edits for an engine's title, description and source, only for what changed. */
+export function aboutEdits(e: Pick<InvEngine, "id" | "title" | "description" | "source">, about: { title: string; description: string; source: string }): FormEdit[] {
+  const out: FormEdit[] = [];
+  const field = (k: "title" | "description" | "source", now: string) => {
+    const was = (e[k] ?? "").trim();
+    const v = now.trim();
+    if (v !== was) out.push({ path: ["engines", e.id, k], value: v ? v : null });
+  };
+  field("title", about.title);
+  field("description", about.description);
+  field("source", about.source);
+  return out;
+}
+
+/** An engine's display name: its title, else its id. */
+export function engineTitle(inv: Pick<Inventory, "engines">, id: string): string {
+  return inv.engines.find((e) => e.id === id)?.title?.trim() || id;
+}
+
 export function enginesForKind(inv: Inventory, kind: ModelKind): InvEngine[] {
   return inv.engines.filter((e) => e.caps.kinds.includes(kind));
 }

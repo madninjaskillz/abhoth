@@ -604,7 +604,7 @@ pub fn view(c: &ControlConfig) -> Value {
                 PerCard::Each(m) => m.keys().cloned().collect(),
             };
             json!({
-                "id": eid, "title": e.title, "kinds": kinds, "driver": format!("{:?}", e.driver).to_lowercase(),
+                "id": eid, "title": e.title, "description": e.description, "source": e.source, "kinds": kinds, "driver": format!("{:?}", e.driver).to_lowercase(),
                 "caps": cp, "overrides": e.caps, "probe": probe, "probeHow": super::caps::probe_how(c, eid),
                 "usedBy": c.models.iter().filter(|(_, m)| super::caps::engine_order(c, m).contains(eid)).map(|(k, _)| k.clone()).collect::<Vec<_>>(),
                 "image": e.image, "cards": ports,

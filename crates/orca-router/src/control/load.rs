@@ -398,6 +398,51 @@ gpu_uuid = "GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     }
 
     #[test]
+    fn an_engine_says_where_it_comes_from_and_why() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("r.toml");
+        // Without the fields (every file before 0.16.78): loads, and nothing is written back.
+        std::fs::write(
+            &p,
+            "version = 1\n[engines.llamacpp]\ntitle = 'llama.cpp'\nport = 8081\n",
+        )
+        .unwrap();
+        let l = load(&p).unwrap();
+        let e = &l.config.engines["llamacpp"];
+        assert_eq!(
+            (e.description.as_deref(), e.source.as_deref()),
+            (None, None)
+        );
+        let out = toml::to_string(&l.config.engines["llamacpp"]).unwrap();
+        assert!(
+            !out.contains("description") && !out.contains("source"),
+            "{out}"
+        );
+        // With them: a new title, a description and a source; the id is unchanged.
+        std::fs::write(
+            &p,
+            "version = 1\n[engines.llamacpp]\ntitle = 'Llama-Original'\n\
+             description = 'Mainline llama.cpp built for sm_70.'\n\
+             source = 'https://github.com/ggml-org/llama.cpp'\nport = 8081\n",
+        )
+        .unwrap();
+        let l = load(&p).unwrap();
+        let e = &l.config.engines["llamacpp"];
+        assert_eq!(e.title, "Llama-Original");
+        assert_eq!(
+            e.description.as_deref(),
+            Some("Mainline llama.cpp built for sm_70.")
+        );
+        assert_eq!(
+            e.source.as_deref(),
+            Some("https://github.com/ggml-org/llama.cpp")
+        );
+        let back: super::super::schema::Engine =
+            toml::from_str(&toml::to_string(e).unwrap()).unwrap();
+        assert_eq!(&back, e);
+    }
+
+    #[test]
     fn unknown_field_has_a_line() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("r.toml");

@@ -51,6 +51,8 @@ vram_gib = 2.0
 
 [engines.llamacpp-fork]
 title = "my llama.cpp fork"
+description = "llama.cpp with our sm_70 patches."
+source = "https://github.com/example/llama.cpp (fork of ggml-org/llama.cpp)"
 driver = "docker"
 image = "local/fork:test"
 container = "fork-{card_lc}"
@@ -228,6 +230,20 @@ async fn the_inventory_view_catalog_and_migration() {
         .unwrap();
     assert_eq!(eng["caps"]["base"], "llamacpp");
     assert_eq!(eng["usedBy"], json!(["tiny"]));
+    // where it comes from and why it is special, for the admin page
+    assert_eq!(eng["title"], "my llama.cpp fork");
+    assert_eq!(eng["description"], "llama.cpp with our sm_70 patches.");
+    assert_eq!(
+        eng["source"],
+        "https://github.com/example/llama.cpp (fork of ggml-org/llama.cpp)"
+    );
+    let stock = v["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "llamacpp")
+        .unwrap();
+    assert!(stock["description"].is_null() && stock["source"].is_null());
     let cat: Value = c
         .get(format!("{}/admin/api/catalog", r.url))
         .headers(h.clone())

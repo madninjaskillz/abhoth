@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   cardEnginesEdit, enginesFor, fitSummary, mainFile, modelEngineEdits, modelIdFromRepo, moved, newCardEdits, newModelEdits, newServerEdits, nextCardId, nextStep, pct,
-  placementLine, repoDir, toggled, validModelDir, validateServerId, ownServers, bridgedServers, cardLabel, serverLabel, type HfDetails, type Inventory, type InvEngine, type InvModel,
+  placementLine, repoDir, toggled, validModelDir, validateServerId, ownServers, bridgedServers, cardLabel, serverLabel, engineTitle, aboutEdits, type HfDetails, type Inventory, type InvEngine, type InvModel,
 } from "../src/features/router/forms/inventoryModel.ts";
 
 const engine = (id: string, kinds: InvEngine["kinds"], formats: string[], archs: string[] = [], base?: string): InvEngine => ({
@@ -156,4 +156,18 @@ test("D153: presence and needs lines", async () => {
   const r = { needsMet: { deepthought: { ok: true, missing: [] }, pc: { ok: false, missing: ["qwen-clip"] } } } as unknown as InvModel;
   assert.equal(needsLine(r), "deepthought: ready · pc: missing qwen-clip");
   assert.equal(presenceLine({} as InvModel), "");
+});
+
+test("an engine's name, description and source: titles shown, only changes sent", () => {
+  const named: Inventory = { ...inv, engines: [{ ...inv.engines[0], title: "Llama-Original" }, { ...inv.engines[1], title: "  " }] };
+  assert.equal(engineTitle(named, "llamacpp"), "Llama-Original");
+  assert.equal(engineTitle(named, "llamacpp-fork"), "llamacpp-fork", "a blank title falls back to the id");
+  assert.equal(engineTitle(named, "gone"), "gone");
+  const e = { id: "llamacpp", title: "llama.cpp", description: null, source: "https://github.com/ggml-org/llama.cpp" };
+  assert.deepEqual(aboutEdits(e, { title: "llama.cpp", description: "", source: "https://github.com/ggml-org/llama.cpp" }), [], "nothing changed, nothing sent");
+  assert.deepEqual(aboutEdits(e, { title: " Llama-Original ", description: "Mainline, sm_70.", source: "" }), [
+    { path: ["engines", "llamacpp", "title"], value: "Llama-Original" },
+    { path: ["engines", "llamacpp", "description"], value: "Mainline, sm_70." },
+    { path: ["engines", "llamacpp", "source"], value: null },
+  ]);
 });

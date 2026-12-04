@@ -647,6 +647,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                     "engine", "slots", "model", "build", "options", "env", "mems",
                 ]),
                 omit_build: Some("stock".into()),
+                engine: None,
             },
             defaults: defaults_of("NINFER_DEFAULTS"),
             builds: ninfer_builds,
@@ -768,6 +769,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
             spec_label: SpecLabel {
                 keys: sw(&["engine", "slots", "model", "build", "options"]),
                 omit_build: None,
+                engine: None,
             },
             defaults: defaults_of("LLAMA_DEFAULTS"),
             builds,
@@ -838,7 +840,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
             start_estimate_seconds: est_card("strata"),
             start_order: StartOrder::Sequential,
             share: Some("expert-arena".into()),
-            spec_label: SpecLabel { keys: sw(&["engine", "slots"]), omit_build: None },
+            spec_label: SpecLabel { keys: sw(&["engine", "slots"]), omit_build: None, engine: None },
             idle_probe: Some(IdleProbe { path: "/slots".into(), busy_when: "any(.is_processing)".into() }),
             before_start: vec![
                 Hook {

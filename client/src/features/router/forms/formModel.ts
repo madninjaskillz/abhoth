@@ -272,7 +272,7 @@ export function cardValue(f: CardForm, original: Json | undefined): Obj {
 }
 
 /** What each layout runs on a card ("same" resolved to the card before it in the layout). */
-export interface CardRun { layout: string; title: string; engine: string; profile: string; model: string; lanes: number | null }
+export interface CardRun { layout: string; title: string; engine: string; /** The engine's title, else its id. */ engineTitle: string; profile: string; model: string; lanes: number | null }
 
 export function cardRuns(data: Obj | null, card: string): CardRun[] {
   const layouts = obj(data?.layouts);
@@ -286,7 +286,7 @@ export function cardRuns(data: Obj | null, card: string): CardRun[] {
       if (typeof spec === "object") prev = obj(spec);
       if (cid !== card || !s) continue;
       const lanes = obj(obj(obj(engines[str(s.engine)]).profiles)[str(s.profile)]).lanes;
-      out.push({ layout: lid, title: str(obj(l).title), engine: str(s.engine), profile: str(s.profile), model: str(s.model), lanes: typeof lanes === "number" ? lanes : null });
+      out.push({ layout: lid, title: str(obj(l).title), engine: str(s.engine), engineTitle: str(obj(engines[str(s.engine)]).title).trim() || str(s.engine), profile: str(s.profile), model: str(s.model), lanes: typeof lanes === "number" ? lanes : null });
       s = null;
     }
   }
@@ -299,6 +299,10 @@ export interface ProfileForm { id: string; title: string; lanes: string; ctx: st
 export interface EngineForm {
   id: string;
   title: string;
+  /** Why it is special (shown, never used). */
+  description: string;
+  /** Where it comes from: the upstream and, for a fork, which fork. */
+  source: string;
   driver: string;
   image: string;
   container: string;
@@ -317,6 +321,8 @@ export function engineForm(id: string, e: Json | undefined): EngineForm {
   return {
     id,
     title: str(o.title),
+    description: str(o.description),
+    source: str(o.source),
     driver: str(o.driver) || "docker",
     image: str(o.image),
     container: str(o.container),
@@ -367,6 +373,8 @@ export function validateEngine(f: EngineForm, existing: string[], original: stri
 export function engineValue(f: EngineForm, original: Json | undefined): Obj {
   const o: Obj = { ...obj(original) };
   put(o, "title", f.title.trim() || undefined);
+  put(o, "description", f.description.trim() || undefined);
+  put(o, "source", f.source.trim() || undefined);
   put(o, "driver", f.driver);
   put(o, "image", f.image.trim() || undefined);
   put(o, "container", f.container.trim() || undefined);

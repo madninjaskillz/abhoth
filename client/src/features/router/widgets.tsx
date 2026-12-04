@@ -93,7 +93,7 @@ export function CardTile({ card, actions, compact }: { card: CardView; actions?:
         <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
           <EngineState state={e.state} />
           <span className="truncate font-medium" title={`${e.engine} / ${e.profile} / ${e.model}`}>{e.model}</span>
-          <span className="truncate text-muted-foreground">{e.engine} · {e.profile}</span>
+          <span className="truncate text-muted-foreground" title={e.engine}>{e.title || e.engine} · {e.profile}</span>
           {!compact && e.since > 0 && <span className="text-[11px] text-muted-foreground">· {ago(e.since)}</span>}
         </div>
       ) : (

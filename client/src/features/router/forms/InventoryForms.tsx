@@ -12,7 +12,7 @@ import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui
 import { cn } from "@/lib/utils";
 import { routerApi } from "../routerApi";
 import { obj, type FormEdit, type Obj } from "./formModel";
-import { Check2, Field, FormDialog, Grid, ReviewDialog, Select, Text, errText } from "./formKit";
+import { Check2, Field, FormDialog, Grid, ReviewDialog, Select, Text, area, errText } from "./formKit";
 import { useEditFlow } from "./SetupForms";
 import { PathField } from "./FolderBrowser";
 import { BridgedMachinesPane } from "./BridgedMachines";
@@ -20,7 +20,7 @@ import { CloudPane } from "./CloudForms";
 import {
   KIND_LABELS, cardEnginesEdit, enginesFor, enginesForKind, fitSummary, fmtGib, modelEngineEdits, modelIdFromRepo, moved, newCardEdits, newModelEdits,
   cleanPath, newServerEdits, nextCardId, nextStep, pct, placementLine, repoDir, toggled, validModelDir, validateServerId,
-  newCpuCardEdits, presenceLine, needsLine, ownServers, bridgedServers, cardLabel,
+  newCpuCardEdits, presenceLine, needsLine, ownServers, bridgedServers, cardLabel, engineTitle, aboutEdits,
   type DetectedGpu, type DownloadJob, type HfChoice, type HfDetails, type InvCard, type InvEngine, type InvModel, type InvServer, type Inventory, type ModelKind,
 } from "./inventoryModel";
 
@@ -350,8 +350,10 @@ function EnginesPane({ inv, raw, submit, busy, single, onAddEngine }: { inv: Inv
               <Cpu className="size-4 text-muted-foreground" />
               <span className="text-sm font-medium">{e.title || e.id}</span>
               <span className="font-mono text-[11px] text-muted-foreground">{e.id}</span>
-              {e.caps.base && e.caps.base !== e.id && <Badge variant="outline">like {e.caps.base}</Badge>}
+              {e.caps.base && e.caps.base !== e.id && <Badge variant="outline" title={e.caps.base}>like {engineTitle(inv, e.caps.base)}</Badge>}
             </div>
+            {e.description && <div className="mt-1 line-clamp-2 text-xs text-muted-foreground" data-testid="inv-engine-description">{e.description}</div>}
+            {e.source && <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={e.source} data-testid="inv-engine-source">from {e.source}</div>}
             <div className="mt-1 flex flex-wrap gap-1">
               {e.caps.kinds.map((k) => <Badge key={k} variant="secondary">{KIND_LABELS[k]}</Badge>)}
               {e.caps.formats.map((f) => <Badge key={f} variant="outline">{f}</Badge>)}
@@ -382,6 +384,7 @@ function EngineCapsDialog({ e, inv, busy, onClose, submit, onFork }: { e: InvEng
     probe: o.probe !== false,
   });
   const set = (k: keyof typeof f) => (v: string) => setF({ ...f, [k]: v });
+  const [about, setAbout] = useState({ title: e.title ?? "", description: e.description ?? "", source: e.source ?? "" });
   const save = () => {
     const delta = (x: Record<string, string>) => {
       const out: Record<string, string[]> = {};
@@ -394,11 +397,16 @@ function EngineCapsDialog({ e, inv, busy, onClose, submit, onFork }: { e: InvEng
     caps.remove = delta({ archs: f.remArchs, formats: f.remFormats, quants: f.remQuants });
     caps.probe = f.probe ? undefined : false;
     for (const k of Object.keys(caps)) if (caps[k] === undefined) delete caps[k];
-    submit([{ path: ["engines", e.id, "caps"], value: Object.keys(caps).length ? (caps as FormEdit["value"]) : null }], onClose);
+    submit([...aboutEdits(e, about), { path: ["engines", e.id, "caps"], value: Object.keys(caps).length ? (caps as FormEdit["value"]) : null }], onClose);
   };
   const kinds = inv.catalog.map((k) => k.id);
   return (
-    <FormDialog title={`${e.title || e.id}: what it runs`} description="The effective capabilities and where each comes from. Overrides add or remove on top of the catalog and the probe." onClose={onClose} onSubmit={save} busy={busy} submitLabel="Review overrides" testid="inv-engine-dialog">
+    <FormDialog title={`${e.title || e.id}: what it runs`} description="Where it comes from, why it is special, and the effective capabilities with where each comes from. Overrides add or remove on top of the catalog and the probe." onClose={onClose} onSubmit={save} busy={busy} submitLabel="Review changes" testid="inv-engine-dialog">
+      <div className="space-y-1 rounded-md border p-2 text-xs" data-testid="inv-engine-about">
+        {e.description ? <p className="whitespace-pre-line">{e.description}</p> : <p className="text-muted-foreground">No description yet: say what makes this engine special.</p>}
+        <div><span className="font-medium">From: </span>{e.source ? <SourceText source={e.source} /> : <span className="text-muted-foreground">not said</span>}</div>
+        <div className="text-[11px] text-muted-foreground">Id <span className="font-mono">{e.id}</span> (what cards, models and logs refer to; a rename keeps it)</div>
+      </div>
       <div className="grid gap-2 rounded-md border bg-muted/30 p-2 text-xs sm:grid-cols-2" data-testid="inv-engine-caps">
         <CapRow label="Kinds of model" v={e.caps.kinds.map((k) => KIND_LABELS[k])} />
         <CapRow label="File formats" v={e.caps.formats} none="none of its own (it brings its model)" />
@@ -416,11 +424,21 @@ function EngineCapsDialog({ e, inv, busy, onClose, submit, onFork }: { e: InvEng
         )}
       </div>
       <div className="text-xs"><span className="font-medium">Used by: </span>{e.usedBy.length ? e.usedBy.join(", ") : <span className="text-muted-foreground">no model</span>}</div>
+      <details className="rounded-md border p-2" data-testid="inv-engine-about-edit">
+        <summary className="cursor-pointer text-xs font-medium">Name, description and source</summary>
+        <div className="space-y-3 pt-2">
+          <Field label="Title" hint="The name every page shows"><Text value={about.title} onChange={(v) => setAbout({ ...about, title: v })} placeholder={e.id} testid="inv-engine-title" /></Field>
+          <Field label="Description" hint="What it is and why it is special (what it adds over its upstream, what it is for)">
+            <textarea className={area} value={about.description} onChange={(x) => setAbout({ ...about, description: x.target.value })} data-testid="inv-engine-description-edit" />
+          </Field>
+          <Field label="Source" hint="The upstream project and, for a fork, which fork (a URL, then branch or commit)"><Text value={about.source} onChange={(v) => setAbout({ ...about, source: v })} placeholder="https://github.com/owner/repo" testid="inv-engine-source-edit" /></Field>
+        </div>
+      </details>
       <details className="rounded-md border p-2" open={Object.keys(o).length > 0}>
         <summary className="cursor-pointer text-xs font-medium">Overrides</summary>
         <div className="space-y-3 pt-2">
           <Field label="Works like (inherits)" hint="a catalog kind or another engine: start from its capabilities">
-            <Select value={f.inherits} onChange={set("inherits")} options={[["", "(its own catalog entry)"], ...kinds.map((k) => [k, k] as [string, string]), ...inv.engines.filter((x) => x.id !== e.id).map((x) => [x.id, `engine ${x.id}`] as [string, string])]} testid="inv-caps-inherits" />
+            <Select value={f.inherits} onChange={set("inherits")} options={[["", "(its own catalog entry)"], ...kinds.map((k) => [k, k] as [string, string]), ...inv.engines.filter((x) => x.id !== e.id).map((x) => [x.id, `engine ${x.title || x.id}${x.title && x.title !== x.id ? ` (${x.id})` : ""}`] as [string, string])]} testid="inv-caps-inherits" />
           </Field>
           <Grid>
             <Field label="Also runs architectures"><Text value={f.addArchs} onChange={set("addArchs")} placeholder="qwen3next, gemma4" mono testid="inv-caps-add-archs" /></Field>
@@ -447,28 +465,46 @@ function CapRow({ label, v, none }: { label: string; v: string[]; none?: string 
   );
 }
 
+/** A source line with its URLs as links. */
+function SourceText({ source }: { source: string }) {
+  return (
+    <span data-testid="inv-engine-source-full">
+      {source.split(/(\s+)/).map((w, i) => (/^https?:\/\/\S+$/.test(w) ? <a key={i} href={w} target="_blank" rel="noreferrer" className="text-primary underline">{w}</a> : <span key={i}>{w}</span>))}
+    </span>
+  );
+}
+
 /** A copy of an engine with its own image, inheriting what the original runs. */
 function ForkDialog({ src, raw, inv, busy, onClose, submit }: { src: InvEngine; raw: Obj; inv: Inventory; busy: boolean; onClose: () => void; submit: Submit }) {
   const [id, setId] = useState(`${src.id}-fork`);
   const [title, setTitle] = useState(`${src.title || src.id} (fork)`);
   const [image, setImage] = useState(src.image ?? "");
+  const [description, setDescription] = useState("");
+  const [source, setSource] = useState("");
   const taken = inv.engines.map((e) => e.id);
   const err = !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id) ? "lower-case letters, digits, - and _" : taken.includes(id) ? "an engine has that name" : null;
   const go = () => {
     if (err) return;
     const copy = JSON.parse(JSON.stringify(obj(obj(raw.engines)[src.id]))) as Obj;
     copy.title = title;
+    // A fork comes from somewhere else and is special for its own reasons: never the original's.
+    delete copy.description;
+    delete copy.source;
+    if (description.trim()) copy.description = description.trim();
+    if (source.trim()) copy.source = source.trim();
     if (image) copy.image = image;
     copy.caps = { inherits: src.id };
     if (typeof copy.container === "string") copy.container = (copy.container as string).replace(src.id, id);
     submit([{ path: ["engines", id], value: copy as FormEdit["value"] }], onClose);
   };
   return (
-    <FormDialog title={`Fork ${src.title || src.id}`} description={`A new engine with the same launch settings and its own image. It inherits what ${src.id} runs, so every model ${src.id} can run, it can too, with no model edits. Tick it on the cards that may run it.`} onClose={onClose} onSubmit={go} busy={busy} error={err} testid="inv-fork-dialog">
+    <FormDialog title={`Fork ${src.title || src.id}`} description={`A new engine with the same launch settings and its own image. It inherits what ${src.title || src.id} runs, so every model it can run, the fork can too, with no model edits. Tick it on the cards that may run it.`} onClose={onClose} onSubmit={go} busy={busy} error={err} testid="inv-fork-dialog">
       <Grid>
         <Field label="Name"><Text value={id} onChange={setId} mono testid="inv-fork-id" /></Field>
         <Field label="Title"><Text value={title} onChange={setTitle} /></Field>
         <Field label="Image" wide><Text value={image} onChange={setImage} mono testid="inv-fork-image" /></Field>
+        <Field label="Source" hint="Which fork: a URL, then branch or commit" wide><Text value={source} onChange={setSource} placeholder="https://github.com/you/fork" testid="inv-fork-source" /></Field>
+        <Field label="Description" hint="What the fork adds" wide><Text value={description} onChange={setDescription} testid="inv-fork-description" /></Field>
       </Grid>
     </FormDialog>
   );
