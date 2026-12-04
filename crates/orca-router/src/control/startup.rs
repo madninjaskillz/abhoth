@@ -409,6 +409,8 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
     // What each running card's profile says: its context window and sampling defaults.
     let mut limits: std::collections::HashMap<String, (Option<u64>, IndexMap<String, Value>)> =
         std::collections::HashMap::new();
+    // ...and the effort rules of the model it runs (artifact first, then the engine).
+    let mut efforts: std::collections::HashMap<String, Efforts> = std::collections::HashMap::new();
     for (card, s) in &run.spec {
         let Some(up) = rc.upstreams.get_mut(card) else {
             continue;
@@ -439,6 +441,7 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
                 .unwrap_or_default();
             limits.insert(card.clone(), (r.ctx, sampling));
         }
+        efforts.insert(card.clone(), running_efforts(c, s));
     }
     // Card names follow LiteLLM's: every alias goes to the cards that serve now.
     let serving: Vec<String> = rc
@@ -505,7 +508,46 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
                 d.params.insert(k.clone(), v.clone());
             }
         }
+        // The effort rules of what runs, not the file's (a live-pool name the file wrote for
+        // ninfer clamped Qwen4's "high" to "medium", which its template refuses): where the
+        // serving cards agree; a card whose model and engine say nothing leaves the file's.
+        let ef: Vec<&Efforts> = d.cards.iter().filter_map(|c| efforts.get(c)).collect();
+        if ef.len() == d.cards.len()
+            && let Some(first) = ef.first()
+        {
+            if let Some(l) = &first.0
+                && ef.iter().all(|e| e.0.as_ref() == Some(l))
+            {
+                d.model_info
+                    .insert("effort_levels".into(), Value::from(l.clone()));
+            }
+            if let Some(o) = &first.1
+                && ef.iter().all(|e| e.1.as_ref() == Some(o))
+            {
+                d.model_info
+                    .insert("thinking_off_effort".into(), Value::from(o.clone()));
+            }
+        }
     }
+}
+
+/// (effort_levels, thinking_off) of a running spec: its model's artifact params, else its
+/// engine's.
+type Efforts = (Option<Vec<String>>, Option<String>);
+
+fn running_efforts(c: &ControlConfig, s: &CardSpec) -> Efforts {
+    let ap = c
+        .models
+        .get(&s.model)
+        .and_then(|m| super::caps::artifact_for(c, m, &s.engine))
+        .and_then(|a| a.params.as_ref());
+    let ep = c.engines.get(&s.engine).map(|e| &e.params);
+    (
+        ap.and_then(|p| p.effort_levels.clone())
+            .or_else(|| ep.and_then(|p| p.effort_levels.clone())),
+        ap.and_then(|p| p.thinking_off.clone())
+            .or_else(|| ep.and_then(|p| p.thinking_off.clone())),
+    )
 }
 
 /// `url` with its port replaced by `port` (0 = unchanged).
@@ -1656,6 +1698,88 @@ mod tests {
         running.lock().unwrap().ready = vec!["A".into(), "B".into()];
         st.reapply_overlay();
         assert_eq!(st.snapshot().config.deployments[0].cards, ["A", "B"]);
+    }
+
+    #[test]
+    fn effort_rules_follow_the_running_model() {
+        let mut c = crate::control::validate::tests::sample();
+        let server = c.servers.keys().next().unwrap().clone();
+        let art = c
+            .models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap();
+        art.params = Some(crate::control::schema::RequestParams {
+            effort_levels: Some(["none", "low", "high", "xhigh"].map(String::from).to_vec()),
+            ..Default::default()
+        });
+        let mut rc = RouterConfig::default();
+        for (card, port) in [("A", 8094), ("B", 8096)] {
+            rc.upstreams.insert(
+                card.into(),
+                serde_json::from_value(serde_json::json!({
+                    "url": format!("http://h:{port}"), "engine": "ninfer", "lanes": 4,
+                    "servedId": "m"
+                }))
+                .unwrap(),
+            );
+        }
+        // the file wrote this live-pool name for another engine's levels
+        let mut live = Deployment {
+            name: "live".into(),
+            served_id: "m".into(),
+            cards: vec!["A".into()],
+            ..Deployment::default()
+        };
+        live.model_info.insert(
+            "effort_levels".into(),
+            serde_json::json!(["none", "low", "medium", "xhigh"]),
+        );
+        live.model_info
+            .insert("thinking_off_effort".into(), serde_json::json!("none"));
+        rc.deployments.push(live);
+        let mut spec = Spec::new();
+        spec.insert("A".into(), CardSpec::new("ninfer", "4lane", "dense", 4));
+        spec.insert("B".into(), CardSpec::off());
+        let run = Running {
+            layout: Some("L".into()),
+            spec: spec.clone(),
+            ready: vec!["A".into()],
+            known: true,
+        };
+        let mut rc1 = rc.clone();
+        overlay(&c, &server, &run, &mut rc1);
+        let d = &rc1.deployments[0];
+        assert_eq!(d.effort_levels().unwrap(), ["none", "low", "high", "xhigh"]);
+        // what runs says nothing about thinking off: the file's rule stays
+        assert_eq!(
+            d.model_info["thinking_off_effort"],
+            serde_json::json!("none")
+        );
+        // "high" now passes instead of becoming "medium"
+        let mut body = serde_json::json!({"reasoning_effort": "high"})
+            .as_object()
+            .unwrap()
+            .clone();
+        crate::effort::apply(&mut body, d.effort_levels().as_deref(), None);
+        assert_eq!(body["reasoning_effort"], "high");
+        // a model and engine with no rules leave the file's levels alone
+        c.models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap()
+            .params = None;
+        c.engines.get_mut("ninfer").unwrap().params.effort_levels = None;
+        let mut rc2 = rc.clone();
+        overlay(&c, &server, &run, &mut rc2);
+        assert_eq!(
+            rc2.deployments[0].effort_levels().unwrap(),
+            ["none", "low", "medium", "xhigh"]
+        );
     }
 
     #[test]
