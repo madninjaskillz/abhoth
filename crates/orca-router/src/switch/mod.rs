@@ -182,6 +182,19 @@ pub trait HostOps: Send + Sync {
         card: &str,
         spec: &CardSpec,
     ) -> impl Future<Output = HostResult<Vec<String>>> + Send;
+    /// Copy the files the model keeps in RAM (`stage`, 0.16.81) into the server's RAM stage
+    /// area, evicting idle copies that are not in `keep` when room is short; progress lines
+    /// ("staging … 12.3 of 21.8 GB") go to `progress`. Returns step messages. Default: nothing
+    /// to stage.
+    fn stage_models(
+        &self,
+        _card: &str,
+        _spec: &CardSpec,
+        _keep: &Spec,
+        _progress: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> impl Future<Output = HostResult<Vec<String>>> + Send {
+        async { Ok(Vec::new()) }
+    }
     /// Take the server's host-wide locks (the old watchdog's) for the job.
     fn lock(&self) -> impl Future<Output = HostResult<()>> + Send;
     fn unlock(&self) -> impl Future<Output = ()> + Send;

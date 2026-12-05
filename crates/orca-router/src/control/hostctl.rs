@@ -549,6 +549,11 @@ pub fn commands_for(c: &ControlConfig, server: &str) -> Result<Vec<Cmd>, String>
             add(d.logs(&iref, LOG_LINES).map_err(|x| x.to_string())?);
         }
     }
+    // Keep-in-RAM staging (0.16.81): mount, status, copy, link, fall back, evict; each with
+    // its paths fixed in the text (the stage area and the model's own folder).
+    for cmd in super::stage::commands_for(c, server) {
+        add(cmd);
+    }
     if let Some(s) = c.servers.get(server) {
         for (name, text) in &s.templates {
             add(Cmd::shell(
@@ -679,6 +684,10 @@ pub fn suggested_paths(c: &ControlConfig, server: &str) -> PathRules {
         }
     }
     read.insert("/run".into());
+    // The RAM stage area and the folders staged files come from (a start checks the disk copy).
+    for p in super::stage::read_paths(c, server) {
+        read.insert(p);
+    }
     // The folders of the model files this server's engines load: a start first checks the file
     // is there (`file-exists`), so a strict host must let it read them. Without this a model
     // kept outside the download folder (Qwen4 from the RAM disk /mnt/ramdisk/qwen4) needed a

@@ -15,6 +15,7 @@ import { obj, type FormEdit, type Obj } from "./formModel";
 import { Check2, Field, FormDialog, Grid, ReviewDialog, Select, Text, area, errText } from "./formKit";
 import { useEditFlow } from "./SetupForms";
 import { PathField } from "./FolderBrowser";
+import { stageSummary } from "../stageModel";
 import { BridgedMachinesPane } from "./BridgedMachines";
 import { CloudPane } from "./CloudForms";
 import {
@@ -615,6 +616,7 @@ function ModelEnginesDialog({ m, inv, busy, onClose, submit }: { m: InvModel; in
             {m.files.filter((f) => f.file).map((f) => (
               <Field key={f.key} label={`${f.key}`} hint="the file this engine loads">
                 <PathField server={fileServer} mode="file" value={files[f.key] ?? ""} onChange={(v) => setFiles({ ...files, [f.key]: v })} testid={`inv-model-file-${f.key}`} />
+                {f.stage && <div className="pt-1 text-[11px] text-muted-foreground" data-testid={`inv-model-stage-${f.key}`}><Badge variant="secondary" className="mr-1">RAM</Badge>{stageSummary(f.stage)}</div>}
               </Field>
             ))}
           </div>

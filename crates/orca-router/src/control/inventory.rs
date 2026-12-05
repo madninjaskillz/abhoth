@@ -646,6 +646,7 @@ pub fn view(c: &ControlConfig) -> Value {
                     let d = super::caps::describe(m, a);
                     json!({"key": k, "file": a.file, "servedId": a.served_id, "vramGib": a.vram_gib,
                         "profiles": a.profiles, "defaultProfile": a.default_profile, "restore": a.restore.is_some(),
+                        "stage": a.stage.as_ref().map(|s| json!({"from": s.from, "ram": s.ram, "link": s.link})),
                         "format": d.format, "arch": d.arch, "quant": d.quant})
                 }).collect::<Vec<_>>(),
                 "servers": m.servers, "context": m.context, "sizeGib": m.size_gib, "licence": m.licence,

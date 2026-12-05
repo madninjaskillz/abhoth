@@ -29,6 +29,11 @@ pub struct HostState {
     pub kills: Vec<String>,
     pub clocks: BTreeMap<String, u32>,
     pub restore_fails: bool,
+    /// models kept in RAM: their staging reports these progress lines, then "staged"
+    pub staged: BTreeMap<String, Vec<String>>,
+    /// the `keep` each staging saw (card -> models)
+    pub stage_keep: Vec<Vec<String>>,
+    pub stage_fails: bool,
     pub lock_fails: bool,
     pub precondition: Option<String>,
     pub holds: Vec<u64>,
@@ -96,6 +101,32 @@ impl HostOps for FakeHost {
             return Err(HostError("sha256 mismatch".into()));
         }
         Ok(vec![format!("models: {} present", spec.model)])
+    }
+
+    async fn stage_models(
+        &self,
+        card: &str,
+        spec: &CardSpec,
+        keep: &Spec,
+        progress: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> HostResult<Vec<String>> {
+        self.call(format!("stage {card} {}", spec.model))?;
+        let lines = {
+            let mut s = self.st.lock().unwrap();
+            s.stage_keep
+                .push(keep.values().map(|k| k.model.clone()).collect());
+            if s.stage_fails {
+                return Err(HostError("ssh: connection reset".into()));
+            }
+            s.staged.get(&spec.model).cloned()
+        };
+        let Some(lines) = lines else {
+            return Ok(vec![]);
+        };
+        for l in lines {
+            let _ = progress.send(l);
+        }
+        Ok(vec![format!("RAM stage: copied {}", spec.model)])
     }
 
     async fn lock(&self) -> HostResult<()> {

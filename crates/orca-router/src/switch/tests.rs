@@ -195,6 +195,49 @@ async fn partial_switch_leaves_a_serving_and_chats_only_b() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn files_kept_in_ram_are_staged_before_anything_stops_with_one_progress_line() {
+    let r = rig(spec(ink(), ink()));
+    r.host.st.lock().unwrap().staged.insert(
+        "dense-stock".into(),
+        vec![
+            "staging dense-stock in RAM: x 1.0 of 21.8 GB".into(),
+            "staging dense-stock in RAM: x 11.0 of 21.8 GB".into(),
+            "staging dense-stock in RAM: x 21.8 of 21.8 GB".into(),
+        ],
+    );
+    let j = r.orch.switch(req("dense-b", spec(ink(), dense()))).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
+    let c = r.host.calls();
+    let staged = pos(&c, "stage B dense-stock").expect("staged");
+    assert!(pos(&c, "restore B").unwrap() < staged);
+    assert!(staged < pos(&c, "stop B").unwrap(), "{c:?}");
+    assert!(staged < pos(&c, "start B").unwrap());
+    // what runs (A, B) and the target are never evicted for it
+    let keep = r.host.st.lock().unwrap().stage_keep[0].clone();
+    assert!(
+        keep.contains(&"inkling2-mini".to_string()) && keep.contains(&"dense-stock".to_string()),
+        "{keep:?}"
+    );
+    // the progress lines replace each other: one line, the last one, then the result
+    let st = steps(&j);
+    assert_eq!(st.matches("staging dense-stock").count(), 1, "{st}");
+    assert!(
+        st.contains("21.8 of 21.8 GB") && st.contains("RAM stage: copied dense-stock"),
+        "{st}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stage_that_cannot_reach_the_host_refuses_the_switch_before_anything_stops() {
+    let r = rig(spec(ink(), ink()));
+    r.host.st.lock().unwrap().stage_fails = true;
+    let j = r.orch.switch(req("dense-b", spec(ink(), dense()))).await;
+    assert_eq!(j.state, "refused", "{}", steps(&j));
+    assert!(j.error.unwrap().contains("could not be staged"));
+    assert!(r.host.calls_like("stop").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn models_are_restored_before_anything_stops_and_power_is_held() {
     let r = rig(spec(ink(), ink()));
     let j = r

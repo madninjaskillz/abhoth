@@ -45,6 +45,10 @@ pub struct ExecHost {
     pub telemetry: TelemetryCache,
     /// The layout `router.db` says is active (to adopt unlabelled instances by it).
     pub active: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Keep-in-RAM copies: when each was last used (`ram-stage.json`).
+    pub stage_book: Arc<super::stage::Book>,
+    /// One staging step at a time on this server (a switch's copy, an eviction, the tick).
+    stage_lock: tokio::sync::Mutex<()>,
 }
 
 fn herr(what: &str, e: impl std::fmt::Display) -> HostError {
@@ -74,7 +78,125 @@ impl ExecHost {
             owner: format!("router-{}", std::process::id()),
             telemetry: TelemetryCache::default(),
             active: Arc::new(|| None),
+            stage_book: Arc::new(super::stage::Book::default()),
+            stage_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Copy the files `spec`'s model keeps in RAM (nothing when it keeps none). `keep`: what
+    /// runs and what the switch starts (never evicted). Messages are the job's steps.
+    pub async fn stage(
+        &self,
+        spec: &CardSpec,
+        keep: &[&CardSpec],
+        allow_evict: bool,
+        progress: &(dyn Fn(String) + Send + Sync),
+    ) -> HostResult<Vec<String>> {
+        let c = self.cfg();
+        let Some(plan) =
+            super::stage::plan(&c, &self.server, &spec.model, &spec.engine).map_err(HostError)?
+        else {
+            return Ok(Vec::new());
+        };
+        let keep = super::stage::paths_in_use(
+            &c,
+            &self.server,
+            keep.iter()
+                .chain([&spec])
+                .map(|s| (s.engine.as_str(), s.model.as_str())),
+        );
+        let _one = self.stage_lock.lock().await;
+        super::stage::ensure(
+            self.exec.as_ref(),
+            &c,
+            &self.server,
+            &plan,
+            &keep,
+            &self.stage_book,
+            allow_evict,
+            progress,
+        )
+        .await
+        .map_err(HostError)
+    }
+
+    fn in_use(
+        &self,
+        c: &ControlConfig,
+        running: &crate::switch::Spec,
+    ) -> std::collections::BTreeSet<String> {
+        super::stage::paths_in_use(
+            c,
+            &self.server,
+            running
+                .values()
+                .map(|s| (s.engine.as_str(), s.model.as_str())),
+        )
+    }
+
+    /// RAM pressure: evict idle copies when RAM available is under the floor (reconcile).
+    pub async fn stage_tick(&self, running: &crate::switch::Spec) -> Result<Vec<String>, String> {
+        let c = self.cfg();
+        let keep = self.in_use(&c, running);
+        let Ok(_one) = self.stage_lock.try_lock() else {
+            return Ok(Vec::new()); // a switch is staging: it does its own room-making
+        };
+        super::stage::tick(
+            self.exec.as_ref(),
+            &c,
+            &self.server,
+            &keep,
+            &self.stage_book,
+        )
+        .await
+    }
+
+    /// The admin view of the stage area.
+    pub async fn stage_view(&self, running: &crate::switch::Spec) -> Value {
+        let c = self.cfg();
+        let keep = self.in_use(&c, running);
+        super::stage::view(
+            self.exec.as_ref(),
+            &c,
+            &self.server,
+            &keep,
+            &self.stage_book,
+        )
+        .await
+    }
+
+    /// Stage a model's files now (the admin's "stage now"; also how a model is warmed before
+    /// a switch). Never evicts a copy what runs needs.
+    pub async fn stage_now(
+        &self,
+        model: &str,
+        engine: &str,
+        running: &crate::switch::Spec,
+    ) -> HostResult<Vec<String>> {
+        let spec = CardSpec::new(engine, "", model, 0);
+        let keep: Vec<&CardSpec> = running.values().collect();
+        self.stage(&spec, &keep, true, &|m| tracing::info!("{m}"))
+            .await
+    }
+
+    /// Evict one copy (refused while an engine needs it).
+    pub async fn stage_evict(
+        &self,
+        path: &str,
+        running: &crate::switch::Spec,
+    ) -> Result<String, String> {
+        let c = self.cfg();
+        let keep = self.in_use(&c, running);
+        let _one = self.stage_lock.lock().await;
+        super::stage::evict(
+            self.exec.as_ref(),
+            &c,
+            &self.server,
+            path,
+            &keep,
+            &self.stage_book,
+        )
+        .await
     }
 
     /// Swap in a reloaded config (switches in progress keep the one they started with).
@@ -445,7 +567,16 @@ impl HostOps for ExecHost {
             drivers::for_engine(e)
                 .start(&r)
                 .map_err(|e| format!("card {card}: {e}"))?;
-            if let Some(path) = &r.model_file {
+            // A model kept in RAM: its disk copy must be there (the RAM copy is made later).
+            let staged = super::stage::plan(&c, &self.server, &spec.model, &spec.engine)
+                .map_err(|e| format!("card {card}: {e}"))?;
+            let disk = staged.as_ref().and_then(|p| {
+                r.model_file
+                    .as_deref()
+                    .and_then(|f| f.rsplit_once('/'))
+                    .map(|(_, b)| p.source_of(b))
+            });
+            if let Some(path) = disk.as_ref().or(r.model_file.as_ref()) {
                 let present = self
                     .builtin(
                         "file-exists",
@@ -506,6 +637,20 @@ impl HostOps for ExecHost {
                 spec.model
             )],
         })
+    }
+
+    async fn stage_models(
+        &self,
+        _card: &str,
+        spec: &CardSpec,
+        keep: &crate::switch::Spec,
+        progress: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> HostResult<Vec<String>> {
+        let keep: Vec<&CardSpec> = keep.values().collect();
+        self.stage(spec, &keep, true, &move |m| {
+            let _ = progress.send(m);
+        })
+        .await
     }
 
     async fn lock(&self) -> HostResult<()> {
@@ -585,6 +730,12 @@ impl HostOps for ExecHost {
     }
 
     async fn start(&self, card: &str, spec: &CardSpec) -> HostResult<()> {
+        // Files kept in RAM are staged before the start (the switch did it already with
+        // progress; a rollback's start lands here with nothing to copy, or copies without
+        // evicting anything).
+        for m in self.stage(spec, &[], false, &|_| {}).await? {
+            tracing::info!("{card}: {m}");
+        }
         let c = self.cfg();
         let cmds = resolve::start_commands(&c, card, &Self::schema_spec(spec))
             .map_err(|e| herr(card, e))?;
@@ -800,6 +951,9 @@ pub fn for_server(
         scrubber,
     );
     host.active = active;
+    host.stage_book = Arc::new(super::stage::Book::open(Some(
+        state_dir.join("ram-stage.json"),
+    )));
     let host = Arc::new(host);
     let wake = Arc::new(super::hostd::WakeByCard {
         hostd: hostd.clone(),
@@ -833,6 +987,15 @@ impl HostOps for Arc<ExecHost> {
     }
     async fn restore_models(&self, card: &str, spec: &CardSpec) -> HostResult<Vec<String>> {
         (**self).restore_models(card, spec).await
+    }
+    async fn stage_models(
+        &self,
+        card: &str,
+        spec: &CardSpec,
+        keep: &crate::switch::Spec,
+        progress: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> HostResult<Vec<String>> {
+        (**self).stage_models(card, spec, keep, progress).await
     }
     async fn lock(&self) -> HostResult<()> {
         (**self).lock().await

@@ -332,6 +332,86 @@ fn servers(c: &ControlConfig, v: &mut Vec<Issue>) {
         for (i, h) in s.ready.iter().enumerate() {
             hook(c, &format!("{p}.ready.{i}"), h, Some(s), None, v);
         }
+        if let Some(rs) = &s.ram_stage {
+            let path = rs.path.trim_end_matches('/');
+            if !path.starts_with('/') || !super::stage::plain(path) || path.matches('/').count() < 2
+            {
+                v.push(Issue::err(
+                    format!("{p}.ram_stage.path"),
+                    "the RAM stage area must be an absolute folder of plain characters, at least two levels deep (/mnt/ramdisk)",
+                ));
+            }
+            if rs.size_gib == 0 {
+                v.push(Issue::err(
+                    format!("{p}.ram_stage.size_gib"),
+                    "give the tmpfs a size in GiB",
+                ));
+            }
+            if rs.copy_streams == 0 || rs.copy_streams > 16 {
+                v.push(Issue::warn(
+                    format!("{p}.ram_stage.copy_streams"),
+                    "between 1 and 16 (used clamped)",
+                ));
+            }
+        }
+    }
+}
+
+/// `stage` on an artifact (0.16.81): the server has a RAM stage area, the file sits in a folder
+/// directly inside it, and the engine's container can follow the links to `from`.
+fn stage(
+    c: &ControlConfig,
+    mid: &str,
+    m: &Model,
+    eid: &str,
+    e: &Engine,
+    p: &str,
+    v: &mut Vec<Issue>,
+) {
+    let servers: Vec<&String> = c
+        .servers
+        .keys()
+        .filter(|s| m.on_server(s))
+        .filter(|s| {
+            e.port
+                .cards()
+                .into_iter()
+                .any(|card| c.cards.get(card).is_some_and(|cd| &cd.server == *s))
+        })
+        .collect();
+    for s in servers {
+        match super::stage::plan(c, s, mid, eid) {
+            Err(msg) => v.push(Issue::err(format!("{p}.stage"), msg)),
+            Ok(Some(plan)) => {
+                if plan.links.is_empty() && plan.optional.is_empty() {
+                    continue;
+                }
+                // `-v X:X[:ro]` with `from` under X: the links resolve in the container
+                let mounted = e.run.as_ref().is_some_and(|r| {
+                    r.docker.iter().any(|w| {
+                        let mut it = w.split(':');
+                        let (Some(h), Some(ct)) = (it.next(), it.next()) else {
+                            return false;
+                        };
+                        h == ct
+                            && (plan.from == h.trim_end_matches('/')
+                                || plan
+                                    .from
+                                    .starts_with(&format!("{}/", h.trim_end_matches('/'))))
+                    })
+                });
+                if !mounted && e.driver == DriverKind::Docker {
+                    v.push(Issue::warn(
+                        format!("{p}.stage.from"),
+                        format!(
+                            "the files not kept in RAM are symlinks to {}: mount it (or a folder above it) in the engine's container at the same path (`-v {}:{}:ro`)",
+                            plan.from, plan.from, plan.from
+                        ),
+                    ));
+                }
+            }
+            Ok(None) => {}
+        }
     }
 }
 
@@ -736,6 +816,9 @@ fn models(c: &ControlConfig, v: &mut Vec<Issue>) {
                 ));
                 continue;
             };
+            if a.stage.is_some() {
+                stage(c, mid, m, eid, e, &p, v);
+            }
             for prof in &a.profiles {
                 if !e.profiles.contains_key(prof) {
                     v.push(Issue::err(

@@ -403,6 +403,14 @@ ready   = [ { builtin = "docker-up" }, { builtin = "mounted", path = "/mnt/.ix-a
 ready_timeout_seconds = 1500
 post_check = { route = "qwen3.8-27b-coder", max_tokens = 64 }   # gateway_test, after reconcile and switches
 
+# Keep-in-RAM staging (0.16.81, 4.12): a tmpfs the router mounts and fills with the files an
+# artifact's `stage` names, before their engine starts. Older routers refuse the table.
+[servers.deepthought.ram_stage]
+path         = "/mnt/ramdisk"   # mounted (or resized) as a tmpfs of size_gib
+size_gib     = 32               # the cap: a copy that would pass it evicts idle copies first
+min_free_gib = 16               # never leave less RAM available than this (default 16)
+copy_streams = 4                # parallel read streams per copy (default 4; 1-16)
+
 [servers.deepthought.templates]          # server-level named templates
 midclt-apps-settled = '''midclt call app.query '[]' '{"select":["name","state"]}' | grep -vq DEPLOYING'''
 
@@ -584,6 +592,12 @@ served_id = "inkling-2-mini"
 vram_gib  = 17.0
 options   = { mmproj = "mmproj-F16.gguf", spec-type = false, temp = 1.0, top-p = 1.0, top-k = 0, min-p = 0.0 }
 profiles  = ["llamacpp-inkling-4x32k", "llamacpp-inkling-2x128k"]
+
+[models.qwen4-35b-a3b.artifacts.llamacpp]                    # keep-in-RAM (0.16.81, 4.12)
+file      = "/mnt/ramdisk/qwen4/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf"   # where it loads
+stage     = { from = "/mnt/Archive/models/qwen4-35b-a3b",                    # where it lives
+              ram  = ["Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"] }      # copied to RAM
+options   = { mmproj = "mmproj-F16.gguf" }   # shard 1 and the mmproj: symlinks to `from`
 
 [models.dense-pi-abl-v3fork]
 title = "Dense Qwen3.8-27B, pi-adapted, abliterated (v3 file for 'merged')"
@@ -1199,6 +1213,56 @@ effects = [ { info = true } ]
 # key = { scopes = ["chat", "use_reserved", "lease", "switch"], layouts = ["merged-inkling-x2", "flash-x2"] }
 ```
 
+### 4.12 Files kept in RAM (0.16.81)
+
+Some models read a large table on every token: Qwen4-35B-A3B's per-layer n-gram embedding
+(PLE, 21.8 GB in GGUF shard 2) ran at about 9 tok/s by mmap from ZFS and over 80 tok/s from
+RAM. `stage` on an artifact keeps such files in a tmpfs the router manages.
+
+**Config.** `[servers.X.ram_stage]` (`path`, `size_gib`, `min_free_gib` = 16, `copy_streams` =
+4) is the area. On the artifact, `file` is where the engine loads it: a folder directly inside
+the area (`/mnt/ramdisk/qwen4/…-00001-of-00002.gguf`). `stage = { from, ram, link }`: `from` is
+the folder on disk the files live in; `ram` names the files copied into RAM (`["*"]`: the whole
+set); the rest of the set is symlinked to `from`. The set is the artifact file's split-GGUF
+shards (`-0000N-of-0000M`), its `mmproj` option (or, for a vision model, the engine's default
+mmproj when `from` has it) and `link`. The engine's container must see `from` at the same path
+(`-v /mnt/Archive/models:/mnt/Archive/models:ro`), or the links do not resolve; validation warns.
+Routers before 0.16.81 refuse both (`deny_unknown_fields`): put them in only after the 0.16.81
+image runs, and take them out before rolling back.
+
+**Before a start** (switch step 3, before anything stops, while what runs keeps serving):
+
+1. `stage-status`; if the area is not a tmpfs of `size_gib`, `stage-mount` mounts or resizes it.
+2. Room: what the missing copies need must fit under the cap, and leave `min_free_gib` of RAM
+   available. If not, idle copies are evicted, least recently used first; a copy that a running
+   engine or the switch's target needs is never evicted.
+3. `stage-copy` per missing file: `copy_streams` `dd` streams read the source into
+   `<name>.part`, `sha256sum` checks it against a `SHA256SUMS` beside the source (when there is
+   one), then it is renamed into place and a marker `.<name>.abhoth` records the hash, the size
+   and whether it was checked. A file already there at the right size without a marker is
+   hashed and adopted instead of copied. The job shows one progress line that updates:
+   `staging qwen4-35b-a3b in RAM: …gguf 12.3 of 21.8 GB`.
+4. `stage-link`: the other files of the set, as symlinks.
+
+Only then does the engine start, so a start after a reboot (the tmpfs is empty) always waits
+for the copy instead of reading from disk. A copy that cannot be made (no room, a hash
+mismatch, a read error) leaves a symlink to the disk copy (`stage-fallback`), the engine starts
+slowly, and the job says so. A start outside a switch (a rollback) checks the files the same
+way but never evicts. Preconditions check the disk copy (`from`), not the RAM one.
+
+**Afterwards** copies stay after a switch away, for the next start. Each reconcile tick (60 s):
+copies in RAM without a marker are checked against `SHA256SUMS` and adopted in place
+(`stage-adopt` never deletes: the copy may be mapped by a running engine), and when RAM
+available falls under `min_free_gib`, idle copies are evicted, least recently used first. When
+each copy was last used is kept in `<state_dir>/ram-stage.json`.
+
+**Admin.** `GET /admin/api/stage` (the area: mounted, size, used, RAM available; per copy its
+model, size, state `in-ram` / `copying` / `on-disk` / `unchecked` / `missing`, SHA-256, checked,
+last used, in use; other files in the area as "not managed"), `POST /admin/api/stage/evict
+{path}` (refused while in use; audited) and `POST /admin/api/stage/now {model, engine}` (stage
+before a switch; audited). The Inference page shows the area under each server, with an evict
+button; the model page shows the `stage` setting.
+
 ## 5. Engine lifecycle and layout switches
 
 ### 5.1 The state machine
@@ -1275,7 +1339,7 @@ a crash can resume or roll back (5.6).
 |---|---|---|---|
 | 1 | Plan and preconditions | as 5.3, plus per-engine checks: build present, image present, model files present or restorable, templates render | refused (nothing touched) |
 | 2 | Guards | `switch` blockers; on-demand switches re-evaluate here with fresh data | refused |
-| 3 | Prepare | restore model files from the archive (sha256 checked), write secret files; nothing is stopped yet | refused |
+| 3 | Prepare | restore model files from the archive (sha256 checked), write secret files; stage files kept in RAM (4.12: copy, SHA-256 check, links; the job shows "staging … x of y GB"); nothing is stopped yet | refused (host unreachable); a copy that fails runs the engine from disk |
 | 4 | Withdraw slots | all cards moving: freeze claims (`switching`); some: remove the moving cards' slots, others keep serving | undo, refused |
 | 5 | Lease check | after 1.5 s: any lease (or orphan) on a moving card refuses | undo, refused |
 | 6 | Drain | moving cards leave every route at once; in-flight requests finish (up to `drain_timeout`); new requests for routes with other targets go there, the rest wait in admission up to `queue_seconds` | undo, refused (unless `force_drain`) |
@@ -1399,6 +1463,12 @@ router container ──SSH (ed25519, pinned host key)──▶ gpu-host sshd
   engines load, and where a symlink there points when the exporting machine can see it
   (0.16.80): a model outside the download folder, such as Qwen4 on the RAM disk
   `/mnt/ramdisk/qwen4`, needs no hand-added rule that the next export would drop.
+- **Stage commands** (0.16.81, 4.12): `stage-mount:<server>` (root: mount or resize the tmpfs),
+  `stage-status:<server>` (not root: RAM available, the area's files and markers, the sizes of
+  every configured source), and per staged file `stage-copy`, `stage-adopt`, `stage-fallback`,
+  `stage-evict` (root), plus `stage-link` per artifact (root). Each text carries its paths
+  (the area, the artifact's folder in it, its `from` folder), so the export pins them and no
+  command can touch anything else. The export's read paths gain the area and every `from`.
 - **Builtins** in hostctl cover what is awkward in bash and safety-critical: `flock` (hold
   named locks for a job's lifetime), `gpu-free-wait`, `numa-room`, `json-set`, `restore-file`
   (copy from the archive manifest with sha256 check and rate log), `oom-kills`, `proc-scan`

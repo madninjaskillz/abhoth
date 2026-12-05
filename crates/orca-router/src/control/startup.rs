@@ -1593,14 +1593,31 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         st.clone(),
     );
 
+    // Keep-in-RAM staging (0.16.81): the admin pages' view and evict button.
+    {
+        let running = running.clone();
+        super::stage::install(super::stage::Admin {
+            host: host.clone(),
+            running: Arc::new(move || {
+                running
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .spec
+                    .clone()
+            }),
+        });
+    }
+
     // Reconcile: wait for the host, then every interval (adopt; ensure only in act mode).
     {
-        let (c, server, host, store, exec) = (
+        let (c, server, host, store, exec, orch, running) = (
             c.clone(),
             server.clone(),
             host.clone(),
             store.clone(),
             exec.clone(),
+            orch.clone(),
+            running.clone(),
         );
         let ensure = OrchEnsure {
             c: c.clone(),
@@ -1632,6 +1649,21 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
                     }
                     Ok(_) => {}
                     Err(e) => tracing::warn!("reconcile {server}: {e}"),
+                }
+                // RAM pressure on the stage area: evict idle copies (never during a switch).
+                if !orch.busy() {
+                    let spec = running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .spec
+                        .clone();
+                    match host.stage_tick(&spec).await {
+                        Ok(done) if !done.is_empty() => {
+                            tracing::warn!("RAM stage {server}: {}", done.join("; "))
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("RAM stage {server}: {e}"),
+                    }
                 }
                 tokio::time::sleep(every).await;
             }

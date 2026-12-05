@@ -15,6 +15,7 @@ import { RouterSetupForms } from "./forms/SetupForms";
 import { InventoryForms } from "./forms/InventoryForms";
 import { EngineStore } from "./forms/EngineStore";
 import { CardTile, GuardChips, JobStateBadge, JobSteps, LayoutList, PlanView, SwitchProgress } from "./widgets";
+import { RamStagePanel } from "./RamStagePanel";
 
 const ConfigEditor = lazy(() => import("./ConfigEditor"));
 
@@ -109,6 +110,7 @@ export function RouterOverviewPane() {
                 />
               ))}
             </div>
+            <RamStagePanel server={srv.id} busy={!!state.job} />
             <h4 className="pt-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Layouts</h4>
             <LayoutList layouts={state.layouts.filter((l) => l.server === srv.id)} onPick={setPlanFor} disabled={!!state.job} />
           </section>

@@ -62,6 +62,13 @@ vram_gib = 6.0
   that kind). Unset keeps the old rule: language models on any engine with a port for the card.
 - **Artifacts stay** as the per-engine launch settings (file, VRAM, profiles, options, restore).
   An artifact may also say `format`, `arch`, `quant` when its file name does not.
+- **Keep in RAM** (0.16.81, ROUTER-CONFIG.md 4.12): `stage = { from = "/disk/folder", ram =
+  ["…-00002-of-00002.gguf"] }` on an artifact whose `file` sits in a folder of the server's
+  `[servers.X.ram_stage]` tmpfs. The router copies the `ram` files there (SHA-256 checked) and
+  links the rest of the set before the engine starts, keeps them after a switch away, and evicts
+  the least recently used idle copies when room or RAM runs short. The model page shows the
+  setting; the Inference page lists the copies with an evict button. Older routers refuse
+  `stage` and `ram_stage`.
 - New validation: `model_dir` must be absolute with no `..` (error); card `engines` keys must be
   kinds (error), unknown engines in them, `prefer`, `allow`, `deny` are warnings; a primary that
   cannot run the model is a warning; an artifact for an unknown engine is now a warning (was an

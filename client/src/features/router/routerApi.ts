@@ -13,6 +13,7 @@ import type { CardOption, CatalogKind, DetectedCpu, DetectedGpu, DirListing, Dow
 import type {
   Approvals, Draft, DraftSource, FitAnswer, InstalledPkg, PackageDetail, PackageSummary, Report, StoreInfo, StoreJob, TestRun,
 } from "./forms/engineStoreModel";
+import type { StageServerView } from "./stageModel";
 
 /** Where the admin API is and how calls authenticate. */
 export interface RouterTransport {
@@ -103,6 +104,9 @@ const R = () => transport.base;
 
 export const routerApi = {
   state: () => call<StateView>("GET", `${R()}/state`),
+  /** 0.16.81: files kept in RAM on each server, and the evict button. */
+  stage: () => call<{ servers: StageServerView[] }>("GET", `${R()}/stage`),
+  stageEvict: (path: string) => call<{ ok: boolean; message: string }>("POST", `${R()}/stage/evict`, { path }),
   config: () => call<ConfigDoc>("GET", `${R()}/config`),
   check: (text: string) => call<CheckResult>("POST", `${R()}/config/check`, { text }),
   save: (text: string, rev: string, reason: string) => call<CheckResult>("PUT", `${R()}/config`, { text, reason }, { "If-Match": `"${rev}"` }),

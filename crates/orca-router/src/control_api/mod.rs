@@ -226,6 +226,7 @@ fn admin_only_read(sub: &str) -> bool {
         || first == "catalog"
         || first == "engine-store"
         || first == "standing"
+        || first == "stage"
         || (first == "calendar" && sub != "calendar/now")
 }
 
@@ -535,6 +536,46 @@ pub async fn handle(
                 None => err(503, "the inventory needs the router started with --control"),
             }
         }
+        // 0.16.81: files kept in RAM (the stage area of the switching server).
+        (Method::GET, ["stage"]) => match crate::control::stage::installed() {
+            Some(a) => {
+                let spec = (a.running)();
+                let v = a.host.stage_view(&spec).await;
+                ok(&json!({"servers": [v]}))
+            }
+            None => ok(&json!({"servers": []})),
+        },
+        (Method::POST, ["stage", "now"]) => match crate::control::stage::installed() {
+            Some(a) => {
+                let (model, engine) = (s(&body, "model"), s(&body, "engine"));
+                let spec = (a.running)();
+                let t0 = std::time::Instant::now();
+                match a.host.stage_now(&model, &engine, &spec).await {
+                    Ok(msgs) => {
+                        b.record(&who, "stage.now", &model, "", "", "", &msgs.join("; "));
+                        ok(
+                            &json!({"ok": true, "messages": msgs, "seconds": t0.elapsed().as_secs_f64()}),
+                        )
+                    }
+                    Err(e) => err(502, &e.0),
+                }
+            }
+            None => err(503, "staging needs the router started with --control"),
+        },
+        (Method::POST, ["stage", "evict"]) => match crate::control::stage::installed() {
+            Some(a) => {
+                let path = s(&body, "path");
+                let spec = (a.running)();
+                match a.host.stage_evict(&path, &spec).await {
+                    Ok(m) => {
+                        b.record(&who, "stage.evict", &path, "", "", "", &m);
+                        ok(&json!({"ok": true, "message": m}))
+                    }
+                    Err(m) => err(409, &m),
+                }
+            }
+            None => err(503, "staging needs the router started with --control"),
+        },
         // D153 phase 5: the standing engines' state.
         (Method::GET, ["standing"]) => {
             (StatusCode::OK, axum::Json(crate::control::standing::view())).into_response()

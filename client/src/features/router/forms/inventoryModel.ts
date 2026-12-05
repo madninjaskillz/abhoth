@@ -115,7 +115,7 @@ export interface InvModel {
   quant?: string | null;
   order: string[];
   supported: EngineMatch[];
-  files: { key: string; file?: string | null; servedId?: string | null; vramGib?: number | null; format?: string | null; arch?: string | null; quant?: string | null; restore: boolean }[];
+  files: { key: string; file?: string | null; servedId?: string | null; vramGib?: number | null; format?: string | null; arch?: string | null; quant?: string | null; restore: boolean; stage?: { from: string; ram: string[]; link?: string[] } | null }[];
   servers?: string[] | null;
   context?: number | null;
   sizeGib?: number | null;

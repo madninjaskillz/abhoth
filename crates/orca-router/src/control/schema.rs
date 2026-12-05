@@ -333,10 +333,39 @@ pub struct Server {
     /// besides `model_dir`, `comfy_root` and the `engine_state` var.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub docker_mount_roots: Vec<String>,
+    /// The RAM stage area (0.16.81): a tmpfs the router mounts and fills with the model files
+    /// marked `stage` (keep in RAM) before it starts their engine. Older routers refuse it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_stage: Option<RamStage>,
     /// `bridge:<id>` for a server a bridge describes (the overlay sets it; never read from or
     /// written to `router.toml`).
     #[serde(skip)]
     pub origin: Option<String>,
+}
+
+/// `[servers.X.ram_stage]`: where files kept in RAM go (ROUTER-CONFIG.md 4.12).
+///
+/// `path = "/mnt/ramdisk"`, `size_gib = 23`, `min_free_gib = 16`. The router mounts a tmpfs of
+/// `size_gib` there (or resizes the one there), copies staged files in, and evicts the least
+/// recently used ones no running engine needs when a new copy would not fit under the cap, or
+/// would leave less than `min_free_gib` of RAM available.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RamStage {
+    pub path: String,
+    pub size_gib: u64,
+    #[serde(default = "d_min_free_gib")]
+    pub min_free_gib: u64,
+    /// Parallel read streams per copy (a pool of spinning disks reads faster with several).
+    #[serde(default = "d_copy_streams")]
+    pub copy_streams: u32,
+}
+
+fn d_min_free_gib() -> u64 {
+    16
+}
+fn d_copy_streams() -> u32 {
+    4
 }
 
 fn d_ready_timeout() -> u64 {
@@ -1504,6 +1533,28 @@ pub struct Artifact {
     pub arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
+    /// Keep files of this artifact in RAM (0.16.81; older routers refuse it): `file` is where
+    /// the engine loads it, a folder inside the server's `ram_stage` area; `stage.from` is the
+    /// folder on disk the files really live in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+}
+
+/// `stage = { from = "/mnt/Archive/models/qwen4", ram = ["…-00002-of-00002.gguf"] }`.
+///
+/// Before the engine starts, the files named in `ram` are copied from `from` into the folder of
+/// `file` (in the RAM stage area), SHA-256 checked against a `SHA256SUMS` beside them when there
+/// is one; the other files of the set (the shards of a split GGUF, the mmproj, `link`) are
+/// symlinked to `from`, so the engine finds them together. `ram = ["*"]` copies the whole set.
+/// The engine must see `from` at the same path (mount it at its own path) for the links.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    pub from: String,
+    pub ram: Vec<String>,
+    /// More files to link from `from` (besides the shards and the mmproj).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub link: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

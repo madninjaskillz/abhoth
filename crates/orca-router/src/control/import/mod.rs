@@ -969,6 +969,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                             format: None,
                             arch: None,
                             quant: None,
+                            stage: None,
                         },
                     );
                 }

@@ -40,14 +40,34 @@ struct Run<'a> {
     job: JobRecord,
     t0: Instant,
     sink: &'a dyn JobSink,
+    /// The last step is a progress line the next one replaces.
+    progress_open: bool,
 }
 
 impl Run<'_> {
     fn step(&mut self, msg: impl Into<String>) {
+        self.progress_open = false;
         let t = (self.t0.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         let msg = msg.into();
         tracing::info!(job = %self.job.id, "[{t:7.1}s] {msg}");
         self.job.steps.push(Step { t, msg });
+        self.sink.save(&self.job);
+    }
+
+    /// A progress line ("staging … 12.3 of 21.8 GB"): replaces the previous progress line
+    /// rather than adding one every few seconds.
+    fn progress(&mut self, msg: String) {
+        let t = self.secs();
+        match self.job.steps.last_mut() {
+            Some(last) if self.progress_open => {
+                last.t = t;
+                last.msg = msg;
+            }
+            _ => {
+                self.job.steps.push(Step { t, msg });
+                self.progress_open = true;
+            }
+        }
         self.sink.save(&self.job);
     }
 
@@ -137,6 +157,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             job: JobRecord::new(&req.layout, &req.requested_by, &req.reason),
             t0: Instant::now(),
             sink: self.jobs.as_ref(),
+            progress_open: false,
         };
         r.sink.save(&r.job);
         match self.run(&mut r, &req).await {
@@ -204,6 +225,36 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             if let Some(t) = req.target.get(c).filter(|t| !t.is_off()) {
                 let msgs = self.host.restore_models(c, t).await.map_err(|e| {
                     Fail::Refused(format!("card {c}: model files could not be restored: {e}"))
+                })?;
+                for m in msgs {
+                    r.step(m);
+                }
+            }
+        }
+        // 3b. files kept in RAM (0.16.81): copied (and checked) before anything stops, so
+        // the engine starts only once they are there; what runs keeps serving meanwhile.
+        let mut keep = prev.clone();
+        for (c, t) in &req.target {
+            keep.insert(format!("{c} (target)"), t.clone());
+        }
+        for c in &moving {
+            if let Some(t) = req.target.get(c).filter(|t| !t.is_off()) {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let fut = self.host.stage_models(c, t, &keep, tx);
+                tokio::pin!(fut);
+                let res = loop {
+                    tokio::select! {
+                        res = &mut fut => break res,
+                        Some(m) = rx.recv() => r.progress(m),
+                    }
+                };
+                while let Ok(m) = rx.try_recv() {
+                    r.progress(m);
+                }
+                let msgs = res.map_err(|e| {
+                    Fail::Refused(format!(
+                        "card {c}: files kept in RAM could not be staged: {e}"
+                    ))
                 })?;
                 for m in msgs {
                     r.step(m);
