@@ -2643,6 +2643,75 @@ async fn parent_cancellation_is_reported_as_cancelled_not_timeout() {
     assert_eq!(c.error().as_deref(), Some("Agent was cancelled."));
 }
 
+/// The Lead's turn stopped while its spawn_agents call ran: the turn's future (and with it the
+/// agents' runs) is dropped. The agents end as cancelled instead of staying "running".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_lead_turn_ends_its_agents_as_cancelled() {
+    let client = FuncClient::new(|_, _, _| {
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            Ok(text("never"))
+        })
+    });
+    let o = native(client, None);
+    let o1 = o.clone();
+    let lead_turn = tokio::spawn(async move {
+        o1.spawn_parallel(&specs(&["task 1", "task 2"]), 0, &none())
+            .await
+    });
+    wait_until(|| o.get_running_agents().len() == 2).await;
+    let agents = o.get_all_agents();
+
+    lead_turn.abort();
+    let _ = lead_turn.await;
+
+    // Shown as cancelled at once; the rest of the finish (slot, event) follows on the runtime.
+    assert!(o.get_running_agents().is_empty());
+    wait_until(|| agents.iter().all(|a| a.completed_at().is_some())).await;
+    for a in &agents {
+        assert_eq!(a.status(), AgentStatus::Cancelled);
+        assert_eq!(a.error().as_deref(), Some("Agent was cancelled."));
+        assert!(a.completed_at().is_some());
+        assert!(!o.cancel_agent(&a.id), "nothing left to cancel");
+    }
+}
+
+/// Stopping the Lead cancels the agents it started (their runs see it, wherever they run); an
+/// agent the user started runs on, and can be stopped alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_the_lead_cancels_its_agents_not_the_users() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let a = asked.clone();
+    let client = FuncClient::new(move |_, _, _| {
+        a.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            Ok(text("never"))
+        })
+    });
+    let o = native(client, None);
+    let o1 = o.clone();
+    // Detached, as the Pi profile's helpers run: only the token can stop it.
+    let lead_agent = tokio::spawn(async move { o1.spawn_agent("lead's task", "general").await });
+    let users = o.start_background_agent("user's task", "general", None);
+    // Both in their first model call (so both runs are under way).
+    wait_until(|| asked.load(Ordering::SeqCst) == 2).await;
+
+    assert_eq!(o.cancel_lead_agents(), 1);
+    let c = lead_agent.await.unwrap();
+    assert_eq!(c.status(), AgentStatus::Cancelled);
+    assert!(users.is_active(), "the user's agent runs on");
+
+    assert!(o.cancel_agent(&users.id));
+    wait_until(|| !users.is_active()).await;
+    assert_eq!(users.status(), AgentStatus::Cancelled);
+    assert_eq!(
+        users.error().as_deref(),
+        Some("Agent was cancelled by the user.")
+    );
+    assert_eq!(o.cancel_lead_agents(), 0);
+}
+
 /// The requests a client saw, in order.
 type Requests = Arc<Mutex<Vec<Vec<ChatMessage>>>>;
 

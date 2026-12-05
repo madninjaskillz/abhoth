@@ -42,9 +42,17 @@ pub const MAX_PROMPT_CHARS: usize = 200_000;
 /// with Yes / Yes to all / No; the agent loop waits for the answer.
 pub struct PermissionBroker {
     bus: Arc<LiveEventBus>,
-    pending: Mutex<BTreeMap<String, (LivePermission, std::sync::mpsc::Sender<PermissionDecision>)>>,
+    pending: Mutex<BTreeMap<String, PendingPermission>>,
     next: Mutex<u32>,
 }
+
+/// A request waiting for the browser: what it shows, where the answer goes, and the sub-agent
+/// that asked (`None`: the Lead).
+type PendingPermission = (
+    LivePermission,
+    std::sync::mpsc::Sender<PermissionDecision>,
+    Option<String>,
+);
 
 impl PermissionBroker {
     pub fn new(bus: Arc<LiveEventBus>) -> Self {
@@ -60,12 +68,17 @@ impl PermissionBroker {
             .lock()
             .unwrap()
             .values()
-            .map(|(p, _)| p.clone())
+            .map(|(p, _, _)| p.clone())
             .collect()
     }
 
     /// Ask the browser and wait for the answer (blocking: called from the agent loop's thread).
     pub fn request(&self, tool: &str, risk: &str) -> PermissionDecision {
+        self.request_for(tool, risk, None)
+    }
+
+    /// [`Self::request`] for sub-agent `agent` (its id), so stopping that agent denies it.
+    pub fn request_for(&self, tool: &str, risk: &str, agent: Option<String>) -> PermissionDecision {
         let id = {
             let mut n = self.next.lock().unwrap();
             *n += 1;
@@ -80,7 +93,7 @@ impl PermissionBroker {
         self.pending
             .lock()
             .unwrap()
-            .insert(id.clone(), (request.clone(), tx));
+            .insert(id.clone(), (request.clone(), tx, agent));
         self.bus.publish(
             types::PERMISSION,
             serde_json::to_value(&request).unwrap_or_default(),
@@ -92,7 +105,7 @@ impl PermissionBroker {
 
     /// Answer a request: "yes", "all" or "no". False when the id isn't pending.
     pub fn resolve(&self, id: &str, decision: &str) -> bool {
-        let Some((_, tx)) = self.pending.lock().unwrap().remove(id) else {
+        let Some((_, tx, _)) = self.pending.lock().unwrap().remove(id) else {
             return false;
         };
         let d = match decision.trim().to_lowercase().as_str() {
@@ -115,6 +128,21 @@ impl PermissionBroker {
         true
     }
 
+    /// Deny what sub-agent `agent` is waiting for (it was stopped from its tab). The wait
+    /// blocks the thread the Lead's turn runs on, so the agent can't see its cancellation
+    /// until the request is answered.
+    pub fn deny_agent(&self, agent: &str) -> usize {
+        let ids: Vec<String> = self
+            .pending
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, (_, _, a))| a.as_deref() == Some(agent))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.iter().filter(|id| self.resolve(id, "no")).count()
+    }
+
     /// Deny everything still waiting (cancel, or the web UI stopped).
     pub fn deny_all(&self) {
         let ids: Vec<String> = self.pending.lock().unwrap().keys().cloned().collect();
@@ -128,7 +156,9 @@ struct BrowserPrompter(Arc<PermissionBroker>);
 
 impl PermissionPrompter for BrowserPrompter {
     fn prompt(&mut self, tool_name: &str, risk: &str) -> PermissionDecision {
-        self.0.request(tool_name, risk)
+        let agent =
+            orca_core::orchestration::AgentOrchestrator::current_agent().map(|a| a.id.clone());
+        self.0.request_for(tool_name, risk, agent)
     }
 }
 
@@ -1144,6 +1174,13 @@ impl LiveSession for AgentLiveSession {
         let tx = self.shared.cancel.lock().unwrap().take();
         match tx {
             Some(tx) => {
+                // The agents the Lead started stop with it (their runs end with its turn).
+                if let Some(a) = &self.agents {
+                    let n = a.cancel_lead_agents();
+                    if n > 0 {
+                        tracing::info!("Stopping the Lead's turn cancelled {n} agent(s)");
+                    }
+                }
                 // A turn waiting for an approval is blocked in it: deny, then stop the turn.
                 self.shared.permissions.deny_all();
                 if let Some(q) = &self.shared.questions {
@@ -1371,7 +1408,14 @@ impl LiveSession for AgentLiveSession {
 
     async fn cancel_agent(&self, agent_id: &str) -> bool {
         match &self.agents {
-            Some(a) => a.cancel(agent_id).await,
+            Some(a) => {
+                let cancelled = a.cancel(agent_id).await;
+                // An agent waiting for an approval is blocked in it: deny, so it sees the stop.
+                if cancelled {
+                    self.shared.permissions.deny_agent(agent_id);
+                }
+                cancelled
+            }
             None => false,
         }
     }
@@ -1573,6 +1617,24 @@ mod tests {
         assert_eq!(t[0].kind, "user");
         assert_eq!(t[2].args.as_deref(), Some("{\"path\":\"a\"}"));
         assert!(t[2].is_error);
+    }
+
+    #[test]
+    fn stopping_an_agent_denies_only_its_approvals() {
+        let broker = Arc::new(PermissionBroker::new(Arc::new(LiveEventBus::new())));
+        let (b1, b2) = (broker.clone(), broker.clone());
+        let a =
+            std::thread::spawn(move || b1.request_for("bash", "Dangerous", Some("agent-a".into())));
+        let lead = std::thread::spawn(move || b2.request("write", "Moderate"));
+        while broker.pending().len() < 2 {
+            std::thread::yield_now();
+        }
+        assert_eq!(broker.deny_agent("agent-b"), 0);
+        assert_eq!(broker.deny_agent("agent-a"), 1);
+        assert_eq!(a.join().unwrap(), PermissionDecision::Denied);
+        assert_eq!(broker.pending().len(), 1, "the Lead's request still waits");
+        broker.deny_all();
+        assert_eq!(lead.join().unwrap(), PermissionDecision::Denied);
     }
 
     #[test]

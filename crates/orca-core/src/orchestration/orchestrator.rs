@@ -728,6 +728,19 @@ impl AgentOrchestrator {
         }
     }
 
+    /// The Lead's turn was stopped: cancel every running agent it started (spawn tools,
+    /// workflows and commands). Agents the user started (/agent) or continued from their tab
+    /// run on. Returns how many were cancelled.
+    pub fn cancel_lead_agents(&self) -> usize {
+        self.get_all_agents()
+            .into_iter()
+            .filter(|c| {
+                c.is_active() && c.origin != AgentOrigin::User && !c.state().resumed_by_user
+            })
+            .filter(|c| c.cancel())
+            .count()
+    }
+
     /// Find an agent by number ("2", "#2"), id / id prefix (3+ chars) or letter ("A", "Agent A").
     pub fn find_agent(&self, id_or_number: &str) -> Option<Arc<AgentContext>> {
         if id_or_number.trim().is_empty() {
@@ -1243,6 +1256,14 @@ impl AgentOrchestrator {
             s.completed_at = None;
             s.time_limit_seconds = None;
         }
+        // Dropped before it finishes (the Lead's turn stopped while this agent ran inside one of
+        // its tool calls, or its task aborted): end it as cancelled rather than leave it running.
+        let mut guard = DroppedRunGuard {
+            me: Some(self.clone()),
+            context: context.clone(),
+            type_def: type_def.clone(),
+            agent_ct: agent_ct.clone(),
+        };
         tracing::info!(
             "{} {} sub-agent #{} {} (depth {depth}): {}",
             if resume_message.is_none() {
@@ -1312,6 +1333,7 @@ impl AgentOrchestrator {
                 }
                 Some(None) => {}
                 None => {
+                    guard.disarm();
                     self.finish_run(
                         context,
                         type_def,
@@ -1349,6 +1371,7 @@ impl AgentOrchestrator {
             _ = agent_ct.cancelled() => RunEnd::Cancelled(ct.is_cancelled()),
             _ = tokio::time::sleep(Duration::from_secs(timeout_seconds.max(0) as u64)) => RunEnd::TimedOut(timeout_seconds),
         };
+        guard.disarm();
         self.finish_run(context, type_def, end, &client, &agent_ct)
             .await;
     }
@@ -1405,7 +1428,7 @@ impl AgentOrchestrator {
                 let mut s = context.state();
                 s.status = AgentStatus::Cancelled;
                 s.error = Some(if by_parent {
-                    "Agent was cancelled.".into()
+                    CANCELLED_BY_PARENT.into()
                 } else {
                     "Agent was cancelled by the user.".into()
                 });
@@ -2510,6 +2533,69 @@ impl AgentOrchestrator {
         }
     }
 }
+
+/// Ends an agent whose run was dropped before it finished: its token is cancelled, it shows as
+/// cancelled at once, and the rest of [`AgentOrchestrator::finish_run`] (its slot released, the
+/// completion event) runs on the runtime. Without it the agent stayed "running" for good and
+/// kept its slot, and stopping it from its tab did nothing.
+struct DroppedRunGuard {
+    me: Option<Arc<AgentOrchestrator>>,
+    context: Arc<AgentContext>,
+    type_def: AgentTypeDefinition,
+    agent_ct: CancelToken,
+}
+
+impl DroppedRunGuard {
+    fn disarm(&mut self) {
+        self.me = None;
+    }
+}
+
+impl Drop for DroppedRunGuard {
+    fn drop(&mut self) {
+        let Some(me) = self.me.take() else { return };
+        self.agent_ct.cancel();
+        {
+            let mut s = self.context.state();
+            s.status = AgentStatus::Cancelled;
+            s.error = Some(CANCELLED_BY_PARENT.into());
+        }
+        tracing::info!(
+            "Sub-agent #{} was dropped while running (its caller stopped): cancelled",
+            self.context.number
+        );
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let context = self.context.clone();
+                let type_def = self.type_def.clone();
+                let agent_ct = self.agent_ct.clone();
+                handle.spawn(async move {
+                    let client = me.client_for_type(&type_def);
+                    me.finish_run(
+                        &context,
+                        &type_def,
+                        RunEnd::Cancelled(true),
+                        &client,
+                        &agent_ct,
+                    )
+                    .await;
+                });
+            }
+            Err(_) => {
+                let mut s = self.context.state();
+                s.completed_at = Some(SystemTime::now());
+                s.cancellation = None;
+                s.current_activity = None;
+                s.slot = None;
+                drop(s);
+                self.context.notify_finished();
+            }
+        }
+    }
+}
+
+/// The error of an agent stopped because its caller (the Lead's turn) was.
+const CANCELLED_BY_PARENT: &str = "Agent was cancelled.";
 
 enum RunEnd {
     Done,

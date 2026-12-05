@@ -63,6 +63,8 @@ pub struct WebAgentHost {
     orchestrator: Arc<AgentOrchestrator>,
     config: OrcaConfig,
     in_turn: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The session's manager: stopping the Lead also stops its background hand-offs.
+    manager: Option<Arc<AgentManager>>,
 }
 
 impl WebAgentHost {
@@ -76,7 +78,14 @@ impl WebAgentHost {
             orchestrator,
             config,
             in_turn,
+            manager: None,
         }
+    }
+
+    /// The session's manager (its background hand-offs stop with the Lead).
+    pub fn with_manager(mut self, manager: Arc<AgentManager>) -> Self {
+        self.manager = Some(manager);
+        self
     }
 
     /// Publish on `bus`: the agent bars whenever an agent changes (`OnAgentEvent` +
@@ -333,6 +342,13 @@ impl orca_webui::live::AgentHost for WebAgentHost {
         match self.by_id(agent_id) {
             Some(a) => self.orchestrator.cancel_agent(&a.id),
             None => false,
+        }
+    }
+
+    fn cancel_lead_agents(&self) -> usize {
+        match &self.manager {
+            Some(m) => m.cancel_lead_work(),
+            None => self.orchestrator.cancel_lead_agents(),
         }
     }
 }

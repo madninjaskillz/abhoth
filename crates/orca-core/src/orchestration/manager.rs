@@ -362,6 +362,13 @@ impl AgentManager {
         ))
     }
 
+    /// The Lead's turn was stopped: its background hand-offs (those not started yet too) and
+    /// every running agent it started are cancelled. Returns how many running agents were.
+    pub fn cancel_lead_work(&self) -> usize {
+        self.cancel_background();
+        self.orchestrator.cancel_lead_agents()
+    }
+
     /// Cancel the background helpers.
     pub fn cancel_background(&self) {
         let mut ct = self.background_ct.lock().unwrap_or_else(|e| e.into_inner());

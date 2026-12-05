@@ -111,6 +111,10 @@ pub trait AgentHost: Send + Sync {
     async fn transcript(&self, agent_id: &str) -> Option<LiveAgentTranscript>;
     async fn send_message(&self, agent_id: &str, text: &str) -> LiveAgentMessageResult;
     async fn cancel(&self, agent_id: &str) -> bool;
+    /// The Lead's turn was stopped: cancel the agents it started. Returns how many were running.
+    fn cancel_lead_agents(&self) -> usize {
+        0
+    }
 }
 
 /// `ILiveSession`. Every method with a C# default has the same default here.

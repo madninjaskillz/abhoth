@@ -232,11 +232,14 @@ fn start_live(
     ) {
         Ok(manager) => {
             let b = bus.clone();
-            let host = Arc::new(crate::agent_host::WebAgentHost::new(
-                manager.orchestrator().clone(),
-                session.config.clone(),
-                Arc::new(move || b.in_turn()),
-            ));
+            let host = Arc::new(
+                crate::agent_host::WebAgentHost::new(
+                    manager.orchestrator().clone(),
+                    session.config.clone(),
+                    Arc::new(move || b.in_turn()),
+                )
+                .with_manager(manager.clone()),
+            );
             web_host = Some(host.clone());
             Some(host)
         }

@@ -585,8 +585,10 @@ async fn run_in_dependency_order(
             outcome
         }));
     }
+    // The tasks end with this call: a stopped turn drops it, and its agents must stop too.
+    let mut handles = AbortOnDrop(handles);
     let mut outcomes = Vec::new();
-    for (h, t) in handles.into_iter().zip(tasks) {
+    for (h, t) in handles.0.iter_mut().zip(tasks) {
         outcomes.push(h.await.unwrap_or_else(|e| PiSubagentOutcome {
             agent: t.agent.clone(),
             succeeded: false,
@@ -594,6 +596,18 @@ async fn run_in_dependency_order(
         }));
     }
     outcomes
+}
+
+/// Aborts the tasks it holds when dropped (an aborted task drops its agent's run, which ends
+/// that agent as cancelled).
+struct AbortOnDrop<T>(Vec<tokio::task::JoinHandle<T>>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            h.abort();
+        }
+    }
 }
 
 async fn run_chain(
