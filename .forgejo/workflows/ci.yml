@@ -1,0 +1,307 @@
+# CI of the abhoth repo, on the home Forgejo (http://192.168.1.52:3300/madninjaskillz/abhoth).
+# The cross-check against the C# reference is not here (it needs the openorca repo; see README,
+# "Tests and the cross-check"). The old GitHub workflows stay in .github/workflows for rollback;
+# Forgejo ignores them because this directory exists, and GitHub Actions is disabled on the
+# GitHub mirror.
+#
+# Every job runs on the dedicated Forgejo runners on deepthought (stack
+# /opt/stacks/abhoth-forgejo-runner, runners abhoth-fj-1..3, label `abhoth` only; host mode, so
+# no `container:`/`services:`). Their image adds Wine, the docker CLI (host daemon socket) and
+# the Android SDK to the old GitHub runner image (deploy/ci-runner). See /root/SETUP-NOTES.md
+# on deepthought, "abhoth on Forgejo".
+# - rust-linux: fmt, clippy (with and without the desktop feature) and the tests.
+# - rust-windows: the Windows tests, cross-compiled with cargo-xwin and run under Wine.
+# - client: the React client.
+# - image: the deploy image builds and starts healthy (host docker daemon).
+# - package: the Windows exes (cargo-xwin), the Linux build and the Velopack packages; on a tag
+#   the GitHub Release (the Velopack update feed) via the GH_RELEASE_TOKEN secret.
+# macOS is not tested any more (dropped with the move to Forgejo).
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['abhoth-v*']
+    # The website (site/) has its own workflow, site.yml.
+    paths-ignore: ['site/**', '.forgejo/workflows/site.yml', '.github/**']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['site/**', '.forgejo/workflows/site.yml', '.github/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Debug info off: keeps the runner caches small. Incremental builds are useless on CI.
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Format, clippy (with and without the desktop feature) and the whole test suite, with the
+  # desktop feature on so its unit tests run too (D114).
+  rust-linux:
+    runs-on: abhoth
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Toolchain
+        run: rustup show active-toolchain
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (desktop)
+        run: cargo clippy --workspace --all-targets --locked --features orca-cli/desktop -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked --no-fail-fast --features orca-cli/desktop
+
+      - name: Clippy and tests (router, Claude engine)
+        run: |
+          cargo clippy -p orca-router --all-targets --locked --features claude-engine -- -D warnings
+          cargo test -p orca-router --locked --no-fail-fast --features claude-engine
+
+  # Windows: the tests (desktop feature included), cross-compiled for x86_64-pc-windows-msvc
+  # with cargo-xwin and run under Wine (CARGO_TARGET_..._RUNNER=wine). Clippy for Windows is
+  # package's. WINEPREFIX lives in the runner's cache (made once, ~20 s).
+  rust-windows:
+    runs-on: abhoth
+    timeout-minutes: 75
+    env:
+      WIN: x86_64-pc-windows-msvc
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: wine
+      WINEDEBUG: "-all"
+      WINEDLLOVERRIDES: "mscoree,mshtml="
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Wine
+        run: |
+          export WINEPREFIX="${RUNNER_CACHE:?}/wine"
+          echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
+          wine --version
+          [ -f "$WINEPREFIX/system.reg" ] || wineboot --init
+          wineserver -w
+
+      # Tests that cannot pass under Wine are skipped here ONLY (they still run on Linux, and
+      # on real Windows by hand): .forgejo/wine-skip.txt, one test path per line with the reason.
+      # `--exact` is not used, so each line also matches longer names; keep them specific.
+      - name: Test (under Wine)
+        run: |
+          skips=()
+          while read -r t _; do
+            [[ -z "$t" || "$t" == \#* ]] && continue
+            skips+=(--skip "$t")
+          done < .forgejo/wine-skip.txt
+          echo "Skipped under Wine: $(( ${#skips[@]} / 2 )) test name(s) (.forgejo/wine-skip.txt)"
+          cargo xwin test --target "$WIN" --workspace --locked --no-fail-fast --features orca-cli/desktop \
+            -- "${skips[@]}"
+
+      - name: Stop Wine
+        if: always()
+        run: wineserver -k || true
+
+  # The React client: typecheck, tests, and the checked-in dist and dist-router must match a
+  # fresh build (the binaries embed client/dist; the router embeds client/dist-router, D151).
+  # Node comes from the runner image.
+  client:
+    runs-on: abhoth
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v6
+      - run: node --version
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: dist is up to date
+        run: |
+          git diff --exit-code --stat -- dist dist-router
+          test -z "$(git status --porcelain --untracked-files=all -- dist dist-router)"
+
+  # The single image (root Dockerfile, D148): builds, and the container starts healthy with
+  # the web UI on; a router with a bad config is restarted with backoff while the web UI keeps
+  # running (self-healing parts). Built on deepthought's own Docker daemon (the runner mounts
+  # its socket), so the image tag and container names are per run and everything is removed at
+  # the end. The containers stay on Docker's default bridge (not the host network, where ports
+  # could clash with the box's own services) and are probed from inside (docker exec curl):
+  # the runner container cannot reach their loopback. Not pushed anywhere.
+  image:
+    if: github.event_name != 'pull_request'
+    runs-on: abhoth
+    timeout-minutes: 90
+    env:
+      TAG: abhoth-ci:run-${{ github.run_id }}
+      C1: abhoth-ci-${{ github.run_id }}-a
+      C2: abhoth-ci-${{ github.run_id }}-b
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: docker build -t "$TAG" .
+      - name: The binary's parts
+        run: |
+          docker run --rm --entrypoint /app/abhoth "$TAG" --version
+          docker run --rm --entrypoint /app/abhoth "$TAG" router --help >/dev/null
+          docker run --rm --entrypoint /app/abhoth "$TAG" supervisor 2>&1 | grep -q usage
+          # The components' names (docs/NAMES.md) next to the old ones.
+          docker run --rm --entrypoint /app/abhoth "$TAG" sothoth --help >/dev/null
+          docker run --rm --entrypoint /app/abhoth "$TAG" migo --help >/dev/null
+          docker run --rm --entrypoint /app/abhoth "$TAG" nodens 2>&1 | grep -q usage
+      - name: Starts healthy (web UI)
+        run: |
+          mkdir -p data && chown 568:568 data
+          docker run -d --name "$C1" --read-only --tmpfs /tmp \
+            -e PORT=18093 -v "$PWD/data:/data" "$TAG"
+          for i in $(seq 1 60); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' "$C1")
+            [ "$s" = healthy ] && break
+            sleep 5
+          done
+          docker logs "$C1" 2>&1 | tail -20
+          [ "$(docker inspect -f '{{.State.Health.Status}}' "$C1")" = healthy ]
+          docker exec "$C1" curl -fsS http://127.0.0.1:18093/api/auth/state
+          docker stop -t 15 "$C1"
+          [ "$(docker inspect -f '{{.State.ExitCode}}' "$C1")" = 0 ]
+      - name: A failed part is restarted and the web UI keeps running
+        run: |
+          docker rm -f "$C1"
+          docker run -d --name "$C2" --read-only --tmpfs /tmp \
+            -e PORT=18094 -e ROUTER_ARGS="--config /data/router/missing.json --port 18010" \
+            -v "$PWD/data:/data" "$TAG"
+          for i in $(seq 1 30); do
+            docker logs "$C2" 2>&1 | grep -q 'restarting the router (restart 2)' && break
+            sleep 2
+          done
+          docker logs "$C2" 2>&1 | tail -5
+          docker logs "$C2" 2>&1 | grep -q 'restarting the router (restart 2)'
+          [ "$(docker inspect -f '{{.State.Running}}' "$C2")" = true ]
+          docker exec "$C2" curl -fsS http://127.0.0.1:18094/api/auth/state
+          docker stop -t 15 "$C2"
+      - name: Clean up
+        if: always()
+        run: |
+          docker rm -f "$C1" "$C2" 2>/dev/null || true
+          docker rmi "$TAG" 2>/dev/null || true
+          rm -rf data
+
+  # The Windows exes cross-compiled on Linux (cargo-xwin, x86_64-pc-windows-msvc), clippy for
+  # the Windows target, the Linux release build, and Velopack packages of both: a Windows
+  # Setup.exe and a Linux AppImage. Kept on deepthought ($CI_ROOT/builds, the last five); on a
+  # tag, the GitHub Release (github.com/madninjaskillz/abhoth, the apps' update feed) made with
+  # the GH_RELEASE_TOKEN secret. Only after the tests pass.
+  package:
+    needs: [rust-linux, rust-windows, client]
+    runs-on: abhoth
+    timeout-minutes: 60
+    env:
+      WIN: x86_64-pc-windows-msvc
+      REPO_URL: https://github.com/madninjaskillz/abhoth
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Version
+        id: version
+        run: |
+          base=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "orca-cli") | .version')
+          if [[ "$GITHUB_REF" == refs/tags/abhoth-v* ]]; then
+            version="${GITHUB_REF#refs/tags/abhoth-v}"
+            [ "$version" = "$base" ] || { echo "::error::tag $version but Cargo.toml says $base"; exit 1; }
+          else
+            version="$base-ci.$GITHUB_RUN_NUMBER"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version"
+
+      - name: Clippy (Windows target)
+        run: cargo xwin clippy --target "$WIN" --workspace --all-targets --locked --features orca-cli/desktop -- -D warnings
+
+      # The runner's RUSTFLAGS remaps the CI paths (runner compose.yaml). cc-rs maps them for
+      # gcc on Linux but not for clang-cl, so the C sources (aws-lc-sys) kept their registry
+      # paths in the exes: the same prefixes as clang-cl file-prefix-maps.
+      - name: Build abhoth.exe and abhoth-desktop.exe (cross-compiled)
+        run: |
+          export CFLAGS="${RUSTFLAGS//--remap-path-prefix=//clang:-ffile-prefix-map=}"
+          cargo xwin build --release --locked --target "$WIN" -p orca-cli --features desktop --bins
+
+      - name: Build abhoth and abhoth-desktop (Linux)
+        run: cargo build --release --locked -p orca-cli --features desktop --bins
+
+      - name: Velopack packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/pkg"; rm -rf "$out"; mkdir -p "$out/win" "$out/linux" "$out/dist"
+          # A release carries a delta from the previous one: vpk makes it when the previous
+          # full package is in its output folder (the repo is public: no token needed to read).
+          if [[ "$GITHUB_REF" == refs/tags/abhoth-v* ]]; then
+            for ch in win linux; do
+              vpk download github --repoUrl "$REPO_URL" --channel "$ch" \
+                --outputDir "$out/vpk-$ch" || echo "No previous $ch release to delta against."
+            done
+          fi
+          rel="$CARGO_TARGET_DIR/$WIN/release"
+          cp "$rel/abhoth.exe" "$rel/abhoth-desktop.exe" "$out/win/"
+          cp "$CARGO_TARGET_DIR/release/abhoth" "$CARGO_TARGET_DIR/release/abhoth-desktop" "$out/linux/"
+          file "$out/win/"*.exe "$out/linux/"*
+
+          vpk '[win]' pack --packId Abhoth --packVersion "$VERSION" --packTitle Abhoth \
+            --packAuthors Abhoth --runtime win-x64 --channel win --shortcuts StartMenuRoot \
+            --packDir "$out/win" --mainExe abhoth-desktop.exe \
+            --icon assets/abhoth/icons/abhoth.ico --outputDir "$out/vpk-win"
+          # Uncompressed squashfs (see .github/workflows/ci.yml for why), stripped binaries.
+          strip "$out/linux/abhoth" "$out/linux/abhoth-desktop"
+          sq="$RUNNER_TEMP/mksquashfs-raw"; mkdir -p "$sq"
+          printf '#!/bin/sh\nexec %s "$@" -noI -noD -noF -noX\n' "$(command -v mksquashfs)" > "$sq/mksquashfs"
+          chmod +x "$sq/mksquashfs"
+          PATH="$sq:$PATH" vpk '[linux]' pack --packId Abhoth --packVersion "$VERSION" --packTitle Abhoth \
+            --packAuthors Abhoth --runtime linux-x64 --channel linux \
+            --packDir "$out/linux" --mainExe abhoth-desktop \
+            --icon assets/abhoth/icons/abhoth-256.png --outputDir "$out/vpk-linux"
+          ls -la "$out/vpk-win" "$out/vpk-linux"
+
+          setup=$(ls "$out"/vpk-win/*Setup.exe | head -1)
+          appimage=$(ls "$out"/vpk-linux/*.AppImage | head -1)
+          cp "$setup" "$out/dist/abhoth-$VERSION-win-x64-setup.exe"
+          cp "$appimage" "$out/dist/abhoth-$VERSION-linux-x64.AppImage"
+          (cd "$out/win" && zip -q -9 "$out/dist/abhoth-$VERSION-win-x64.zip" abhoth.exe abhoth-desktop.exe)
+          (cd "$out/dist" && sha256sum * > SHA256SUMS)
+          cat "$out/dist/SHA256SUMS"
+          ls -la "$out/dist"
+
+          # A copy on deepthought ($CI_ROOT/builds), the last five kept.
+          keep="$CI_ROOT/builds"; mkdir -p "$keep"
+          cp -r "$out/dist" "$keep/fj-$GITHUB_RUN_NUMBER-${GITHUB_SHA::8}"
+          ls -1dt "$keep"/*/ | tail -n +6 | xargs -r rm -rf
+
+      # The Velopack feed (releases.<channel>.json, full and delta .nupkg, Setup, Portable) is
+      # what installed apps update from (D136); then the renamed downloads and SHA256SUMS.
+      # The tag reaches GitHub through the push mirror (sync on push) long before this step.
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/abhoth-v')
+        env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::secret GH_RELEASE_TOKEN is not set: cannot publish the GitHub Release"; exit 1; }
+          for i in $(seq 1 30); do
+            gh api "repos/madninjaskillz/abhoth/git/ref/tags/$GITHUB_REF_NAME" >/dev/null 2>&1 && break
+            echo "waiting for the tag to reach GitHub through the mirror ($i)"; sleep 20
+          done
+          for ch in win linux; do
+            vpk upload github --repoUrl "$REPO_URL" --token "$GH_TOKEN" --channel "$ch" \
+              --tag "$GITHUB_REF_NAME" --releaseName "Abhoth $VERSION" --publish --merge \
+              --outputDir "$RUNNER_TEMP/pkg/vpk-$ch"
+          done
+          gh release upload "$GITHUB_REF_NAME" -R madninjaskillz/abhoth "$RUNNER_TEMP"/pkg/dist/* --clobber
+          gh release view "$GITHUB_REF_NAME" -R madninjaskillz/abhoth --json assets --jq '.assets[].name'

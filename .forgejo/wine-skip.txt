@@ -1,0 +1,3 @@
+# Windows tests skipped ONLY under Wine (.forgejo/workflows/ci.yml, rust-windows).
+# One test path per line (a substring filter passed as `--skip`), then the reason after it.
+# They still run on Linux where they apply, and on a real Windows machine by hand.
