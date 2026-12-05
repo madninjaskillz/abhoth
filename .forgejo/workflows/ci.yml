@@ -74,14 +74,16 @@ jobs:
           cargo test -p orca-router --locked --no-fail-fast --features claude-engine
 
   # Windows: the tests (desktop feature included), cross-compiled for x86_64-pc-windows-msvc
-  # with cargo-xwin and run under Wine (CARGO_TARGET_..._RUNNER=wine). Clippy for Windows is
-  # package's. WINEPREFIX lives in the runner's cache (made once, ~20 s).
+  # with cargo-xwin and run under Wine (CARGO_TARGET_..._RUNNER = .forgejo/wine-test.sh: wine
+  # with a hard per-binary time limit, then the prefix's leftovers killed). Clippy for Windows
+  # is package's. WINEPREFIX lives in the runner's cache (made once, ~20 s).
   rust-windows:
     runs-on: abhoth
     timeout-minutes: 75
     env:
       WIN: x86_64-pc-windows-msvc
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER: wine
+      # Seconds one test binary may run under Wine before it is killed (fails the job).
+      WINE_TEST_TIMEOUT: "600"
       WINEDEBUG: "-all"
       WINEDLLOVERRIDES: "mscoree,mshtml="
       # Git for Windows (PortableGit in the runner image) for the tests that run git.
@@ -93,6 +95,7 @@ jobs:
         run: |
           export WINEPREFIX="${RUNNER_CACHE:?}/wine"
           echo "WINEPREFIX=$WINEPREFIX" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=$GITHUB_WORKSPACE/.forgejo/wine-test.sh" >> "$GITHUB_ENV"
           wine --version
           [ -f "$WINEPREFIX/system.reg" ] || wineboot --init
           wineserver -w
@@ -108,6 +111,7 @@ jobs:
       # on real Windows by hand): .forgejo/wine-skip.txt, one test path per line with the reason.
       # `--exact` is not used, so each line also matches longer names; keep them specific.
       - name: Test (under Wine)
+        timeout-minutes: 45
         run: |
           skips=()
           while read -r t _; do

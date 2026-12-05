@@ -6,3 +6,12 @@ media::tests::the_wyoming_port_never_dials_itself    Wine's Winsock reports the 
 media::tests::the_wyoming_port_passes_through_and_fails_over    same Winsock difference: the failover error text differs under Wine
 manager_start_stop_tail_and_new_lines    Wine's ping.exe ignores -t and exits at once, so the "long-running" process is already gone
 the_terminal_echoes_a_command_and_refuses_cross_origin    Wine's ConPTY does not echo the command through the pseudo-console the way Windows does
+hostui_switches_to_the_bridge_and_runs_a_turn    the bridge child (abhoth.exe) is not stopped under Wine: the test fails and the orphan held the job for 25 min
+bash_runs_in_bash_and_reports_exit_codes    Git Bash (MSYS2/Cygwin runtime) under Wine prints "Cygwin WARNING: Couldn't compute FAST_CWD pointer" into every output
+bash_passes_quotes_backslashes_and_unicode_through    same Git Bash under Wine warning in the output
+bash_tail_truncates_and_saves_full_output    same Git Bash under Wine warning in the output
+bash_timeout_and_invalid_timeout    same Git Bash under Wine warning in the output
+bash_kill_by_name_still_runs_but_warns    same Git Bash under Wine warning in the output (orca-tools-pi pi_jobs)
+bash_timeout_above_the_maximum_runs_at_the_cap    same Git Bash under Wine warning in the output
+bash_default_timeout_kills_the_command_and_keeps_its_output    same Git Bash under Wine warning in the output
+wait_until_returns_the_matched_line_and_only_new_lines_count_next_time    same Git Bash under Wine warning in the job output
