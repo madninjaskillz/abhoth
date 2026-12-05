@@ -1,0 +1,74 @@
+# The website: builds site/ (no dependencies, `node site/build.mjs`) and publishes the output
+# to the `gh-pages` branch (an orphan branch holding only the built site, force-pushed each
+# time). The Forgejo push mirror carries that branch to github.com/madninjaskillz/abhoth, and
+# GitHub Pages serves it "from a branch" (gh-pages, /), at https://madninjaskillz.github.io/abhoth/
+# (no GitHub Actions involved).
+#
+# - On pushes to main that touch site/ (or this file), and on workflow_dispatch from main.
+#   A dispatch from another branch only builds and checks, unless `branch` names a target.
+# - Base path: without site/public/CNAME the site is built for https://madninjaskillz.github.io/abhoth/.
+#   For a custom domain, add site/public/CNAME holding the domain (e.g. abhoth.co.uk): the build
+#   then uses "/" and https://<domain> for links, and the CNAME file lands in gh-pages, which is
+#   what GitHub Pages reads. Set the same domain in GitHub Settings > Pages and add the DNS records.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', '.forgejo/workflows/site.yml']
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Publish to this branch (default: gh-pages from main, nothing elsewhere)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+# GitHub's default shell when none is given is `bash -e {0}` (no pipefail); Forgejo's runner
+# adds `-o pipefail`, which breaks `cmd | grep -q` checks. Keep GitHub's behaviour.
+defaults:
+  run:
+    shell: bash -e {0}
+
+jobs:
+  build:
+    runs-on: abhoth
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build the site
+        run: node --version && node site/build.mjs
+
+      - name: Check the output
+        run: |
+          test -f site/dist/index.html
+          test -f site/dist/404.html
+          test -f site/dist/sitemap.xml
+          test -f site/dist/robots.txt
+          # Nothing private in the published files.
+          if grep -rIlE '192\.168\.[0-9]|[A-Z]:.Users.[A-Za-z]' site/dist; then
+            echo "private path or address in site/dist" >&2; exit 1
+          fi
+
+      - name: Publish to the Pages branch
+        env:
+          TARGET: ${{ inputs.branch || (github.ref == 'refs/heads/main' && 'gh-pages') || '' }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TARGET" ]; then echo "Not main and no branch given: built and checked only."; exit 0; fi
+          case "$TARGET" in main|release-*|feature/*|design/*|router/*) echo "::error::refusing to publish to $TARGET"; exit 1;; esac
+          cd site/dist
+          touch .nojekyll   # served as-is, no Jekyll processing on GitHub
+          git init -q -b "$TARGET"
+          git config user.name "abhoth-ci"
+          git config user.email "abhoth-ci@noreply.invalid"
+          git add -A
+          git commit -q -m "Website from ${GITHUB_SHA::8} ($GITHUB_REF_NAME)"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            push --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$TARGET"
+          echo "Published $(git rev-parse --short HEAD) to $TARGET"
