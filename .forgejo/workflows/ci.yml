@@ -10,7 +10,7 @@
 # the Android SDK to the old GitHub runner image (deploy/ci-runner). See /root/SETUP-NOTES.md
 # on deepthought, "abhoth on Forgejo".
 # - rust-linux: fmt, clippy (with and without the desktop feature) and the tests.
-# - rust-windows: the Windows tests, cross-compiled with cargo-xwin and run under Wine.
+# - rust-windows: the Windows tests under Wine -- DISABLED 2026-12-05 (see the job).
 # - client: the React client.
 # - image: the deploy image builds and starts healthy (host docker daemon).
 # - package: the Windows exes (cargo-xwin), the Linux build and the Velopack packages; on a tag
@@ -77,7 +77,13 @@ jobs:
   # with cargo-xwin and run under Wine (CARGO_TARGET_..._RUNNER = .forgejo/wine-test.sh: wine
   # with a hard per-binary time limit, then the prefix's leftovers killed). Clippy for Windows
   # is package's. WINEPREFIX lives in the runner's cache (made once, ~20 s).
+  #
+  # Windows tests under Wine disabled 2026-12-05 (user decision) -- e2e hostui bridge test hangs
+  # under Wine; re-enable later by removing `if: false` here and adding rust-windows back to
+  # package's `needs`. The job itself was made to pass (run 97: 3099 passed, 13 Wine-only skips
+  # in .forgejo/wine-skip.txt, per-binary time limit in .forgejo/wine-test.sh).
   rust-windows:
+    if: false
     runs-on: abhoth
     timeout-minutes: 75
     env:
@@ -218,7 +224,8 @@ jobs:
   # tag, the GitHub Release (github.com/madninjaskillz/abhoth, the apps' update feed) made with
   # the GH_RELEASE_TOKEN secret. Only after the tests pass.
   package:
-    needs: [rust-linux, rust-windows, client]
+    # rust-windows is disabled (above); add it back here when it is re-enabled.
+    needs: [rust-linux, client]
     runs-on: abhoth
     timeout-minutes: 60
     env:
