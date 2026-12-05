@@ -1,11 +1,14 @@
 import { create } from "zustand";
 import type { LiveEvent } from "@/store/session";
 import {
-  applyDelta, applyEntry, emptyTranscript, fromWire, loadView, saveView,
-  type AgentDelta, type AgentEntry, type AgentTranscriptState, type AgentTranscriptWire, type AgentView,
+  applyDelta, applyEntry, emptyTranscript, fromWire, loadAutoClose, loadView, saveAutoClose, saveView,
+  type AgentDelta, type AgentEntry, type AgentTranscriptState, type AgentTranscriptWire, type AgentView, type TabState,
 } from "./agentTabs";
 
 const TAB_KEY = "openorca.agentTab";
+const CLOSED_KEY = "openorca.agentTabsClosed";
+/** Closed tabs kept per project (oldest forgotten first). */
+const MAX_CLOSED = 200;
 
 /** The chosen tabs survive a reload of this browser tab (sessionStorage; nothing when it is blocked). */
 function loadSelected(): Record<string, string | null> {
@@ -26,12 +29,51 @@ function saveSelected(v: Record<string, string | null>) {
   }
 }
 
-/** The strip's view (remembered per browser) and each project's chosen tab (null = the main chat). */
+/** Closed tabs, per project, survive a reload of this browser tab like the chosen ones. */
+function loadClosed(): Record<string, string[]> {
+  try {
+    const raw = typeof sessionStorage === "undefined" ? null : sessionStorage.getItem(CLOSED_KEY);
+    const v = raw ? JSON.parse(raw) : null;
+    if (!v || typeof v !== "object") return {};
+    return Object.fromEntries(Object.entries(v).filter(([, ids]) => Array.isArray(ids))) as Record<string, string[]>;
+  } catch {
+    return {};
+  }
+}
+
+function saveClosed(v: Record<string, string[]>) {
+  try {
+    sessionStorage.setItem(CLOSED_KEY, JSON.stringify(v));
+  } catch {
+    /* blocked: closed tabs stay closed for this page */
+  }
+}
+
+const without = (ids: string[] | undefined, drop: string[]) => (ids ?? []).filter((x) => !drop.includes(x));
+
+/**
+ * The strip's view and "close finished tabs automatically" (remembered per browser), each
+ * project's chosen tab (null = the main chat) and its closed tabs. Closing a tab only hides it:
+ * the agent stays in the bars view and in the strip's Closed menu, which opens it again.
+ */
 export const useAgentUi = create<{
   view: AgentView;
   setView: (v: AgentView) => void;
   selected: Record<string, string | null>;
   select: (pid: string, agentId: string | null) => void;
+  autoClose: boolean;
+  setAutoClose: (on: boolean) => void;
+  closed: Record<string, string[]>;
+  /** Hide tabs (the open one goes back to the main chat). */
+  close: (pid: string, agentIds: string[]) => void;
+  /** Show closed tabs again. */
+  reopen: (pid: string, agentIds: string[]) => void;
+  /** Finished while the user was reading them: closed once another tab is chosen. */
+  closeOnLeave: Record<string, string[]>;
+  markCloseOnLeave: (pid: string, agentId: string) => void;
+  /** Each project's helpers' tab states as last seen (what auto-close compares against). */
+  seen: Record<string, Record<string, TabState>>;
+  setSeen: (pid: string, seen: Record<string, TabState>) => void;
 }>((set) => ({
   view: loadView(),
   setView: (view) => {
@@ -43,8 +85,45 @@ export const useAgentUi = create<{
     set((s) => {
       const selected = { ...s.selected, [pid]: agentId };
       saveSelected(selected);
-      return { selected };
+      // Leaving a tab whose agent finished while it was open closes it now.
+      const prev = s.selected[pid];
+      const leaving = prev && prev !== agentId && s.closeOnLeave[pid]?.includes(prev) ? prev : null;
+      if (!leaving) return { selected };
+      const closed = { ...s.closed, [pid]: [...without(s.closed[pid], [leaving]), leaving].slice(-MAX_CLOSED) };
+      saveClosed(closed);
+      return { selected, closed, closeOnLeave: { ...s.closeOnLeave, [pid]: without(s.closeOnLeave[pid], [leaving]) } };
     }),
+  autoClose: loadAutoClose(),
+  setAutoClose: (on) => {
+    saveAutoClose(on);
+    set(on ? { autoClose: on } : { autoClose: on, closeOnLeave: {} });
+  },
+  closed: loadClosed(),
+  close: (pid, ids) =>
+    set((s) => {
+      if (!ids.length) return s;
+      const closed = { ...s.closed, [pid]: [...without(s.closed[pid], ids), ...ids].slice(-MAX_CLOSED) };
+      saveClosed(closed);
+      const out: Partial<typeof s> = { closed, closeOnLeave: { ...s.closeOnLeave, [pid]: without(s.closeOnLeave[pid], ids) } };
+      const cur = s.selected[pid];
+      if (cur && ids.includes(cur)) {
+        out.selected = { ...s.selected, [pid]: null };
+        saveSelected(out.selected);
+      }
+      return out;
+    }),
+  reopen: (pid, ids) =>
+    set((s) => {
+      if (!ids.length) return s;
+      const closed = { ...s.closed, [pid]: without(s.closed[pid], ids) };
+      saveClosed(closed);
+      return { closed };
+    }),
+  closeOnLeave: {},
+  markCloseOnLeave: (pid, id) =>
+    set((s) => (s.closeOnLeave[pid]?.includes(id) ? s : { closeOnLeave: { ...s.closeOnLeave, [pid]: [...(s.closeOnLeave[pid] ?? []), id] } })),
+  seen: {},
+  setSeen: (pid, seen) => set((s) => ({ seen: { ...s.seen, [pid]: seen } })),
 }));
 
 const key = (pid: string, agentId: string) => `${pid}|${agentId}`;

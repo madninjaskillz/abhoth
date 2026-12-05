@@ -1,4 +1,4 @@
-// The agent strip's two views (bars, tabs), the tab model, and a sub-agent's transcript as chat
+// The agent strip's two views (bars, tabs), the tab model (and closing tabs), and a sub-agent's transcript as chat
 // items. Only type imports, so plain node runs the tests.
 import type { ChatItem, LiveAgent } from "@/store/session";
 
@@ -103,6 +103,86 @@ export function selectedTab(tabs: AgentTab[], chosen: string | null | undefined)
   if (!chosen) return null;
   const t = tabs.find((x) => x.id === chosen);
   return t && !t.isLead ? t.id : null;
+}
+
+// ── closing tabs ─────────────────────────────────────────────────────────────
+
+export const AUTO_CLOSE_KEY = "openorca.agentTabsAutoClose";
+
+/** "Close finished agent tabs automatically": on unless this browser stored "0". */
+export function loadAutoClose(storage: ViewStorage | null = browserStorage()): boolean {
+  try {
+    return storage?.getItem(AUTO_CLOSE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoClose(on: boolean, storage: ViewStorage | null = browserStorage()): void {
+  try {
+    storage?.setItem(AUTO_CLOSE_KEY, on ? "1" : "0");
+  } catch {
+    /* private window: the choice lasts for this page only */
+  }
+}
+
+/** Still working (running, queued, or waiting on an approval): closing its tab asks to stop it first. */
+export function isBusy(status: string): boolean {
+  const s = tabState(status);
+  return s === "running" || s === "waiting";
+}
+
+/**
+ * Finished in a way that closes its tab by itself: completed (also partly) or cancelled. A failed
+ * agent's tab stays open so its error stays in sight until the user closes it.
+ */
+export function autoClosable(status: string): boolean {
+  const s = status.toLowerCase();
+  return s === "completed" || s === "completedpartial" || s === "cancelled";
+}
+
+/** Abhoth can stop it: not the Lead, and not an external engine's progress bar (Claude Code, Codex). */
+export function canStop(agent: Pick<LiveAgent, "isLead" | "type">): boolean {
+  return !agent.isLead && agent.type !== "progress";
+}
+
+/** The tabs still open (the Lead's is never closed). */
+export function openTabs(tabs: AgentTab[], closed: readonly string[] | undefined): AgentTab[] {
+  if (!closed?.length) return tabs;
+  return tabs.filter((t) => t.isLead || !closed.includes(t.id));
+}
+
+export interface TabWatch {
+  /** Each helper's tab state as last seen. */
+  seen: Record<string, TabState>;
+  /** Tabs to close: their agent just finished (completed or cancelled) and auto-close is on. */
+  close: string[];
+  /** Closed tabs to show again: their finished agent started again (a follow-up). */
+  reopen: string[];
+}
+
+/**
+ * Compare the agents with how they were last seen. Only a change closes or reopens a tab, so a
+ * tab the user reopened stays open, and agents that were already finished when the page loaded
+ * keep their tabs.
+ */
+export function watchTabs(seen: Record<string, TabState>, agents: LiveAgent[], closed: readonly string[], autoClose: boolean): TabWatch {
+  const next: Record<string, TabState> = { ...seen };
+  const close: string[] = [];
+  const reopen: string[] = [];
+  for (const a of agents) {
+    if (a.isLead) continue;
+    const prev = seen[a.id];
+    const cur = tabState(a.status);
+    next[a.id] = cur;
+    if (prev === undefined || prev === cur) continue;
+    const wasBusy = prev === "running" || prev === "waiting";
+    const busyNow = cur === "running" || cur === "waiting";
+    const isClosed = closed.includes(a.id);
+    if (wasBusy && autoClose && !isClosed && autoClosable(a.status)) close.push(a.id);
+    else if (!wasBusy && busyNow && isClosed && (prev === "done" || prev === "failed")) reopen.push(a.id);
+  }
+  return { seen: next, close, reopen };
 }
 
 // ── a sub-agent's transcript ─────────────────────────────────────────────────

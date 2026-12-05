@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  VIEW_KEY, applyDelta, applyEntry, buildTabs, fromWire, loadView, saveView, selectedTab, statusLabel, tabState, transcriptItems,
+  AUTO_CLOSE_KEY, VIEW_KEY, applyDelta, applyEntry, autoClosable, buildTabs, canStop, fromWire, isBusy, loadAutoClose, loadView,
+  openTabs, saveAutoClose, saveView, selectedTab, statusLabel, tabState, transcriptItems, watchTabs,
   type AgentEntry, type AgentTranscriptWire, type ViewStorage,
 } from "../src/features/agents/agentTabs.ts";
 
@@ -143,4 +144,63 @@ test("status words read as words (CompletedPartial is not run together)", () => 
   assert.equal(statusLabel("Completed"), "Completed");
   assert.equal(statusLabel("running"), "running");
   assert.equal(statusLabel("SomethingNew"), "Something New");
+});
+
+// ── closing tabs ─────────────────────────────────────────────────────────────
+
+const helper = (id: string, status: string, type = "worker") =>
+  ({ id, letter: id.toUpperCase(), label: `job ${id}`, type, status, isLead: false }) as const;
+const leadAgent = { id: "lead", letter: "L", label: "Lead", type: "main", status: "idle", isLead: true } as const;
+
+test("auto-close is on by default and remembers off", () => {
+  const s = memory();
+  assert.equal(loadAutoClose(s), true);
+  saveAutoClose(false, s);
+  assert.equal(s.data.get(AUTO_CLOSE_KEY), "0");
+  assert.equal(loadAutoClose(s), false);
+  saveAutoClose(true, s);
+  assert.equal(loadAutoClose(s), true);
+  assert.equal(loadAutoClose(throwing), true);
+  assert.equal(loadAutoClose(null), true);
+});
+
+test("busy, finished and stoppable", () => {
+  for (const st of ["running", "Running", "pending", "waiting"]) assert.equal(isBusy(st), true, st);
+  for (const st of ["completed", "CompletedPartial", "failed", "cancelled", "idle"]) assert.equal(isBusy(st), false, st);
+  for (const st of ["completed", "CompletedPartial", "Cancelled"]) assert.equal(autoClosable(st), true, st);
+  for (const st of ["failed", "running", "waiting", "idle"]) assert.equal(autoClosable(st), false, st);
+  assert.equal(canStop(helper("a", "running")), true);
+  assert.equal(canStop(helper("a", "running", "progress")), false, "an external engine's bar");
+  assert.equal(canStop(leadAgent), false);
+});
+
+test("closed tabs are hidden, the Lead's never", () => {
+  const tabs = buildTabs([leadAgent, helper("a", "running"), helper("b", "completed")], false);
+  assert.deepEqual(openTabs(tabs, ["b", "lead"]).map((t) => t.id), ["lead", "a"]);
+  assert.deepEqual(openTabs(tabs, undefined).map((t) => t.id), ["lead", "a", "b"]);
+});
+
+test("a tab closes when its agent finishes, only on the change", () => {
+  let w = watchTabs({}, [leadAgent, helper("a", "running"), helper("b", "completed"), helper("c", "running")], [], true);
+  assert.deepEqual(w.close, [], "first sight closes nothing (already finished ones keep their tabs)");
+  w = watchTabs(w.seen, [leadAgent, helper("a", "completed"), helper("b", "completed"), helper("c", "failed")], [], true);
+  assert.deepEqual(w.close, ["a"], "completed closes; failed stays so its error stays visible");
+  w = watchTabs(w.seen, [leadAgent, helper("a", "completed"), helper("b", "completed"), helper("c", "failed")], [], true);
+  assert.deepEqual(w.close, [], "no change, nothing more (a reopened tab stays open)");
+  const cancelled = watchTabs({ d: "waiting" }, [helper("d", "cancelled")], [], true);
+  assert.deepEqual(cancelled.close, ["d"]);
+  const partial = watchTabs({ d: "running" }, [helper("d", "CompletedPartial")], [], true);
+  assert.deepEqual(partial.close, ["d"]);
+  const off = watchTabs({ d: "running" }, [helper("d", "completed")], [], false);
+  assert.deepEqual(off.close, [], "auto-close off");
+  assert.equal(off.seen.d, "done");
+  const already = watchTabs({ d: "running" }, [helper("d", "completed")], ["d"], true);
+  assert.deepEqual(already.close, []);
+});
+
+test("a closed tab shows again when its finished agent starts again", () => {
+  const w = watchTabs({ a: "done", b: "running" }, [helper("a", "running"), helper("b", "running")], ["a", "b"], true);
+  assert.deepEqual(w.reopen, ["a"]);
+  const still = watchTabs({ b: "running" }, [helper("b", "waiting")], ["b"], true);
+  assert.deepEqual(still.reopen, [], "closed while busy (an external engine's bar): stays closed");
 });
