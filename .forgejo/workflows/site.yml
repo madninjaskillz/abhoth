@@ -26,6 +26,12 @@ on:
 permissions:
   contents: write
 
+# GitHub's default shell when none is given is `bash -e {0}` (no pipefail); Forgejo's runner
+# adds `-o pipefail`, which breaks `cmd | grep -q` checks. Keep GitHub's behaviour.
+defaults:
+  run:
+    shell: bash -e {0}
+
 jobs:
   build:
     runs-on: abhoth

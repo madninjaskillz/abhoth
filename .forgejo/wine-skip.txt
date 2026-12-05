@@ -1,3 +1,8 @@
 # Windows tests skipped ONLY under Wine (.forgejo/workflows/ci.yml, rust-windows).
 # One test path per line (a substring filter passed as `--skip`), then the reason after it.
-# They still run on Linux where they apply, and on a real Windows machine by hand.
+# They still run on Linux where they apply, and pass on real Windows (GitHub windows-latest
+# until 2026-12-05). Re-check them on a real Windows machine before a release that touches them.
+media::tests::the_wyoming_port_never_dials_itself    Wine's Winsock reports the self-dial as "connection reset" (10054), not the router's own error text
+media::tests::the_wyoming_port_passes_through_and_fails_over    same Winsock difference: the failover error text differs under Wine
+manager_start_stop_tail_and_new_lines    Wine's ping.exe ignores -t and exits at once, so the "long-running" process is already gone
+the_terminal_echoes_a_command_and_refuses_cross_origin    Wine's ConPTY does not echo the command through the pseudo-console the way Windows does

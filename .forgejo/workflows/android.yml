@@ -33,6 +33,12 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
 
+# GitHub's default shell when none is given is `bash -e {0}` (no pipefail); Forgejo's runner
+# adds `-o pipefail`, which breaks `cmd | grep -q` checks. Keep GitHub's behaviour.
+defaults:
+  run:
+    shell: bash -e {0}
+
 jobs:
   # The Android app (mobile/, D160): the proxy's tests and clippy, then the APK.
   # Every run: a debug APK started on an emulator (kept on deepthought, $CI_ROOT/android). On a
@@ -47,6 +53,7 @@ jobs:
     timeout-minutes: 120
     defaults:
       run:
+        shell: bash -e {0}
         working-directory: mobile
     steps:
       - uses: actions/checkout@v6
