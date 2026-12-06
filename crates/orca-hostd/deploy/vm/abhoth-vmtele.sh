@@ -14,7 +14,9 @@ FIELDS="index,uuid,pci.bus_id,name,temperature.gpu,temperature.memory,power.draw
 # (hostd's VM watchdog acts on them). A virtio port has one writer: both share fd 3.
 xid_follow() {
   journalctl -k -f -n 0 -o cat 2>/dev/null | while IFS= read -r l; do
-    case "$l" in *"NVRM: Xid (PCI:"*) ;; *) continue ;; esac
+    # Match "Xid (PCI:" alone: journald may take a leading "NVRM:" as the syslog identifier
+    # (it does for lines written to /dev/kmsg), and -o cat then prints the message without it.
+    case "$l" in *"Xid (PCI:"*) ;; *) continue ;; esac
     bus=$(printf '%s' "$l" | sed -n 's/.*Xid (PCI:\([0-9a-fA-F:.]*\)).*/\1/p')
     code=$(printf '%s' "$l" | sed -n 's/.*Xid (PCI:[^)]*): *\([0-9]*\).*/\1/p')
     rest=$(printf '%s' "$l" | sed -n 's/.*Xid (PCI:[^)]*): *[0-9]*,* *//p' | tr -d '\r' | cut -c1-200)
