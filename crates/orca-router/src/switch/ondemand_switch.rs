@@ -126,7 +126,7 @@ impl<H: HostOps + 'static, P: Plane + 'static> OnDemandSwitcher for InProcess<H,
             if to == now {
                 return Ask::Already(format!("{target} already runs on card {card}"));
             }
-            let moving = restart_set(&self.orch.cfg, &now, &to);
+            let moving = restart_set(&self.orch.cfg(), &now, &to);
             let one_instance =
                 !replaced.is_empty() && moving.iter().all(|c| c == card || replaced.contains(c));
             if moving.len() > 1 && !allow_both_cards && !one_instance {
@@ -157,8 +157,9 @@ impl<H: HostOps + 'static, P: Plane + 'static> OnDemandSwitcher for InProcess<H,
                 caller,
                 action: Action::OnDemand,
                 allow_empty: false,
+                refresh: Vec::new(),
             };
-            let estimate = Some(super::estimate(&self.orch.cfg, &to, &moving) as f64);
+            let estimate = Some(super::estimate(&self.orch.cfg(), &to, &moving) as f64);
             let (orch, jobs, current, jid, lay) = (
                 self.orch.clone(),
                 self.jobs.clone(),

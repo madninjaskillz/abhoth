@@ -900,6 +900,28 @@ read it from the label, systemd and process from a sidecar file the start wrote.
   | cards (new UUID, label, CPU set) | as layouts; a removed card that runs an engine is refused until it is offline |
   | servers (host, SSH) | new connections; running engines are kept |
 
+- How a reload reaches the engines (2026-12; before that the switch and card-start path kept the
+  config the router started with, so an edit needed a router restart):
+  - One swappable config handle (`control::cell::ConfigCell`) is read at the moment of use by
+    the admin actions (plan, switch, card offline/online), the on-demand pick, reconcile, the
+    shim and the host side with its satellites. The host and the switch settings take a new
+    config once no switch runs: a switch in flight keeps the config it started with.
+  - The definition book (`<state_dir>/card-defs.json`) records what the router started on each
+    card: the spec, the container's spec label and a fingerprint of the rendered start commands
+    (their allowlist ids). A running container is recognised by that label even after an edit
+    (it reads back as what was started, never as `unknown`). Cards running at the control
+    plane's start with no entry are adopted as rendered then.
+  - **Drift** = a running card of the active layout whose spec or start commands, as the config
+    renders them now, differ from its book entry. It is computed after each reload and every
+    30 s; `/admin/api/state` flags the server (`drift`) and each card (`drift`: what changed),
+    the shim's `/live` lists it (`drift`), and the Inference page shows it with a plan.
+  - Applying it: a switch to the active layout (plan/switch, `POST /switch` on the shim) restarts
+    the drifted cards only, through the usual per-card drain; or a card offline and online. A
+    card's restart for any other reason also starts the new definition.
+  - Reconcile never applies drift: a card that runs exactly what the router started there,
+    while the layout now wants something else, is reported as `Drift` and left running.
+  - The hostctl allowlist must still be re-exported when a start command changes (the start is
+    refused otherwise, and the switch rolls that card back).
 - Boot is the one exception: at boot (no engines running), reconcile starts the active layout
   **as the file defines it now** (layoutctl does the same).
 - A running container is read back from its spec label. When several known specs render the

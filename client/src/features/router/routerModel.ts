@@ -53,6 +53,8 @@ export interface CardView {
   device?: "gpu" | "cpu";
   ramGib?: number;
   cores?: number;
+  /** Drift (ROUTER-CONFIG.md 4.9): what changed in this card's definition since it started. */
+  drift?: string;
 }
 
 export interface ServerView {

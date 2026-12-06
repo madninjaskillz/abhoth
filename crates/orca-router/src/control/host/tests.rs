@@ -175,6 +175,111 @@ async fn a_twin_profile_reads_back_as_the_active_layouts() {
     assert_eq!(o.spec["A"], spec_of(&h, "ninfer", "4lane", "dense"));
 }
 
+fn runs(fake: &FakeExecutor) -> Vec<String> {
+    fake.requests()
+        .iter()
+        .filter_map(|r| match &r.op {
+            Op::Command { id, text, .. } if id.starts_with("docker-run:") => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The container `card` runs carries the label its start rendered (the fake's docker run
+/// does not keep labels).
+fn label_as_started(h: &ExecHost, w: &Arc<Mutex<World>>, s: &CardSpec) {
+    let label = resolve::py_json(&resolve::flat_spec(&h.cfg(), &ExecHost::schema_spec(s)).unwrap());
+    w.lock()
+        .unwrap()
+        .containers
+        .insert("ninfer-a".into(), (true, label));
+}
+
+#[tokio::test]
+async fn a_reload_shows_drift_restarts_nothing_and_the_next_start_uses_the_new_definition() {
+    let (h, w, fake) = host();
+    let s = spec_of(&h, "ninfer", "4lane", "dense");
+    h.start("A", &s).await.unwrap();
+    label_as_started(&h, &w, &s);
+    let target: Spec = [("A".to_string(), s.clone())].into_iter().collect();
+    let o = h.observe().await.unwrap();
+    assert_eq!(o.spec["A"], s);
+    assert!(h.drift(&o.spec, &target).await.is_empty(), "in sync");
+    assert_eq!(h.started_as("A"), Some(s.clone()));
+
+    // A reload: the profile's max-context changes (the label changes with it).
+    let mut c = (*h.cfg()).clone();
+    c.engines
+        .get_mut("ninfer")
+        .unwrap()
+        .profiles
+        .get_mut("4lane")
+        .unwrap()
+        .options
+        .insert("max-context".into(), json!(65536));
+    h.set_config(Arc::new(c));
+    // The running container still reads back as what was started, not as an unknown one.
+    let o = h.observe().await.unwrap();
+    assert_eq!(o.spec["A"], s);
+    let d = h.drift(&o.spec, &target).await;
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].card, "A");
+    assert!(d[0].reason.contains("65536"), "{}", d[0].reason);
+    // Neither the reload nor the drift check started or stopped anything.
+    assert_eq!(runs(&fake).len(), 1);
+    assert!(w.lock().unwrap().containers["ninfer-a"].0);
+
+    // The card restarted (offline -> online, or the admin applying drift): the new definition.
+    assert!(h.stop_once("A", &s).await.unwrap());
+    h.start("A", &s).await.unwrap();
+    let last = runs(&fake).pop().unwrap();
+    assert!(last.contains("--max-context 65536"), "{last}");
+    label_as_started(&h, &w, &s);
+    let o = h.observe().await.unwrap();
+    assert!(
+        h.drift(&o.spec, &target).await.is_empty(),
+        "applied: no drift left"
+    );
+}
+
+#[tokio::test]
+async fn a_router_restart_keeps_the_definition_book_and_adopts_unknown_cards() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut h, w, _) = host();
+    h.def_book = Arc::new(crate::control::cell::DefBook::open(Some(
+        d.path().join("card-defs.json"),
+    )));
+    let s = spec_of(&h, "ninfer", "4lane", "dense");
+    let running: Spec = [("A".to_string(), s.clone())].into_iter().collect();
+    // Nothing recorded (the first start of this router): what runs is adopted as rendered now.
+    h.adopt_defs(&running).await;
+    let adopted = h.def_book.get("A").unwrap();
+    assert_eq!(adopted.spec, s);
+    label_as_started(&h, &w, &s);
+    // An edit while the router is down, then a restart: the book (on disk) still says what
+    // runs, so the edit is drift.
+    let mut c = (*h.cfg()).clone();
+    c.engines
+        .get_mut("ninfer")
+        .unwrap()
+        .profiles
+        .get_mut("4lane")
+        .unwrap()
+        .options
+        .insert("max-context".into(), json!(65536));
+    let (mut h2, _, _) = host_with(c);
+    h2.def_book = Arc::new(crate::control::cell::DefBook::open(Some(
+        d.path().join("card-defs.json"),
+    )));
+    h2.adopt_defs(&running).await;
+    assert_eq!(
+        h2.def_book.get("A").unwrap().def,
+        adopted.def,
+        "kept, not re-adopted"
+    );
+    assert_eq!(h2.drift(&running, &running).await.len(), 1);
+}
+
 #[tokio::test]
 async fn start_stop_hooks_locks_and_readings() {
     let (h, w, fake) = host();

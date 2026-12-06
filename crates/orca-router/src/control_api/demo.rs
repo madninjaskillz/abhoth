@@ -171,6 +171,7 @@ fn card(id: &str, label: &str, engine: Option<EngineView>, t: Telemetry, lanes: 
         device: "gpu".into(),
         ram_gib: None,
         cores: None,
+        drift: None,
     }
 }
 

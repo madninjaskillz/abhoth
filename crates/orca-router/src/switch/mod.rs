@@ -173,6 +173,12 @@ pub struct Clocks {
 /// The GPU host, as the orchestrator needs it.
 pub trait HostOps: Send + Sync {
     fn observe(&self) -> impl Future<Output = HostResult<Observed>> + Send;
+    /// The spec this router last started on `card` (its definition book), if it knows one.
+    /// A card that still runs it while the active layout now wants something else changed
+    /// by a config edit: that is drift, applied only by an admin (ROUTER-CONFIG.md 4.9).
+    fn started_as(&self, _card: &str) -> Option<CardSpec> {
+        None
+    }
     /// Build present, image present, model files present or restorable, templates render.
     /// `Err` is a refusal text.
     fn preconditions(&self, target: &Spec) -> impl Future<Output = Result<(), String>> + Send;

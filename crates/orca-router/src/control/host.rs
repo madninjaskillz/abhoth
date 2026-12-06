@@ -54,6 +54,17 @@ pub struct ExecHost {
     on_host: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
     /// Called when a satellite card's site changes (re-applies the data plane's overlay).
     pub on_moved: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// What this router started on each card (`card-defs.json`): the base for drift (4.9).
+    pub def_book: Arc<super::cell::DefBook>,
+}
+
+/// A container label as observed (JSON, or a string holding it) is the one rendered.
+fn same_label(raw: &Value, rendered: &Value) -> bool {
+    raw == rendered
+        || raw
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| &v == rendered)
 }
 
 fn herr(what: &str, e: impl std::fmt::Display) -> HostError {
@@ -87,7 +98,104 @@ impl ExecHost {
             stage_lock: tokio::sync::Mutex::new(()),
             on_host: std::sync::Mutex::new(None),
             on_moved: std::sync::OnceLock::new(),
+            def_book: Arc::new(super::cell::DefBook::default()),
         }
+    }
+
+    /// `card`'s start commands for `spec` as the config renders them now, where the card is
+    /// now: (allowlist ids, scrubbed text, the container's spec label).
+    pub async fn rendered(
+        &self,
+        card: &str,
+        spec: &CardSpec,
+    ) -> HostResult<(Vec<String>, Vec<String>, Value)> {
+        let c0 = self.cfg();
+        let site = self.site(&c0, card).await;
+        let c = Self::cfg_on(&c0, card, &site);
+        let s = Self::schema_spec(spec);
+        let cmds = resolve::start_commands(&c, card, &s).map_err(|e| herr(card, e))?;
+        let label = resolve::flat_spec(&c, &s).unwrap_or(Value::Null);
+        Ok((
+            cmds.iter().map(|x| x.id.clone()).collect(),
+            cmds.iter().map(|x| self.scrubber.scrub(x.text())).collect(),
+            label,
+        ))
+    }
+
+    fn book_start(
+        &self,
+        card: &str,
+        spec: &CardSpec,
+        ids: Vec<String>,
+        words: Vec<String>,
+        label: Value,
+    ) {
+        self.def_book.set(
+            card,
+            super::cell::DefEntry {
+                spec: spec.clone(),
+                label,
+                def: super::cell::fingerprint(&ids),
+                words,
+                at: chrono::Utc::now().timestamp_millis(),
+            },
+        );
+    }
+
+    /// Adopt what runs (at the control plane's start): a running card with no entry, or one
+    /// whose entry is not what runs now, is taken to run what the config renders now (as the
+    /// router has always adopted running engines). Cards that match their entry keep it, so a
+    /// config edited while the router was down still shows as drift.
+    pub async fn adopt_defs(&self, running: &Spec) {
+        for (card, spec) in running {
+            if spec.is_off() || spec.detail.contains_key("unknown") {
+                continue;
+            }
+            if self.def_book.get(card).is_some_and(|b| b.spec == *spec) {
+                continue;
+            }
+            match self.rendered(card, spec).await {
+                Ok((ids, words, label)) => self.book_start(card, spec, ids, words, label),
+                Err(e) => tracing::warn!("{card}: definition not recorded: {}", e.0),
+            }
+        }
+    }
+
+    /// Drift (4.9): the cards whose running definition differs from what `target` (the
+    /// active layout, offline cards off) renders now. Only cards that run what this router
+    /// started and still want an engine; nothing is restarted here.
+    pub async fn drift(&self, running: &Spec, target: &Spec) -> Vec<super::cell::Drift> {
+        let mut out = Vec::new();
+        for (card, want) in target {
+            let Some(have) = running.get(card) else {
+                continue;
+            };
+            if want.is_off() || have.is_off() || have.detail.contains_key("unknown") {
+                continue;
+            }
+            let Some(b) = self.def_book.get(card).filter(|b| b.spec == *have) else {
+                continue;
+            };
+            let show = |s: &CardSpec| format!("{}/{}/{}", s.engine, s.profile, s.model);
+            let reason = if have != want {
+                format!("{} -> {}", show(have), show(want))
+            } else {
+                match self.rendered(card, want).await {
+                    Ok((ids, words, _)) if super::cell::fingerprint(&ids) != b.def => {
+                        super::cell::word_diff(&b.words, &words, 300)
+                    }
+                    Ok(_) => continue,
+                    Err(e) => format!("does not render now: {}", e.0),
+                }
+            };
+            out.push(super::cell::Drift {
+                card: card.clone(),
+                before: show(have),
+                after: show(want),
+                reason,
+            });
+        }
+        out
     }
 
     /// Where `card`'s engine commands, hooks and telemetry go now: this server, or the card's
@@ -549,6 +657,10 @@ mod resolve_out {
 }
 
 impl HostOps for ExecHost {
+    fn started_as(&self, card: &str) -> Option<CardSpec> {
+        self.def_book.get(card).map(|b| b.spec)
+    }
+
     async fn observe(&self) -> HostResult<Observed> {
         let c = self.cfg();
         let cards: Vec<String> = c
@@ -588,26 +700,41 @@ impl HostOps for ExecHost {
                 // Among specs that share the label, the active layout's card wins: a container
                 // that runs what the layout wants is in sync (no drift, no restart).
                 let want = active.as_ref().and_then(|a| a.get(card));
-                let spec = o
-                    .spec_raw
-                    .as_ref()
-                    .and_then(|raw| {
-                        resolve::spec_from_label_preferring(&c, card, raw, |s| {
-                            want.is_some_and(|w| wiring::spec_of(&c, s) == *w)
-                        })
-                    })
-                    .map(|s| wiring::spec_of(&c, &s))
-                    .or_else(|| {
-                        // No (known) label: adopt the active layout's spec when the engine matches.
-                        active
+                // What this router started there, recognised by its label: the spec it was
+                // started as, even once the config renders that label no more (an edited
+                // definition is drift, never an unknown container).
+                let booked = self.def_book.get(card).filter(|b| {
+                    !b.label.is_null()
+                        && o.spec_raw
                             .as_ref()
-                            .and_then(|a| a.get(card))
-                            .filter(|s| {
-                                s.engine == *engine
-                                    || resolve::instance_ref(&c, card, &s.engine)
-                                        .is_ok_and(|i| i.name == name)
+                            .is_some_and(|raw| same_label(raw, &b.label))
+                        && (b.spec.engine == *engine
+                            || resolve::instance_ref(&c, card, &b.spec.engine)
+                                .is_ok_and(|i| i.name == name))
+                });
+                let spec = booked
+                    .map(|b| b.spec)
+                    .or_else(|| {
+                        o.spec_raw
+                            .as_ref()
+                            .and_then(|raw| {
+                                resolve::spec_from_label_preferring(&c, card, raw, |s| {
+                                    want.is_some_and(|w| wiring::spec_of(&c, s) == *w)
+                                })
                             })
-                            .cloned()
+                            .map(|s| wiring::spec_of(&c, &s))
+                            .or_else(|| {
+                                // No (known) label: adopt the active layout's spec when the engine matches.
+                                active
+                                    .as_ref()
+                                    .and_then(|a| a.get(card))
+                                    .filter(|s| {
+                                        s.engine == *engine
+                                            || resolve::instance_ref(&c, card, &s.engine)
+                                                .is_ok_and(|i| i.name == name)
+                                    })
+                                    .cloned()
+                            })
                     })
                     .unwrap_or_else(|| {
                         let mut s = CardSpec::new(engine, "", "", 0);
@@ -890,11 +1017,19 @@ impl HostOps for ExecHost {
             tracing::info!("{card}: in its satellite {site}: starting there");
         }
         let c = Self::cfg_on(&c0, card, &site);
-        let cmds = resolve::start_commands(&c, card, &Self::schema_spec(spec))
-            .map_err(|e| herr(card, e))?;
+        let s = Self::schema_spec(spec);
+        let cmds = resolve::start_commands(&c, card, &s).map_err(|e| herr(card, e))?;
         for cmd in &cmds {
             self.run_on(&site, cmd).await?;
         }
+        // The definition this card runs from now on (the base for drift).
+        self.book_start(
+            card,
+            spec,
+            cmds.iter().map(|x| x.id.clone()).collect(),
+            cmds.iter().map(|x| self.scrubber.scrub(x.text())).collect(),
+            resolve::flat_spec(&c, &s).unwrap_or(Value::Null),
+        );
         Ok(())
     }
 
@@ -1109,6 +1244,9 @@ pub fn for_server(
     host.stage_book = Arc::new(super::stage::Book::open(Some(
         state_dir.join("ram-stage.json"),
     )));
+    host.def_book = Arc::new(super::cell::DefBook::open(Some(
+        state_dir.join("card-defs.json"),
+    )));
     let host = Arc::new(host);
     let wake = Arc::new(super::hostd::WakeByCard {
         hostd: hostd.clone(),
@@ -1134,6 +1272,9 @@ mod tests;
 /// The orchestrator owns its host by value; the reconcile loop and the admin actions share
 /// the same one through the `Arc`.
 impl HostOps for Arc<ExecHost> {
+    fn started_as(&self, card: &str) -> Option<CardSpec> {
+        (**self).started_as(card)
+    }
     async fn observe(&self) -> HostResult<Observed> {
         (**self).observe().await
     }

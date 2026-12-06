@@ -33,6 +33,9 @@ pub trait Actions: Send + Sync {
     async fn cancel_job(&self, id: &str, who: &str) -> ApiResult<Job>;
     async fn set_card(&self, card: &str, state: &str, reason: &str, who: &str) -> ApiResult<Job>;
     async fn release_lease(&self, key: &str, who: &str) -> ApiResult<()>;
+    /// A reload (a hand edit or a save) loaded a valid config: the orchestrator, the host and
+    /// its satellites use it from now on (4.9). Nothing is restarted.
+    fn config_reloaded(&self, _c: Arc<ControlConfig>) {}
 }
 
 pub struct ConfigBackend {
@@ -214,6 +217,9 @@ impl ConfigBackend {
                     if let Some(h) = self.hub.get().cloned().or_else(crate::bridges::installed) {
                         h.set_base(Arc::new(l.config.clone()));
                     }
+                    if let Some(a) = &self.actions {
+                        a.config_reloaded(Arc::new(l.config.clone()));
+                    }
                     *self.loaded.lock().unwrap() = Some(l);
                     *self.error.lock().unwrap() = None;
                     self.publish(Event {
@@ -366,6 +372,7 @@ impl ControlBackend for ConfigBackend {
                         device: if card.is_cpu() { "cpu" } else { "gpu" }.into(),
                         ram_gib: card.ram_gib,
                         cores: card.cores,
+                        drift: None,
                     }
                 })
                 .collect();
@@ -847,6 +854,76 @@ mod tests {
         let store = Arc::new(Store::memory().unwrap());
         let b = ConfigBackend::new(&main, d.path(), store);
         (d, b)
+    }
+
+    /// Records what a reload hands the orchestrator (4.9).
+    #[derive(Default)]
+    struct Reloads(Mutex<Vec<Arc<ControlConfig>>>);
+
+    #[async_trait::async_trait]
+    impl Actions for Reloads {
+        async fn plan(&self, _: &str, _: &str) -> ApiResult<Plan> {
+            Err(not_built())
+        }
+        async fn switch(&self, _: &str, _: &str, _: &str) -> ApiResult<Job> {
+            Err(not_built())
+        }
+        async fn cancel_job(&self, _: &str, _: &str) -> ApiResult<Job> {
+            Err(not_built())
+        }
+        async fn set_card(&self, _: &str, _: &str, _: &str, _: &str) -> ApiResult<Job> {
+            Err(not_built())
+        }
+        async fn release_lease(&self, _: &str, _: &str) -> ApiResult<()> {
+            Err(not_built())
+        }
+        fn config_reloaded(&self, c: Arc<ControlConfig>) {
+            self.0.lock().unwrap().push(c);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reload_hands_the_new_config_on_and_an_invalid_one_keeps_the_old() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("router.toml");
+        std::fs::write(&main, FIXTURE).unwrap();
+        let rec = Arc::new(Reloads::default());
+        let b = ConfigBackend::with_actions(
+            &main,
+            d.path(),
+            Arc::new(Store::memory().unwrap()),
+            rec.clone(),
+        );
+        assert_eq!(rec.0.lock().unwrap().len(), 1, "the start-up load");
+        let rev0 = b.config().rev;
+        // A hand edit: a new layout. The orchestrator gets the new definitions.
+        std::fs::write(
+            &main,
+            format!("{FIXTURE}\n[layouts.edited]\ntitle = \"Edited\"\ncards = {{ A = {{ engine = \"ninfer\", profile = \"4lane\", model = \"dense\" }} }}\n"),
+        )
+        .unwrap();
+        b.reload();
+        let rev1 = b.config().rev;
+        assert_ne!(rev1, rev0);
+        assert!(b.state().config_error.is_none());
+        {
+            let got = rec.0.lock().unwrap();
+            assert_eq!(got.len(), 2);
+            assert!(got[1].layouts.contains_key("edited"));
+        }
+        // An invalid file: the old config stays, with the error shown, and nothing is handed on.
+        std::fs::write(&main, "this is = = not toml [").unwrap();
+        b.reload();
+        assert_eq!(b.config().rev, rev1, "the last good config is kept");
+        let st = b.state();
+        assert!(st.config_error.is_some(), "the error is shown");
+        assert_eq!(st.rev, rev1);
+        assert_eq!(rec.0.lock().unwrap().len(), 2);
+        // A valid file again clears the error.
+        std::fs::write(&main, FIXTURE).unwrap();
+        b.reload();
+        assert!(b.state().config_error.is_none());
+        assert_eq!(rec.0.lock().unwrap().len(), 3);
     }
 
     #[test]

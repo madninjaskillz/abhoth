@@ -86,7 +86,12 @@ export function RouterOverviewPane() {
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-semibold">{srv.title}</h3>
               <Badge variant={srv.reachability === "ok" ? "success" : srv.reachability === "degraded" ? "destructive" : "secondary"}>{srv.reachability === "ok" ? `${srv.exec} ok` : srv.reachability}</Badge>
-              {srv.drift && <Badge variant="warning">active layout changed: apply</Badge>}
+              {srv.drift && (() => {
+                const active = state.layouts.find((l) => l.server === srv.id && l.id === srv.activeLayout);
+                return active
+                  ? <button type="button" data-testid="drift-apply" title="See the plan: only the changed cards restart" onClick={() => setPlanFor(active)}><Badge variant="warning">active layout changed: apply</Badge></button>
+                  : <Badge variant="warning">active layout changed: apply</Badge>;
+              })()}
               {!srv.hostctlOk && <Badge variant="warning">hostctl allowlist out of date</Badge>}
               <span className="ml-auto text-xs text-muted-foreground">layout <span className="font-mono text-foreground">{srv.activeLayout ?? "custom"}</span></span>
             </div>

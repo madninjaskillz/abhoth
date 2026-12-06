@@ -29,6 +29,9 @@ pub struct SwitchRequest {
     pub action: Action,
     /// The layout may leave no card serving (its `allow_empty`; admin switches only).
     pub allow_empty: bool,
+    /// Cards restarted although their spec is the same: their definition changed since they
+    /// started (drift, ROUTER-CONFIG.md 4.9), and an admin applies it.
+    pub refresh: Vec<String>,
 }
 
 enum Fail {
@@ -78,7 +81,8 @@ impl Run<'_> {
 
 /// The orchestrator of one server.
 pub struct Orchestrator<H: HostOps, P: Plane> {
-    pub cfg: SwitchConfig,
+    /// Swapped by a reload once no switch runs ([`Self::set_cfg`]).
+    cfg: std::sync::RwLock<Arc<SwitchConfig>>,
     pub host: H,
     pub plane: P,
     pub jobs: Arc<dyn JobSink>,
@@ -92,12 +96,22 @@ fn cut(s: &str, n: usize) -> String {
 impl<H: HostOps, P: Plane> Orchestrator<H, P> {
     pub fn new(cfg: SwitchConfig, host: H, plane: P, jobs: Arc<dyn JobSink>) -> Self {
         Orchestrator {
-            cfg,
+            cfg: std::sync::RwLock::new(Arc::new(cfg)),
             host,
             plane,
             jobs,
             one: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// The switch settings now.
+    pub fn cfg(&self) -> Arc<SwitchConfig> {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Swap in the settings of a reloaded config.
+    pub fn set_cfg(&self, cfg: SwitchConfig) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
     }
 
     /// Publish the slots of what runs (at start, adopted): without it the slot registry offers
@@ -119,16 +133,16 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         reason: Option<String>,
     ) -> SlotView {
         SlotView {
-            slots: slot_names(&self.cfg, spec),
+            slots: slot_names(&self.cfg(), spec),
             frozen,
             layout: layout.map(str::to_string),
             reason,
-            cards: self.cfg.cards.clone(),
+            cards: self.cfg().cards.clone(),
         }
     }
 
     fn serving(&self, spec: &Spec) -> Vec<String> {
-        self.cfg
+        self.cfg()
             .cards
             .iter()
             .filter(|c| spec.get(*c).is_some_and(|s| !s.is_off()))
@@ -191,8 +205,14 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                 clash.join("; ")
             )));
         }
-        let moving = restart_set(&self.cfg, &prev, &req.target);
-        r.job.estimate_seconds = Some(estimate(&self.cfg, &req.target, &moving));
+        let mut moving = restart_set(&self.cfg(), &prev, &req.target);
+        for c in &req.refresh {
+            let runs = |s: &Spec| s.get(c).is_some_and(|x| !x.is_off());
+            if runs(&prev) && runs(&req.target) && !moving.contains(c) {
+                moving.push(c.clone());
+            }
+        }
+        r.job.estimate_seconds = Some(estimate(&self.cfg(), &req.target, &moving));
         for c in &moving {
             if let Some(f) = obs.foreign.get(c).filter(|f| !f.is_empty()) {
                 return Err(Fail::Refused(format!(
@@ -280,7 +300,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             return Ok(());
         }
         // 4. withdraw or freeze, 5. then look at leases (race-free)
-        let all = self.cfg.cards.iter().all(|c| moving.contains(c));
+        let all = self.cfg().cards.iter().all(|c| moving.contains(c));
         let undo_view = self.view(&prev, false, prev_name.as_deref(), None);
         if all {
             self.plane.set_slots(self.view(
@@ -305,7 +325,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                 )),
             ));
         }
-        tokio::time::sleep(self.cfg.lease_settle).await;
+        tokio::time::sleep(self.cfg().lease_settle).await;
         let held = self.plane.held_on(&moving);
         if !held.is_empty() {
             self.plane.set_slots(undo_view);
@@ -316,7 +336,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             )));
         }
         let stay: Vec<String> = self
-            .cfg
+            .cfg()
             .cards
             .iter()
             .filter(|c| !moving.contains(c))
@@ -340,7 +360,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         // 6. drain: moving cards leave routing
         self.plane.withdraw_routes(&moving);
         // gpu-power: full clocks for the verify chat and the first requests
-        let hold = r.job.estimate_seconds.unwrap_or(0) + self.cfg.hold_extra_seconds;
+        let hold = r.job.estimate_seconds.unwrap_or(0) + self.cfg().hold_extra_seconds;
         if let Err(e) = self.host.gpu_power_hold(hold).await {
             r.step(format!("gpu-power: could not hold ({e}); going on"));
         }
@@ -403,7 +423,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                     self.serving(spec)
                 };
                 let mut routable = spec.clone();
-                for c in self.cfg.cards.iter() {
+                for c in self.cfg().cards.iter() {
                     if !ready.contains(c) {
                         routable.insert(c.clone(), CardSpec::off());
                     }
@@ -453,7 +473,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             .observe()
             .await
             .map_err(|e| format!("cannot read the host's state: {e}"))?;
-        let back = restart_set(&self.cfg, &now.spec, prev);
+        let back = restart_set(&self.cfg(), &now.spec, prev);
         let restarted = self.apply(r, &now.spec, prev, &back).await?;
         self.verify(r, prev, &restarted).await
     }
@@ -473,14 +493,14 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                 continue;
             }
             r.step(format!("card {c}: stopping {} ({})", was.engine, was.model));
-            let end = Instant::now() + self.cfg.stop_timeout;
+            let end = Instant::now() + self.cfg().stop_timeout;
             let mut tries = 0;
             loop {
                 tries += 1;
                 match self.host.stop_once(c, was).await {
                     Ok(true) => break,
                     Ok(false) if Instant::now() < end => {
-                        tokio::time::sleep(self.cfg.stop_retry_every).await;
+                        tokio::time::sleep(self.cfg().stop_retry_every).await;
                     }
                     Ok(false) => {
                         return Err(format!(
@@ -505,14 +525,14 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             }
         }
         for c in &need_free {
-            let end = Instant::now() + self.cfg.gpu_free_timeout;
+            let end = Instant::now() + self.cfg().gpu_free_timeout;
             loop {
                 let used = self
                     .host
                     .gpu_used_mib(c)
                     .await
                     .map_err(|e| format!("card {c}: cannot read GPU memory: {e}"))?;
-                if used < self.cfg.gpu_free_below_mib {
+                if used < self.cfg().gpu_free_below_mib {
                     break;
                 }
                 if Instant::now() >= end {
@@ -520,7 +540,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                         "card {c} still has {used} MiB in use after stopping its server"
                     ));
                 }
-                tokio::time::sleep(self.cfg.stop_retry_every).await;
+                tokio::time::sleep(self.cfg().stop_retry_every).await;
             }
         }
         let starts: Vec<String> = moving
@@ -531,7 +551,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         let (seq, par): (Vec<String>, Vec<String>) = starts
             .iter()
             .cloned()
-            .partition(|c| self.cfg.rules(&target[c].engine).sequential);
+            .partition(|c| self.cfg().rules(&target[c].engine).sequential);
         for c in &seq {
             self.start_one(r, c, &target[c]).await?;
             self.wait_healthy(r, std::slice::from_ref(c), target)
@@ -570,7 +590,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         spec: &Spec,
     ) -> Result<(), String> {
         let t0 = Instant::now();
-        let end = t0 + self.cfg.health_timeout;
+        let end = t0 + self.cfg().health_timeout;
         let mut pending: Vec<String> = cards.to_vec();
         while !pending.is_empty() {
             let mut left = Vec::new();
@@ -596,11 +616,11 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             if Instant::now() >= end {
                 return Err(format!(
                     "not healthy after {}s: cards {}",
-                    self.cfg.health_timeout.as_secs(),
+                    self.cfg().health_timeout.as_secs(),
                     pending.join(", ")
                 ));
             }
-            tokio::time::sleep(self.cfg.health_every).await;
+            tokio::time::sleep(self.cfg().health_every).await;
         }
         Ok(())
     }
@@ -618,7 +638,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             let s = &spec[&c];
             if restarted.contains(&c) {
                 let t0 = Instant::now();
-                match tokio::time::timeout(self.cfg.verify_timeout, self.host.verify_chat(&c, s))
+                match tokio::time::timeout(self.cfg().verify_timeout, self.host.verify_chat(&c, s))
                     .await
                 {
                     Ok(Ok(())) => r.step(format!(
@@ -632,7 +652,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                     Err(_) => {
                         let e = format!(
                             "chat timed out after {}s",
-                            self.cfg.verify_timeout.as_secs()
+                            self.cfg().verify_timeout.as_secs()
                         );
                         r.step(format!("card {c}: {e}"));
                         bad.push(format!("{c}: {e}"));
@@ -650,7 +670,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             }
         }
         for c in restarted {
-            let Some(want) = self.cfg.max_sm_mhz.get(c).copied() else {
+            let Some(want) = self.cfg().max_sm_mhz.get(c).copied() else {
                 continue;
             };
             match self.host.clocks(c).await {
@@ -662,7 +682,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                         "card {c}: clocks capped at {} MHz (expected {want})",
                         k.max_sm_mhz
                     );
-                    match self.cfg.clock_mismatch {
+                    match self.cfg().clock_mismatch {
                         OnMismatch::Warn => r.step(format!("{m}; warning only")),
                         OnMismatch::Fail => {
                             r.step(m.clone());

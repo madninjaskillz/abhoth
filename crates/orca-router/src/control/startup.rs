@@ -23,6 +23,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use serde_json::Value;
 
+use super::cell::{ConfigCell, Drift};
 use super::exec::Cancel;
 use super::host::{ExecHost, ServerControl, for_server};
 use super::schema::{self, ColdPolicy, ControlConfig, ControlMode};
@@ -649,15 +650,55 @@ fn with_port(url: &str, port: u16) -> String {
 
 /// The admin API's actions over the orchestrator.
 pub struct OrchActions {
-    pub c: Arc<ControlConfig>,
+    /// The config as last loaded (4.9: read at the moment of use, swapped by a reload).
+    pub cell: ConfigCell,
     pub server: String,
     pub orch: Arc<Orch>,
     pub store: Arc<Store>,
     pub running: Arc<Mutex<Running>>,
     pub st: Arc<AppState>,
+    /// The active layout's drift as last computed (the state view shows it).
+    pub drift: Arc<Mutex<Vec<Drift>>>,
+}
+
+/// The active layout's drift now: running cards whose definition differs from what the
+/// layout (offline cards off) renders with the config now. Computes; never restarts.
+pub async fn drift_now(
+    cell: &ConfigCell,
+    server: &str,
+    host: &ExecHost,
+    store: &Store,
+    running: &Mutex<Running>,
+) -> Vec<Drift> {
+    let now = running.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(layout) = now.layout.clone().filter(|_| now.known) else {
+        return Vec::new();
+    };
+    let offline = store.offline_cards().unwrap_or_default();
+    let Some(target) = wiring::target_spec(&cell.get(), server, &layout, &offline) else {
+        return Vec::new();
+    };
+    host.drift(&now.spec, &target).await
 }
 
 impl OrchActions {
+    fn c(&self) -> Arc<ControlConfig> {
+        self.cell.get()
+    }
+
+    async fn drift_fresh(&self) -> Vec<Drift> {
+        let d = drift_now(
+            &self.cell,
+            &self.server,
+            &self.orch.host,
+            &self.store,
+            &self.running,
+        )
+        .await;
+        *self.drift.lock().unwrap_or_else(|e| e.into_inner()) = d.clone();
+        d
+    }
+
     fn target(&self, server: &str, layout: &str) -> ApiResult<Spec> {
         if server != self.server {
             return Err(ApiError::new(
@@ -666,7 +707,7 @@ impl OrchActions {
             ));
         }
         let offline = self.store.offline_cards().unwrap_or_default();
-        wiring::target_spec(&self.c, server, layout, &offline)
+        wiring::target_spec(&self.c(), server, layout, &offline)
             .ok_or_else(|| ApiError::new(404, format!("no layout {layout}")))
     }
 
@@ -691,11 +732,77 @@ impl live::Actions for OrchActions {
         LeasesView::default()
     }
 
+    /// Drift (4.9): the server is flagged, and each drifted card says what changed.
+    fn decorate(&self, state: &mut crate::control_api::model::StateView) {
+        let drift = self.drift.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for srv in state.servers.iter_mut().filter(|s| s.id == self.server) {
+            srv.drift = !drift.is_empty();
+            for card in srv.cards.iter_mut() {
+                card.drift = drift
+                    .iter()
+                    .find(|d| d.card == card.id)
+                    .map(|d| format!("{} -> {}: {}", d.before, d.after, d.reason));
+            }
+        }
+    }
+
+    /// A reload: plans and card targets use the new config at once; the host (start commands,
+    /// satellites) and the switch settings take it once no switch runs, so a switch in flight
+    /// keeps the config it started with. Nothing is restarted; drift is computed again.
+    fn config_reloaded(&self, c: Arc<ControlConfig>) {
+        self.cell.set(c.clone());
+        let (orch, server, cell, store, running, drift) = (
+            self.orch.clone(),
+            self.server.clone(),
+            self.cell.clone(),
+            self.store.clone(),
+            self.running.clone(),
+            self.drift.clone(),
+        );
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            orch.host.set_config(c.clone());
+            orch.set_cfg(wiring::switch_config(&c, &server));
+            return;
+        };
+        rt.spawn(async move {
+            while orch.busy() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            // a later reload may have come meanwhile: apply the newest
+            let c = cell.get();
+            orch.host.set_config(c.clone());
+            orch.set_cfg(wiring::switch_config(&c, &server));
+            let d = drift_now(&cell, &server, &orch.host, &store, &running).await;
+            if !d.is_empty() {
+                tracing::info!(
+                    "control config reloaded: drift on {} (shown with a plan; nothing restarts)",
+                    d.iter()
+                        .map(|x| format!("{} ({})", x.card, x.reason))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            *drift.lock().unwrap_or_else(|e| e.into_inner()) = d;
+        });
+    }
+
     async fn plan(&self, server: &str, layout: &str) -> ApiResult<Plan> {
         let target = self.target(server, layout)?;
         let now = self.now();
-        let cfg = &self.orch.cfg;
-        let restart = restart_set(cfg, &now.spec, &target);
+        let cfg = &*self.orch.cfg();
+        let mut restart = restart_set(cfg, &now.spec, &target);
+        // Applying drift (4.9): the active layout again restarts the cards whose definition
+        // changed since they started, and only those.
+        let drift = if now.layout.as_deref() == Some(layout) {
+            self.drift_fresh().await
+        } else {
+            Vec::new()
+        };
+        for d in &drift {
+            if !restart.contains(&d.card) {
+                restart.push(d.card.clone());
+            }
+        }
         let est = estimate(cfg, &target, &restart);
         let mut blockers: Vec<Blocker> = self
             .orch
@@ -758,7 +865,11 @@ impl live::Actions for OrchActions {
                     before: show(before),
                     after: show(Some(t)),
                     action: action.into(),
-                    reason: String::new(),
+                    reason: drift
+                        .iter()
+                        .find(|d| &d.card == card)
+                        .map(|d| format!("definition changed: {}", d.reason))
+                        .unwrap_or_default(),
                 }
             })
             .collect();
@@ -796,6 +907,15 @@ impl live::Actions for OrchActions {
             return Err(ApiError::new(409, "a switch is already running"));
         }
         let now = self.now();
+        let refresh: Vec<String> = if now.layout.as_deref() == Some(layout) {
+            self.drift_fresh()
+                .await
+                .into_iter()
+                .map(|d| d.card)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let req = SwitchRequest {
             layout: layout.into(),
             target,
@@ -807,7 +927,8 @@ impl live::Actions for OrchActions {
                 grants: Vec::new(),
             },
             action: Action::Switch,
-            allow_empty: self.c.layouts.get(layout).is_some_and(|l| l.allow_empty),
+            allow_empty: self.c().layouts.get(layout).is_some_and(|l| l.allow_empty),
+            refresh,
         };
         let orch = self.orch.clone();
         tokio::spawn(async move {
@@ -847,7 +968,8 @@ impl live::Actions for OrchActions {
                 ));
             }
         };
-        let Some(cd) = self.c.cards.get(card).filter(|x| x.server == self.server) else {
+        let c = self.c();
+        let Some(cd) = c.cards.get(card).filter(|x| x.server == self.server) else {
             return Err(ApiError::new(404, format!("unknown card {card}")));
         };
         if !cd.managed {
@@ -883,9 +1005,9 @@ impl live::Actions for OrchActions {
         if want != super::store::CardAdmin::Online {
             off.push(card.into());
         }
-        let target = wiring::target_spec(&self.c, &self.server, &layout, &off)
+        let target = wiring::target_spec(&self.c(), &self.server, &layout, &off)
             .ok_or_else(|| ApiError::new(404, format!("no layout {layout}")))?;
-        let restart = restart_set(&self.orch.cfg, &now.spec, &target);
+        let restart = restart_set(&self.orch.cfg(), &now.spec, &target);
         if current == want && restart.is_empty() {
             return Ok(job("done", None));
         }
@@ -937,6 +1059,7 @@ impl live::Actions for OrchActions {
             action,
             // taking a card offline is an explicit admin act, even for the last serving card
             allow_empty: action == Action::Offline,
+            refresh: Vec::new(),
         };
         let orch = self.orch.clone();
         tokio::spawn(async move {
@@ -1002,19 +1125,20 @@ pub fn return_due(
 /// `return_idle_seconds` (checked every 15 s; not in the 06:45-07:30 UK quiet time). An admin
 /// switch in the meantime names its own layout, so nothing goes back after it.
 fn spawn_return(
-    c: Arc<ControlConfig>,
+    cell: ConfigCell,
     server: String,
     orch: Arc<Orch>,
     store: Arc<Store>,
     running: Arc<Mutex<Running>>,
     st: Arc<AppState>,
 ) {
-    let Some(home) = c.on_demand.return_layout.clone() else {
-        return;
-    };
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
+            let c = cell.get();
+            let Some(home) = c.on_demand.return_layout.clone() else {
+                continue;
+            };
             if orch.busy() {
                 continue;
             }
@@ -1063,7 +1187,8 @@ fn spawn_return(
             let offline = store.offline_cards().unwrap_or_default();
             let Some(target) = wiring::target_spec(&c, &server, &home, &offline) else {
                 tracing::warn!("on-demand return: no layout {home}");
-                return;
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                continue;
             };
             st.ext
                 .ondemand
@@ -1079,6 +1204,7 @@ fn spawn_return(
                     caller: Caller::default(),
                     action: Action::OnDemand,
                     allow_empty: false,
+                    refresh: Vec::new(),
                 })
                 .await;
             st.ext
@@ -1094,7 +1220,7 @@ fn spawn_return(
 }
 
 struct OrchEnsure {
-    c: Arc<ControlConfig>,
+    cell: ConfigCell,
     orch: Arc<Orch>,
     store: Arc<Store>,
 }
@@ -1116,7 +1242,7 @@ impl super::reconcile::Ensure for OrchEnsure {
             ));
         }
         let offline = self.store.offline_cards().unwrap_or_default();
-        let target = wiring::target_spec(&self.c, server, layout, &offline)
+        let target = wiring::target_spec(&self.cell.get(), server, layout, &offline)
             .ok_or_else(|| format!("no layout {layout}"))?;
         let r = self
             .orch
@@ -1129,6 +1255,7 @@ impl super::reconcile::Ensure for OrchEnsure {
                 caller: Caller::default(),
                 action: Action::Ensure,
                 allow_empty: false,
+                refresh: Vec::new(),
             })
             .await;
         if r.state == "done" {
@@ -1382,6 +1509,8 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
             .join("\n")
     })?;
     let c = Arc::new(l.config);
+    // 4.9: every part below reads the config through this cell; a reload swaps it.
+    let cell = ConfigCell::new(c.clone());
     // Bridges (ROUTER-MEDIA-PLAN.md 13): `/bridge/ws` and `/admin/api/bridges`, with the control
     // plane on or off. Its base is the config as last loaded (saved or edited by hand).
     // The process's hub (placement, `bridge` exec) is a control plane's; a router without one
@@ -1464,6 +1593,9 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
             running.spec = o.spec;
             running.known = true;
             seed_store(&store, &server, &running);
+            // 4.9: what runs is taken to run its definition as rendered now, unless the
+            // definition book already knows it (then an edit made meanwhile shows as drift).
+            host.adopt_defs(&running.spec).await;
         }
         Err(e) => tracing::warn!("control: first look at {server} failed: {}", e.0),
     }
@@ -1526,13 +1658,26 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
     }
 
     let actions = Arc::new(OrchActions {
-        c: c.clone(),
+        cell: cell.clone(),
         server: server.clone(),
         orch: orch.clone(),
         store: store.clone(),
         running: running.clone(),
         st: st.clone(),
+        drift: Arc::new(Mutex::new(Vec::new())),
     });
+    // Drift is computed again every 30 s (and after each reload): it shows, it never acts.
+    {
+        let a = actions.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if !a.orch.busy() {
+                    a.drift_fresh().await;
+                }
+            }
+        });
+    }
     let backend = live::ConfigBackend::with_actions(main, &state_dir, store.clone(), actions);
     backend.set_hub(hub.clone());
     // D152: inventory, Hugging Face, downloads; engine probes (static reads of idle engines).
@@ -1560,8 +1705,9 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
 
     // On-demand through the orchestrator.
     let pick: PickSpec = {
-        let c = c.clone();
+        let cell = cell.clone();
         Arc::new(move |m: &OnDemandModel| {
+            let c = cell.get();
             let e = c.engines.get(&m.engine)?;
             let profile = if m.engine_profile.is_empty() {
                 e.profiles.keys().next()?.clone()
@@ -1597,7 +1743,7 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         Arc::new(InProcess::new(orch.clone(), pick, now_layout, now_spec).with_source(source));
     st.ext.ondemand.switcher.set(switcher).ok();
     spawn_return(
-        c.clone(),
+        cell.clone(),
         server.clone(),
         orch.clone(),
         store.clone(),
@@ -1622,8 +1768,8 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
 
     // Reconcile: wait for the host, then every interval (adopt; ensure only in act mode).
     {
-        let (c, server, host, store, exec, orch, running) = (
-            c.clone(),
+        let (cell, server, host, store, exec, orch, running) = (
+            cell.clone(),
             server.clone(),
             host.clone(),
             store.clone(),
@@ -1632,14 +1778,14 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
             running.clone(),
         );
         let ensure = OrchEnsure {
-            c: c.clone(),
+            cell: cell.clone(),
             orch: orch.clone(),
             store: store.clone(),
         };
         tokio::spawn(async move {
             let cancel = Cancel::new();
             if let Err(e) = super::reconcile::wait_ready(
-                &c,
+                &cell.get(),
                 &server,
                 exec.as_ref(),
                 Duration::from_secs(10),
@@ -1650,8 +1796,9 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
                 tracing::warn!("control: {server} not ready: {e}");
             }
             let boot = format!("boot-{}", now_ms());
-            let every = Duration::from_secs(c.control.reconcile.interval_seconds.max(10));
             loop {
+                let c = cell.get();
+                let every = Duration::from_secs(c.control.reconcile.interval_seconds.max(10));
                 let ens: Option<&dyn super::reconcile::Ensure> =
                     (c.control.mode == ControlMode::Act).then_some(&ensure as _);
                 match super::reconcile::reconcile_once(&c, &server, &host, &store, ens, &boot).await
@@ -1686,7 +1833,7 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         backend: Arc::new(ControlShim {
             backend,
             server: server.clone(),
-            config: Some(c.clone()),
+            config: Some(cell.clone()),
         }),
         callers: Arc::new(ViaControl(cp)),
     });

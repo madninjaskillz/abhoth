@@ -11,6 +11,9 @@
 //!   `tries_per_boot` times per card with the configured backoff. Reconcile **never stops an
 //!   instance by itself**, and a card running something it cannot name is left alone
 //!   (`unknown`) for an admin.
+//! - **Drift is never ensured** (4.9, D-RC3): a card that still runs exactly what this router
+//!   started there, while the active layout now renders something else, differs because the
+//!   config was edited. It is reported (`Drift`) and left running until an admin applies it.
 
 use std::time::Duration;
 
@@ -140,6 +143,9 @@ pub enum CardVerdict {
     Unknown { have: String },
     /// Offline by the admin: not judged.
     Offline,
+    /// Runs what this router started, but the layout's definition changed since (a config
+    /// edit): left running until an admin applies it.
+    Drift { want: String, have: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -225,6 +231,11 @@ pub async fn reconcile_once<H: HostOps>(
             }
         } else if have == *want {
             CardVerdict::InSync
+        } else if !have.is_off() && host.started_as(card).as_ref() == Some(&have) {
+            CardVerdict::Drift {
+                want: show(want),
+                have: show(&have),
+            }
         } else {
             differing.push(card.clone());
             CardVerdict::Differs {
@@ -315,6 +326,63 @@ mod tests {
         c.control.mode = crate::control::schema::ControlMode::Act;
         c.control.reconcile.backoff_seconds = vec![0];
         c
+    }
+
+    #[tokio::test]
+    async fn drift_from_a_config_edit_is_reported_and_never_ensured() {
+        let c = act(sample());
+        let store = Store::memory().unwrap();
+        store
+            .set_active_layout(&crate::control::store::ActiveLayout {
+                server: "gpu".into(),
+                layout: "dense-x2".into(),
+                cards: Default::default(),
+                since: 0,
+                set_by: "test".into(),
+                job_id: None,
+            })
+            .unwrap();
+        let want = wiring::target_spec(&c, "gpu", "dense-x2", &[]).unwrap();
+        // Card A runs what the router started there; the layout (edited) now wants another
+        // profile on A.
+        let mut had = want.clone();
+        let mut old = want["A"].clone();
+        old.profile = "an-older-profile".into();
+        had.insert("A".into(), old.clone());
+        let host = FakeHost::with(had.clone());
+        host.st.lock().unwrap().started = had;
+        let ens = Rec(Mutex::new(vec![]));
+        for _ in 0..3 {
+            let r = reconcile_once(&c, "gpu", &host, &store, Some(&ens), "boot1")
+                .await
+                .unwrap();
+            assert!(
+                r.cards
+                    .iter()
+                    .any(|(k, v)| k == "A" && matches!(v, CardVerdict::Drift { .. })),
+                "{r:?}"
+            );
+            assert!(r.actions.is_empty(), "{r:?}");
+        }
+        assert!(ens.0.lock().unwrap().is_empty(), "drift is never ensured");
+        assert!(
+            !host
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("stop") || c.starts_with("start"))
+        );
+        // The same card running something the router did not start is still ensured.
+        host.st.lock().unwrap().started.clear();
+        let r = reconcile_once(&c, "gpu", &host, &store, Some(&ens), "boot2")
+            .await
+            .unwrap();
+        assert!(
+            r.cards
+                .iter()
+                .any(|(k, v)| k == "A" && matches!(v, CardVerdict::Differs { .. })),
+            "{r:?}"
+        );
+        assert_eq!(ens.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -99,6 +99,11 @@ export function CardTile({ card, actions, compact }: { card: CardView; actions?:
       ) : (
         <div className="text-xs text-muted-foreground">{card.foreign.length ? `in use by ${card.foreign.join(", ")}` : "no engine"}</div>
       )}
+      {card.drift && (
+        <div className="truncate text-[11px] text-warning" title={card.drift} data-testid="card-drift">
+          definition changed since it started: {card.drift}
+        </div>
+      )}
       {t && (
         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
           <Meter label="VRAM" icon={<Cpu className="size-3" />} value={t.memUsedMib} max={t.memTotalMib} text={`${Math.round(t.memUsedMib / 1024)}/${fmtGib(t.memTotalMib)}`} level={pct(t.memUsedMib, t.memTotalMib) > 97 ? "warn" : "ok"} />

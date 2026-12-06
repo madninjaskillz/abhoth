@@ -26,8 +26,9 @@ use crate::guards::Caller;
 pub struct ControlShim {
     pub backend: Arc<dyn ControlBackend>,
     pub server: String,
-    /// The config the router runs (for `/profiles`, profile names and `/plan`).
-    pub config: Option<Arc<ControlConfig>>,
+    /// The config the router runs (for `/profiles`, profile names and `/plan`), as last
+    /// loaded: a reload swaps it (ROUTER-CONFIG.md 4.9).
+    pub config: Option<crate::control::cell::ConfigCell>,
 }
 
 fn pick(c: &LayoutCard) -> Value {
@@ -190,7 +191,8 @@ impl ControlShim {
 #[async_trait::async_trait]
 impl ShimBackend for ControlShim {
     fn profiles(&self) -> Option<Value> {
-        let c = self.config.as_ref()?;
+        let c = self.config.as_ref()?.get();
+        let c = &*c;
         let mut v = catalog(c);
         v["live"] = self.live();
         v["etag"] = json!(self.backend.config().rev);
@@ -204,6 +206,12 @@ impl ShimBackend for ControlShim {
         };
         let mut cards = Map::new();
         let mut offline = Vec::new();
+        // Drift (4.9): card -> what changed since it started (applied by an admin only).
+        let drift: Map<String, Value> = srv
+            .cards
+            .iter()
+            .filter_map(|c| c.drift.as_ref().map(|d| (c.id.clone(), json!(d))))
+            .collect();
         for c in srv.cards.iter().filter(|c| c.managed) {
             let off = c.admin_state == "offline";
             if off {
@@ -240,7 +248,7 @@ impl ShimBackend for ControlShim {
             "since": null, "healthy": healthy, "leases": held,
             "pigSlots": {"slots": leases.leases.iter().map(|l| l.slot.clone()).collect::<Vec<_>>(),
                          "frozen": leases.frozen, "layout": srv.active_layout},
-            "job": Self::job_now(&st), "offline": offline,
+            "job": Self::job_now(&st), "offline": offline, "drift": drift,
             "quietWindow": Self::guard_on(&st, "quiet"), "musicMode": Self::guard_on(&st, "music"),
             "checked": now_iso()})
     }
@@ -285,11 +293,11 @@ impl ShimBackend for ControlShim {
     }
 
     async fn plan(&self, layout: Option<&str>, profile: Option<&str>) -> (u16, Value) {
-        let Some(c) = self.config.as_ref() else {
+        let Some(c) = self.config.as_ref().map(|x| x.get()) else {
             return (503, json!({"error": "the catalog is not available yet"}));
         };
         let asked = profile.or(layout).unwrap_or_default();
-        let Some(l) = resolve_layout(c, asked) else {
+        let Some(l) = resolve_layout(&c, asked) else {
             let what = if profile.is_some() {
                 "profile"
             } else {
@@ -357,8 +365,8 @@ impl ShimBackend for ControlShim {
         _reason: &str,
         caller: &Caller,
     ) -> (u16, Value) {
-        let resolved = match (&self.config, profile.or(layout)) {
-            (Some(c), Some(n)) => resolve_layout(c, n),
+        let resolved = match (self.config.as_ref().map(|x| x.get()), profile.or(layout)) {
+            (Some(c), Some(n)) => resolve_layout(&c, n),
             (None, _) => layout.map(str::to_string),
             _ => None,
         };
@@ -374,11 +382,19 @@ impl ShimBackend for ControlShim {
             .iter()
             .find(|s| s.id == self.server)
             .and_then(|s| s.active_layout.clone());
+        // The active layout again: "already live", unless its definition changed since the
+        // cards started (drift, 4.9): then the switch applies it to those cards only.
         if live.as_deref() == Some(layout) {
-            return (
-                200,
-                json!({"state": "done", "already": true, "layout": layout, "live": live}),
-            );
+            let drift = match self.backend.plan(&self.server, layout).await {
+                Ok(p) => p.cards.iter().any(|x| x.action != "keep"),
+                Err(_) => false,
+            };
+            if !drift {
+                return (
+                    200,
+                    json!({"state": "done", "already": true, "layout": layout, "live": live}),
+                );
+            }
         }
         match self
             .backend
@@ -521,6 +537,8 @@ mod shim_backend_tests {
         "pigSlots",
         "job",
         "offline",
+        // added for drift (ROUTER-CONFIG.md 4.9): card -> what changed; clients ignore it
+        "drift",
         "quietWindow",
         "musicMode",
         "checked",

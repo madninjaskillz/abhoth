@@ -82,6 +82,7 @@ fn req(layout: &str, target: Spec) -> SwitchRequest {
         caller: Caller::default(),
         action: Action::Switch,
         allow_empty: false,
+        refresh: Vec::new(),
     }
 }
 
@@ -95,6 +96,40 @@ fn steps(j: &JobRecord) -> String {
 
 fn pos(calls: &[String], prefix: &str) -> Option<usize> {
     calls.iter().position(|c| c.starts_with(prefix))
+}
+
+// ── drift (ROUTER-CONFIG.md 4.9) ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn applying_drift_restarts_only_the_refreshed_card_and_the_other_keeps_serving() {
+    let r = rig(spec(ink(), ink()));
+    // the same layout again: nothing to restart
+    let j = r
+        .orch
+        .switch(req("merged-inkling-x2", spec(ink(), ink())))
+        .await;
+    assert_eq!(j.state, "done");
+    assert!(steps(&j).contains("already live"), "{}", steps(&j));
+    assert!(!r.host.calls().iter().any(|c| c.starts_with("start")));
+    // card A's definition changed since it started: an admin applies it
+    let mut q = req("merged-inkling-x2", spec(ink(), ink()));
+    q.refresh = vec!["A".into()];
+    let j = r.orch.switch(q).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
+    let calls = r.host.calls();
+    assert!(calls.iter().any(|c| c.starts_with("stop A")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.starts_with("start A")), "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("stop B") || c.starts_with("start B")),
+        "B keeps serving: {calls:?}"
+    );
+    // a refreshed card that the target turns off is just stopped (no double entry)
+    let mut q = req("merged-inkling-x2", spec(ink(), CardSpec::off()));
+    q.refresh = vec!["B".into(), "B".into()];
+    let j = r.orch.switch(q).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
 }
 
 // ── restart sets (layoutctl parity) ─────────────────────────────────────────────────────────
@@ -572,8 +607,12 @@ async fn capped_clocks_warn_or_fail() {
         .await;
     assert_eq!(j.state, "done");
     assert!(steps(&j).contains("card A: clocks capped at 1380 MHz (expected 1597); warning only"));
-    let mut r = rig(spec(ink(), ink()));
-    r.orch.cfg.clock_mismatch = OnMismatch::Fail;
+    let r = rig(spec(ink(), ink()));
+    {
+        let mut c = (*r.orch.cfg()).clone();
+        c.clock_mismatch = OnMismatch::Fail;
+        r.orch.set_cfg(c);
+    }
     r.host.st.lock().unwrap().clocks.insert("A".into(), 1380);
     let j = r
         .orch

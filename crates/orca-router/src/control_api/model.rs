@@ -68,6 +68,10 @@ pub struct CardView {
     pub ram_gib: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cores: Option<u32>,
+    /// Drift (ROUTER-CONFIG.md 4.9): what changed in this card's definition since it started;
+    /// a switch to the active layout (or the card offline and online) applies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<String>,
 }
 
 fn gpu_word() -> String {

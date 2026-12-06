@@ -12,6 +12,8 @@ use crate::leases::{LeaseTable, SlotView};
 #[derive(Default)]
 pub struct HostState {
     pub running: Spec,
+    /// What each card was last started as (the definition book's spec).
+    pub started: Spec,
     pub foreign: BTreeMap<String, Vec<String>>,
     /// stop_once answers "still there" this many times per card (a zombie container)
     pub zombie_tries: BTreeMap<String, u32>,
@@ -78,6 +80,10 @@ impl FakeHost {
 }
 
 impl HostOps for FakeHost {
+    fn started_as(&self, card: &str) -> Option<CardSpec> {
+        self.st.lock().unwrap().started.get(card).cloned()
+    }
+
     async fn observe(&self) -> HostResult<Observed> {
         self.call("observe".into())?;
         let s = self.st.lock().unwrap();
@@ -175,6 +181,7 @@ impl HostOps for FakeHost {
         self.call(format!("start {card} {}", spec.model))?;
         let mut s = self.st.lock().unwrap();
         s.running.insert(card.to_string(), spec.clone());
+        s.started.insert(card.to_string(), spec.clone());
         s.polls.insert(card.to_string(), 0);
         Ok(())
     }
