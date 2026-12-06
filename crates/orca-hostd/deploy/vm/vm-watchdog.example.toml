@@ -1,5 +1,10 @@
 # /mnt/Apps/abhoth/etc/vm-watchdog.toml (root-owned): the VM watchdog of abhoth-hostd.
-# L1 = step down one card (stop its engine, drop its HBM overclock, start it); L2 = roll back.
+# L1 = pause one card (abhoth-vm-pause: offline in the router, engine stops, stock HBM clock
+# saved for the next VM restart; never a live clock change or an engine restart); L2 = roll back.
+# A paused card stays offline until a human clears it:
+#   abhoth-hostd vm-watchdog clear --card B --apps /mnt/Apps
+#   curl -X POST -H "Authorization: Bearer $(cat /mnt/Storage/ai/orca/secrets/router-bench-key)" http://127.0.0.1:8098/cards/B/online
+# then set its line in the guest's /etc/abhoth/hbm-oc.conf back once the cause is understood.
 # With [vm], L2 on any card is VM-wide: every card in the VM latches and goes home together.
 # Each level latches (alert re-sent every remind_s) until
 # `abhoth-hostd vm-watchdog clear --card B` (abhoth-rollback-vm --undo clears it).
@@ -14,11 +19,11 @@ card = "B"
 uuid = "GPU-bc06470a-f862-e844-a068-285503151549"
 temp_c = 85          # core over this for hold_s -> L1
 mem_temp_c = 90      # HBM over this for hold_s -> L1
-hold_s = 30
+hold_s = 30          # (a low temp_c with a short hold_s is how to test L1: restore 85 / 30)
 escalate_s = 180     # still hot this long after L1 -> L2
 lost_s = 120         # VM telemetry silent this long -> L2
 boot_grace_s = 1800  # ...or this long after the card went away, before its first sample
-step_down = ["/mnt/Apps/abhoth/bin/abhoth-vm-stepdown", "--guest", "root@10.77.0.11", "--uuid", "GPU-bc06470a-f862-e844-a068-285503151549", "--container", "ninfer-b"]
+step_down = ["/mnt/Apps/abhoth/bin/abhoth-vm-pause", "--card", "B", "--uuid", "GPU-bc06470a-f862-e844-a068-285503151549", "--guest", "root@10.77.0.11", "--log", "/mnt/Apps/abhoth/log/vm-pause.log"]
 # An NVIDIA Xid on the card (the guest sender forwards the kernel's Xid lines): latch L1, run
 # this with `--xid <code>` appended (--save-only: lower the card's SAVED HBM default 4 steps =
 # 54 MHz, never below NDIV 71 = 958 MHz, in the guest's hbm-oc.conf; the live clock and the

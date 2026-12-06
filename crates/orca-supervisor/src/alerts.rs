@@ -187,6 +187,18 @@ pub fn event_signal(kind: &str, text: &str, data: &Value, now_ms: i64) -> Option
             "gpu_stranded",
             vars(&[("card", s("card")), ("detail", s("reason"))]),
         ),
+        // An Xid incident (hostd: one event per incident): its own rule, so each pages.
+        "hostd.vm.watchdog" if data.get("xid").is_some() && data.get("incident").is_some() => (
+            "gpu_xid",
+            vars(&[
+                ("card", s("card")),
+                (
+                    "incident",
+                    data["incident"].to_string().trim_matches('"').to_string(),
+                ),
+                ("detail", text.into()),
+            ]),
+        ),
         "hostd.vm.watchdog" => (
             "vm_watchdog",
             vars(&[("card", s("card")), ("detail", text.into())]),
@@ -384,6 +396,57 @@ mod tests {
         assert_eq!(a[0]["identity"], "gpu_stranded/B", "{a}");
         assert_eq!(a[0]["severity"], "critical", "{a}");
         assert!(event_signal("hostd.gpu.away", "", &json!({}), 0).is_none());
+    }
+
+    #[test]
+    fn every_xid_incident_pages_even_inside_the_cooldown() {
+        use orca_alerts::NotifyKind;
+        let (mut e, issues) = Engine::new(&AlertsConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        let mute = |_: &str, _: bool| None;
+        let xid = |incident: i64, at: i64| {
+            event_signal(
+                "hostd.vm.watchdog",
+                "card A: Xid 31 (TEST): saved HBM default …",
+                &json!({"card": "A", "level": 1, "xid": 31, "incident": incident, "action": "xid step-down"}),
+                at,
+            )
+            .expect("mapped")
+        };
+        let fired = |n: Vec<orca_alerts::Notification>| {
+            n.into_iter()
+                .filter(|n| n.kind == NotifyKind::Firing)
+                .collect::<Vec<_>>()
+        };
+        let mut sent = fired(e.observe(xid(1_000_000, 1_000_000), &mute));
+        sent.extend(fired(e.tick(1_000, &mute)));
+        sent.extend(fired(e.tick(1_040, &mute)));
+        assert_eq!(sent.len(), 1, "the first incident pages: {sent:?}");
+        assert_eq!(sent[0].rule, "gpu_xid");
+        // a second incident 11 minutes later (inside the 30-minute cooldown) pages too
+        let mut sent = fired(e.observe(xid(1_660_000, 1_660_000), &mute));
+        sent.extend(fired(e.tick(1_660, &mute)));
+        sent.extend(fired(e.tick(1_700, &mute)));
+        assert_eq!(sent.len(), 1, "the second incident pages: {sent:?}");
+        // the same incident reported again (a reminder of it) does not page again
+        let mut again = fired(e.observe(xid(1_660_000, 1_720_000), &mute));
+        again.extend(fired(e.tick(1_760, &mute)));
+        assert!(again.is_empty(), "{again:?}");
+        // other watchdog events keep the vm_watchdog rule (and its cooldown)
+        let s = event_signal(
+            "hostd.vm.watchdog",
+            "card A: L1 latched: Xid 31",
+            &json!({"card": "A", "level": 1, "action": "latched"}),
+            1_800_000,
+        )
+        .unwrap();
+        match s {
+            Signal::Event { rule, .. } => assert_eq!(rule, "vm_watchdog"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

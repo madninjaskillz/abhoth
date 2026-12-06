@@ -208,6 +208,15 @@ pub const BUILTINS: &[(&str, Severity, &str, i64, &str)] = &[
         0,
         "VM watchdog on card {card}: {detail}",
     ),
+    // One identity per incident (hostd sends one event per Xid incident, repeats within its
+    // debounce counted once): every incident pages, whatever the cooldown.
+    (
+        "gpu_xid",
+        Severity::Critical,
+        "card,incident",
+        0,
+        "GPU Xid on card {card}: {detail}",
+    ),
     (
         "clock_mismatch",
         Severity::Warning,

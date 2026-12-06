@@ -2,8 +2,11 @@
 //! own safety nets (clock controller, nvidia-smi on the host) cannot see it.
 //!
 //! Per watched card, from the VM's telemetry ([`crate::vmtele`]) while the card is away:
-//! - **L1 (step down):** core or memory temperature over its limit for `hold_s` → run the
-//!   card's `step_down` command (stop the engine, drop the memory overclock, start it again).
+//! - **L1 (pause):** core or memory temperature over its limit for `hold_s` → run the
+//!   card's `step_down` command: since 2026-12-06 `abhoth-vm-pause` (take the card offline in
+//!   the router so its engine stops and it cools, save stock HBM clock for the next VM restart;
+//!   no live clock change, no engine restart: those wedged card A three times that day). The
+//!   card stays paused until a human clears the latch and brings it online.
 //! - **L2 (roll back):** still hot `escalate_s` after L1, or no fresh telemetry for `lost_s`
 //!   (`boot_grace_s` after the card went away, before its first sample) → run `rollback`
 //!   (the card goes back to the host driver and its engine with it).
@@ -275,6 +278,15 @@ pub fn decide(
     }
 }
 
+/// What a level's action is called in its alert.
+pub fn action_text(level: u8) -> &'static str {
+    if level == 1 {
+        "pausing the card (taken offline; stock HBM clock saved for the next VM restart)"
+    } else {
+        "rolling back"
+    }
+}
+
 /// What an Xid report means for its card's watch.
 #[derive(Debug, Clone, PartialEq)]
 pub enum XidVerdict {
@@ -431,6 +443,7 @@ pub fn spawn(
                         reminded.insert(card.clone(), now);
                         let shared = shared.clone();
                         let argv = rule.xid_step_down.clone();
+                        let incident = now;
                         tokio::spawn(async move {
                             let r = xid_step_down(&argv, x.code).await;
                             let msg = xid_message(&card, &x, &r);
@@ -441,6 +454,7 @@ pub fn spawn(
                                 msg,
                                 serde_json::json!({
                                     "card": card, "level": 1, "xid": x.code, "bus": x.bus,
+                                    "incident": incident,
                                     "action": "xid step-down", "ok": r.is_ok(),
                                     "result": match &r { Ok(s) | Err(s) => s.clone() },
                                 }),
@@ -496,11 +510,7 @@ pub fn spawn(
                     if let Err(e) = save_latches(&latches, &l) {
                         eprintln!("hostd: vm-watchdog: {}: {e}", latches.display());
                     }
-                    let what = if level == 1 {
-                        "stepping down"
-                    } else {
-                        "rolling back"
-                    };
+                    let what = action_text(level);
                     let who = cards.join(", ");
                     shared.event(
                         "vm.watchdog",
@@ -644,6 +654,38 @@ mod tests {
                 .contains("step-down FAILED: exit 1")
         );
         assert!(xid_message("A", &x, &Ok(String::new())).contains("no step-down configured"));
+    }
+
+    #[test]
+    fn the_temperature_step_one_pauses_the_card_without_a_live_change() {
+        assert!(action_text(1).contains("pausing the card"));
+        assert!(action_text(1).contains("stock HBM clock saved for the next VM restart"));
+        let cfg: Config =
+            toml::from_str(include_str!("../deploy/vm/vm-watchdog.example.toml")).unwrap();
+        for c in &cfg.cards {
+            assert!(
+                c.step_down
+                    .first()
+                    .is_some_and(|p| p.ends_with("/abhoth-vm-pause")),
+                "{:?}",
+                c.step_down
+            );
+            assert!(
+                c.step_down
+                    .windows(2)
+                    .any(|w| w[0] == "--card" && w[1] == c.card)
+            );
+        }
+        let script = include_str!("../deploy/vm/abhoth-vm-pause");
+        assert!(script.contains("/cards/$CARD/offline"));
+        for live in [
+            "v100_hbm_ndiv_map",
+            "docker stop",
+            "docker start",
+            "docker restart",
+        ] {
+            assert!(!script.contains(live), "abhoth-vm-pause touches {live}");
+        }
     }
 
     #[test]

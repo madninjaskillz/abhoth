@@ -1,0 +1,66 @@
+#!/bin/bash
+# abhoth-vm-pause: the VM watchdog's L1 for a hot card in the shared VM (2026-12-06; replaces
+# the live HBM step-down, which wedged card A three times that day). It:
+#   1. takes the card offline in the router (sothoth's shim, POST /cards/<card>/offline): its
+#      engine drains and stops, the card cools, the other cards keep serving;
+#   2. saves stock HBM clock for the card in the guest's /etc/abhoth/hbm-oc.conf (NDIV 0),
+#      taking effect at the next VM restart.
+# It never changes a clock live and never restarts an engine. The card stays offline: the
+# watchdog latches L1 until a human clears it, then brings the card back:
+#   abhoth-hostd vm-watchdog clear --card A --apps /mnt/Apps
+#   curl -X POST -H "Authorization: Bearer $(cat /mnt/Storage/ai/orca/secrets/router-bench-key)" \
+#     http://127.0.0.1:8098/cards/A/online            (or the Inference page: card A online)
+# and, once the cause is understood, sets the card's line in hbm-oc.conf back (A 76, B 82).
+#   abhoth-vm-pause --card A --uuid GPU-... [--guest root@10.77.0.11] [--shim URL]
+#                   [--key-file FILE] [--log FILE]
+set -uo pipefail
+GUEST=root@10.77.0.11
+SHIM=http://127.0.0.1:8098
+KEYFILE=/mnt/Storage/ai/orca/secrets/router-bench-key
+CARD=
+UUID=
+LOG=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --guest) GUEST=$2; shift ;;
+        --shim) SHIM=$2; shift ;;
+        --key-file) KEYFILE=$2; shift ;;
+        --card) CARD=$2; shift ;;
+        --uuid) UUID=$2; shift ;;
+        --log) LOG=$2; shift ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ -n "$CARD" ] && [ -n "$UUID" ] || { echo "--card X and --uuid GPU-... are required" >&2; exit 2; }
+log() {
+    [ -n "$LOG" ] || return 0
+    mkdir -p "$(dirname "$LOG")"
+    printf '%s pause card %s (%s): %s\n' "$(date -Is)" "$CARD" "$UUID" "$*" >> "$LOG"
+}
+# 1. offline (retried while a switch holds the card: up to 5 minutes)
+key=$(cat "$KEYFILE" 2>/dev/null) || { echo "cannot read $KEYFILE" >&2; log "FAILED: no key"; exit 1; }
+off=""
+for i in $(seq 1 30); do
+    r=$(curl -s -m 30 -X POST -H "Authorization: Bearer $key" -H "Content-Type: application/json" \
+        -d '{"reason":"VM watchdog: card too hot (paused until a human clears it)","requestedBy":"hostd vm-watchdog"}' \
+        -w ' %{http_code}' "$SHIM/cards/$CARD/offline")
+    case "$r" in *" 2"??) off=ok; break ;; esac
+    sleep 10
+done
+[ -n "$off" ] || { echo "card $CARD: offline FAILED: $r" >&2; log "offline FAILED: $r"; exit 1; }
+# 2. stock clock saved for the next VM restart (no live change)
+saved=$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$GUEST" bash -s -- "$UUID" <<'EOF2'
+set -u
+uuid=$1 conf=/etc/abhoth/hbm-oc.conf
+was=$(awk -v u="$uuid" '$1 == u { print $2 }' "$conf" 2>/dev/null | tail -1)
+if grep -q "^$uuid " "$conf" 2>/dev/null; then
+    sed -i "s/^$uuid .*/$uuid 0/" "$conf"
+else
+    echo "$uuid 0" >> "$conf"
+fi && echo "NDIV ${was:-unset} -> 0"
+EOF2
+) || saved="NOT saved (guest unreachable)"
+msg="card $CARD paused (offline, engine stopping); stock HBM clock saved for the next VM restart ($saved); live clock untouched"
+log "$msg"
+echo "$msg"
