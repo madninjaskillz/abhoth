@@ -16,7 +16,7 @@ use crate::hostd::{self, Endpoint};
 use crate::router::{Controls, Router};
 use crate::{HubConfig, TelemetryHub};
 
-const USAGE: &str = "usage: abhoth nodens <run|check> --config FILE   (also `abhoth supervisor`; nodens.toml or supervisor.toml)\n";
+const USAGE: &str = "usage: abhoth nodens <run|check|alert-test> --config FILE [--message TEXT]   (also `abhoth supervisor`; nodens.toml or supervisor.toml)\n";
 
 /// The config file to read for `path` (docs/NAMES.md): `path` when it exists, else the same
 /// folder's `supervisor.toml` for a missing `nodens.toml` and the other way round, else `path`.
@@ -65,9 +65,11 @@ pub async fn main(args: &[String]) -> i32 {
     let mut it = args.iter();
     let cmd = it.next().cloned().unwrap_or_default();
     let mut cfg_path = None;
+    let mut message = None;
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => cfg_path = it.next().cloned(),
+            "--message" => message = it.next().cloned(),
             _ => {
                 eprint!("{USAGE}");
                 return 2;
@@ -103,6 +105,20 @@ pub async fn main(args: &[String]) -> i32 {
         "check" => {
             println!("ok");
             0
+        }
+        "alert-test" => {
+            let msg = message.unwrap_or_else(|| "abhoth test alert, ignore".into());
+            let mut code = 0;
+            for (sink, r) in alert_test(&cfg, &msg).await {
+                match r {
+                    Ok(()) => println!("{sink}: sent"),
+                    Err(e) => {
+                        println!("{sink}: FAILED: {e}");
+                        code = 1;
+                    }
+                }
+            }
+            code
         }
         "run" => match run(cfg).await {
             Ok(()) => 0,
@@ -522,5 +538,64 @@ mod tests {
             "{e}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `alert-test`: one clearly labelled test notification to the alert sinks every rule uses by
+/// default (`[alerts] default_sinks`), straight from the config: no rule, no alert state.
+pub async fn alert_test(cfg: &Config, message: &str) -> Vec<(String, Result<(), String>)> {
+    let Some(a) = cfg.alerts.as_ref() else {
+        return vec![("alerts".into(), Err("no [alerts] in the config".into()))];
+    };
+    let (sinks, issues) = orca_alerts::sinks::from_config(&a.sinks);
+    let mut out: Vec<(String, Result<(), String>)> = issues
+        .into_iter()
+        .map(|i| ("config".to_string(), Err(i)))
+        .collect();
+    let n = test_notification(message, &a.default_sinks);
+    for name in &a.default_sinks {
+        match sinks.iter().find(|s| s.name() == name) {
+            Some(s) => out.push((name.clone(), s.send(&n).await)),
+            None => out.push((name.clone(), Err(format!("no sink '{name}' is configured")))),
+        }
+    }
+    out
+}
+
+fn test_notification(message: &str, sinks: &[String]) -> orca_alerts::Notification {
+    orca_alerts::Notification {
+        kind: orca_alerts::NotifyKind::Firing,
+        identity: "test/abhoth".into(),
+        rule: "test".into(),
+        severity: orca_alerts::Severity::Info,
+        title: "abhoth test alert".into(),
+        message: message.into(),
+        count: 1,
+        at: now_ms(),
+        children: vec![],
+        tag: "abhoth-test".into(),
+        sinks: sinks.to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod alert_test_tests {
+    const NO_ALERTS: &str = "[supervisor]\nserver = \"x\"\nname = \"X\"\n";
+    const NO_SINK: &str = "[supervisor]\nserver = \"x\"\nname = \"X\"\n[alerts]\nenabled = true\ndefault_sinks = [\"phone\"]\n";
+
+    #[tokio::test]
+    async fn alert_test_reports_missing_config_and_sinks() {
+        let cfg = super::Config::parse(NO_ALERTS).unwrap();
+        let r = super::alert_test(&cfg, "t").await;
+        assert!(
+            r[0].1.as_ref().unwrap_err().contains("no [alerts]"),
+            "{r:?}"
+        );
+        let cfg = super::Config::parse(NO_SINK).unwrap();
+        let r = super::alert_test(&cfg, "t").await;
+        assert!(r.iter().any(|(n, e)| n == "phone" && e.is_err()), "{r:?}");
+        let n = super::test_notification("abhoth test alert, ignore", &["phone".into()]);
+        assert_eq!(n.title, "abhoth test alert");
+        assert!(n.message.contains("ignore"));
     }
 }

@@ -49,6 +49,9 @@ pub struct Shared {
     pub events: broadcast::Sender<HostdEvent>,
     /// Cards away from the host driver (`card.away`), as on disk (`residence.json`).
     pub residence: Mutex<BTreeMap<String, files::AwayCard>>,
+    /// When the telemetry loop last finished a pass (epoch ms): the systemd watchdog is petted
+    /// from its own thread while this is recent ([`spawn_watchdog`]).
+    pub loop_progress: std::sync::atomic::AtomicI64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -80,6 +83,7 @@ impl Shared {
             telemetry: broadcast::channel(64).0,
             events: broadcast::channel(256).0,
             residence: Mutex::new(BTreeMap::new()),
+            loop_progress: std::sync::atomic::AtomicI64::new(now_ms()),
         })
     }
 
@@ -779,13 +783,9 @@ impl Default for Intervals {
 }
 
 /// The telemetry loop: samples, evaluates virtual sensors, feeds the clocks loop, publishes
-/// batches, writes the heartbeat and pings the systemd watchdog. Runs until cancelled.
-pub async fn telemetry_loop(
-    shared: Arc<Shared>,
-    mut collector: Collector,
-    iv: Intervals,
-    sd: Option<SdNotify>,
-) {
+/// batches, writes the heartbeat and records its progress for the watchdog thread
+/// ([`spawn_watchdog`]). Runs until cancelled.
+pub async fn telemetry_loop(shared: Arc<Shared>, mut collector: Collector, iv: Intervals) {
     let start = tokio::time::Instant::now();
     let mut last: BTreeMap<&'static str, tokio::time::Instant> = BTreeMap::new();
     let mut last_beat = start - Duration::from_secs(60);
@@ -832,6 +832,9 @@ pub async fn telemetry_loop(
             }
         }
         let _ = shared.telemetry.send(Arc::new(batch));
+        shared
+            .loop_progress
+            .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         if now.duration_since(last_beat) >= Duration::from_secs(5) {
             last_beat = now;
             if let Some(p) = &shared.paths
@@ -839,11 +842,47 @@ pub async fn telemetry_loop(
             {
                 eprintln!("hostd: heartbeat: {e}");
             }
-            if let Some(s) = &sd {
-                s.notify("WATCHDOG=1");
-            }
         }
     }
+}
+
+/// How long the telemetry loop may go without finishing a pass before systemd's watchdog is
+/// left to kill hostd. A pass is bounded by its subprocess timeouts (nvidia-smi 10 s; the BMC
+/// runs off the loop), so this only trips on a real hang.
+pub const LOOP_STALL_LIMIT_MS: i64 = 60_000;
+
+/// Pet systemd's watchdog? Only while the telemetry loop is making progress.
+pub fn should_pet(last_progress_ms: i64, now_ms: i64) -> bool {
+    now_ms - last_progress_ms <= LOOP_STALL_LIMIT_MS
+}
+
+/// Pets the systemd watchdog every 2 s from a plain thread, so a slow pass of the telemetry
+/// loop (nvidia-smi stalls while the driver binds a card or pins a big host buffer; the BMC
+/// SDR read) or busy async workers never get hostd killed. A loop stuck for
+/// [`LOOP_STALL_LIMIT_MS`] still does.
+pub fn spawn_watchdog(shared: Arc<Shared>, sd: Option<SdNotify>) {
+    let Some(sd) = sd else { return };
+    let _ = std::thread::Builder::new()
+        .name("hostd-watchdog".into())
+        .spawn(move || {
+            let mut warned = false;
+            loop {
+                let last = shared
+                    .loop_progress
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                if should_pet(last, now_ms()) {
+                    sd.notify("WATCHDOG=1");
+                    warned = false;
+                } else if !warned {
+                    eprintln!(
+                        "hostd: telemetry loop stalled for {} s: no longer petting the watchdog",
+                        (now_ms() - last) / 1000
+                    );
+                    warned = true;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
 }
 
 /// Logs controller events and republishes them as hostd events.

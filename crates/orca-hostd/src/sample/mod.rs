@@ -71,6 +71,9 @@ pub struct Collector {
     pub last_ok: BTreeMap<&'static str, TimestampMs>,
     /// GPUs passed through to VMs ([`crate::vmtele`]): merged into the GPU part by UUID.
     pub vm: Option<std::sync::Arc<crate::vmtele::VmTele>>,
+    /// The BMC read in flight: ipmitool can take many seconds (20 s timeout per call), so it
+    /// runs beside the loop and its result joins the first batch after it finishes.
+    bmc_task: Option<tokio::task::JoinHandle<Result<orca_sensors::samples::BmcSample, String>>>,
 }
 
 impl Collector {
@@ -83,6 +86,7 @@ impl Collector {
             errors: BTreeMap::new(),
             last_ok: BTreeMap::new(),
             vm: None,
+            bmc_task: None,
         }
     }
 
@@ -104,6 +108,18 @@ impl Collector {
             .get(uuid)
             .cloned()
             .unwrap_or_else(|| uuid.to_string())
+    }
+
+    /// Waits for a BMC read still in flight and puts it in `b` (one-shot `collect`).
+    pub async fn wait_bmc(&mut self, b: &mut TelemetryBatch) {
+        if let Some(t) = self.bmc_task.take() {
+            let ts = orca_sensors::now_ms();
+            let r = match t.await {
+                Ok(r) => r.map(|s| b.bmc = Some(s)),
+                Err(e) => Err(format!("bmc read: {e}")),
+            };
+            self.note("bmc", r, ts);
+        }
     }
 
     /// Samples the wanted parts. Failures are recorded in `errors` and leave the part absent.
@@ -142,11 +158,20 @@ impl Collector {
             b.hwmon = Some(hwmon::read(&self.sources.hwmon_dir, ts));
             self.note("hwmon", Ok(()), ts);
         }
-        if want.bmc && !self.sources.ipmitool.is_empty() {
-            let r = bmc::read(&self.sources.ipmitool, self.sources.bmc_fan_mode, ts)
-                .await
-                .map(|s| b.bmc = Some(s));
+        if self.bmc_task.as_ref().is_some_and(|t| t.is_finished())
+            && let Some(t) = self.bmc_task.take()
+        {
+            let r = match t.await {
+                Ok(r) => r.map(|s| b.bmc = Some(s)),
+                Err(e) => Err(format!("bmc read: {e}")),
+            };
             self.note("bmc", r, ts);
+        }
+        if want.bmc && !self.sources.ipmitool.is_empty() && self.bmc_task.is_none() {
+            let (cmd, mode) = (self.sources.ipmitool.clone(), self.sources.bmc_fan_mode);
+            self.bmc_task = Some(tokio::spawn(async move {
+                bmc::read(&cmd, mode, orca_sensors::now_ms()).await
+            }));
         }
         b
     }
@@ -171,4 +196,42 @@ pub fn batch_readings(b: &TelemetryBatch) -> Vec<(SensorId, Reading)> {
         out.extend(f.readings());
     }
     out
+}
+
+#[cfg(all(test, unix))]
+mod bmc_off_loop_tests {
+    use super::*;
+
+    /// A slow BMC (ipmitool taking seconds) never holds up a pass of the loop: its result
+    /// joins a later batch.
+    #[tokio::test]
+    async fn a_slow_bmc_read_does_not_block_the_pass() {
+        let mut c = Collector::new(Sources {
+            nvidia_smi: vec!["true".into()],
+            ipmitool: vec![
+                "sh".into(),
+                "-c".into(),
+                "sleep 2; echo 'CPU1 Temp | 40 degrees C | ok'".into(),
+                "ipmitool".into(),
+            ],
+            bmc_fan_mode: false,
+            proc_root: "/nonexistent".into(),
+            hwmon_dir: "/nonexistent".into(),
+        });
+        let want = Want {
+            gpu: false,
+            host: false,
+            hwmon: false,
+            bmc: true,
+        };
+        let t = std::time::Instant::now();
+        let b = c.collect(want).await;
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        assert!(b.bmc.is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let b = c.collect(want).await;
+        assert!(t.elapsed() < std::time::Duration::from_millis(3500));
+        let sdr = b.bmc.expect("the finished read joins this batch").sdr;
+        assert_eq!(sdr[0].name, "CPU1 Temp");
+    }
 }

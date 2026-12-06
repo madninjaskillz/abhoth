@@ -372,3 +372,13 @@ fn a_new_gpu_sample_replaces_the_cards_metrics() {
             .is_some()
     );
 }
+
+#[test]
+fn the_watchdog_is_petted_only_while_the_loop_makes_progress() {
+    use super::{LOOP_STALL_LIMIT_MS, should_pet};
+    // a slow pass (nvidia-smi stalled 10 s, the old kill) still gets petted
+    assert!(should_pet(1_000_000, 1_000_000 + 15_000));
+    assert!(should_pet(1_000_000, 1_000_000 + LOOP_STALL_LIMIT_MS));
+    // a loop stuck past the limit is left to systemd
+    assert!(!should_pet(1_000_000, 1_000_000 + LOOP_STALL_LIMIT_MS + 1));
+}

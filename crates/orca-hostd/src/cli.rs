@@ -462,12 +462,13 @@ async fn collect(o: &Opts) -> Result<(), String> {
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(o.interval_ms)).await;
         }
-        let b = c
+        let mut b = c
             .collect(Want {
                 bmc: !o.sources.ipmitool.is_empty(),
                 ..Want::ALL
             })
             .await;
+        c.wait_bmc(&mut b).await;
         if o.readings {
             for (id, r) in batch_readings(&b) {
                 println!(
@@ -550,11 +551,11 @@ async fn run(o: &Opts) -> Result<(), String> {
     };
     #[cfg(not(unix))]
     let collector = Collector::new(o.sources.clone());
+    crate::daemon::spawn_watchdog(shared.clone(), sd.clone());
     tokio::spawn(crate::daemon::telemetry_loop(
         shared.clone(),
         collector,
         crate::daemon::Intervals::default(),
-        sd.clone(),
     ));
     let ports = Arc::new(std::sync::Mutex::new(crate::sniff::PortMap::default()));
     tokio::spawn(crate::daemon::discovery_loop(
