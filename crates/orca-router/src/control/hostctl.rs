@@ -760,10 +760,22 @@ pub fn suggested_paths(c: &ControlConfig, server: &str) -> PathRules {
 /// still hold a placeholder after the server's variables are skipped.
 fn model_files(c: &ControlConfig, server: &str, expand: &dyn Fn(&str) -> String) -> Vec<String> {
     let mut out = Vec::new();
+    // A satellite VM loads what its passed-through cards' own server loads.
+    let on_server = |card: &str| {
+        c.cards.get(card).is_some_and(|cd| {
+            cd.server == server || cd.satellite.as_ref().is_some_and(|s| s.server == server)
+        })
+    };
+    let mut names: Vec<&str> = vec![server];
+    for cd in c.cards.values() {
+        if cd.satellite.as_ref().is_some_and(|s| s.server == server) {
+            names.push(cd.server.as_str());
+        }
+    }
     for m in c.models.values() {
         if m.servers
             .as_ref()
-            .is_some_and(|s| !s.iter().any(|x| x == server))
+            .is_some_and(|s| !s.iter().any(|x| names.contains(&x.as_str())))
         {
             continue;
         }
@@ -771,11 +783,7 @@ fn model_files(c: &ControlConfig, server: &str, expand: &dyn Fn(&str) -> String)
             let Some(e) = c.engines.get(eid) else {
                 continue;
             };
-            let here = e
-                .port
-                .cards()
-                .into_iter()
-                .any(|card| c.cards.get(card).is_some_and(|cd| cd.server == server));
+            let here = e.port.cards().into_iter().any(on_server);
             if !here || a.file.is_empty() {
                 continue;
             }
@@ -1130,6 +1138,21 @@ mod tests {
         let host_runs = runs("gpu");
         assert!(host_runs.iter().all(|t| t.contains("--cpuset-cpus=24-47")));
         assert!(host_runs.iter().any(|t| t.contains("--cpuset-mems")));
+        // The VM may read the model folders its cards load (a start checks the file first).
+        c.models
+            .get_mut("dense")
+            .unwrap()
+            .artifacts
+            .get_mut("ninfer")
+            .unwrap()
+            .file = "/opt/models/dense/dense.bin".into();
+        assert!(
+            suggested_paths(&c, "vm")
+                .read
+                .contains(&"/opt/models/dense".to_string()),
+            "{:#?}",
+            suggested_paths(&c, "vm")
+        );
         // A is not passed through: nothing of it in the VM.
         assert!(
             !commands_for(&c, "vm")

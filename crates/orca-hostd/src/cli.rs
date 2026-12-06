@@ -36,10 +36,11 @@ commands:
   policy-put    --policy FILE: build a policy from TOML, validate it against the limits and
                 send it to the running hostd (or, if none runs, save it as last-known-good)
   gpu-residence status|to-vm|to-host --card X [--vm N] [--stop-holders]
-  vm-watchdog status|clear [--card X]
                 move a GPU between the host's nvidia driver and VM N (VFIO); tells hostd
                 (card.away / card.back). Re-runnable; never reboots. --vm defaults to the VM
                 the residence file names.
+  vm-watchdog status|clear [--card X]
+                the VM watchdog's config and latched cards; clear unlatches a card
 
 options:
   --apps DIR          the apps pool root; defaults the paths below to DIR/abhoth/...

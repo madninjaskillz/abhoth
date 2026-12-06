@@ -414,3 +414,18 @@ fn thp_defrag_is_deferred_for_the_start_and_put_back() {
     to_vm(&mut f, &card(), "900", false).unwrap();
     assert!(!f.wrote.iter().any(|(p, _)| p == THP_DEFRAG));
 }
+
+/// A telemetry poll's nvidia-smi is not refused up front: the move waits for it after
+/// `-pm 0` (and, if it never lets go, puts the card back as with any holder).
+#[test]
+fn a_transient_nvidia_smi_is_waited_for_not_refused() {
+    let mut f = Fake::on_host();
+    f.holders = vec![Holder {
+        pid: 5,
+        comm: "nvidia-smi".into(),
+        container: None,
+    }];
+    let e = to_vm(&mut f, &card(), "900", true).unwrap_err();
+    assert!(!e.contains("outside containers"), "{e}");
+    assert_eq!(f.driver.as_deref(), Some(NVIDIA));
+}

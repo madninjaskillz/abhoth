@@ -162,6 +162,12 @@ fn is_persistenced(comm: &str) -> bool {
     "nvidia-persistenced".starts_with(comm) && comm.len() >= 15
 }
 
+/// A short-lived query tool (a telemetry poll's `nvidia-smi`): not a reason to refuse; the
+/// wait for no holders after `-pm 0` lets it finish.
+fn is_transient(comm: &str) -> bool {
+    comm == "nvidia-smi"
+}
+
 fn hostd_note<S: Sys + ?Sized>(sys: &mut S, msg: ToHostd) -> Option<FromHostd> {
     match sys.hostd(msg) {
         Ok(FromHostd::Error { message, .. }) => {
@@ -236,7 +242,7 @@ pub fn to_vm<S: Sys + ?Sized>(
             .sys
             .holders(&devs)
             .into_iter()
-            .filter(|h| !is_persistenced(&h.comm))
+            .filter(|h| !is_persistenced(&h.comm) && !is_transient(&h.comm))
             .collect();
         let loose: Vec<String> = holders
             .iter()

@@ -8,14 +8,20 @@
 #   abhoth-rollback-vm --undo     card B -> VM 900, pin cleared, watchdog latch cleared
 #   abhoth-rollback-vm --boot     at boot: --undo unless the card is pinned to the host
 #   options: --card B --vm 900 --auto (run by the watchdog; same as the default)
+#            --container ninfer-b --port 8096 --guest root@10.77.0.11: the card's engine and
+#            the VM, to check the engine really stopped and really answers again
 #
-# Exit 0 = the card is where it was asked to be and its engine answers again.
+# Exit 0 = the card is where it was asked to be and its engine answers there.
 set -uo pipefail
 
 CARD=B
 VM=900
+CONTAINER=ninfer-b
+PORT=8096
+GUEST=root@10.77.0.11
 MODE=host
 ABHOTH=${ABHOTH_DIR:-/mnt/Apps/abhoth}
+APPS=$(dirname "$ABHOTH")
 HOSTD="$ABHOTH/bin/abhoth-hostd"
 STATE="$ABHOTH/state"
 ROUTER=${ABHOTH_ROUTER:-http://127.0.0.1:8098}
@@ -33,7 +39,10 @@ while [ $# -gt 0 ]; do
         --auto) MODE=host ;;
         --card) CARD=$2; shift ;;
         --vm) VM=$2; shift ;;
-        -h|--help) sed -n 2,13p "$0"; exit 0 ;;
+        --container) CONTAINER=$2; shift ;;
+        --port) PORT=$2; shift ;;
+        --guest) GUEST=$2; shift ;;
+        -h|--help) sed -n 2,14p "$0"; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -52,14 +61,15 @@ api() { # METHOD PATH [BODY]
         -H 'Content-Type: application/json' ${b:+-d "$b"} -w '\n%{http_code}' "$ROUTER$p"
 }
 
-card_field() { # FIELD: card's field in /live
+card_field() { # FIELD: the card's field in /live
     api GET /live | sed '$d' | python3 -c "import json,sys; print(json.load(sys.stdin)['cards']['$CARD'].get('$1'))" 2>/dev/null
 }
 
 wait_router() {
     local t=0
     until [ "$(api GET /live | tail -n1)" = 200 ]; do
-        if [ "$BOOT" = 1 ] && [ -n "$ROUTER_CONTAINER" ]             && [ "$(docker inspect -f '{{.State.Running}}' "$ROUTER_CONTAINER" 2>/dev/null)" = false ]; then
+        if [ "$BOOT" = 1 ] && [ -n "$ROUTER_CONTAINER" ] \
+            && [ "$(docker inspect -f '{{.State.Running}}' "$ROUTER_CONTAINER" 2>/dev/null)" = false ]; then
             log "router container $ROUTER_CONTAINER is not running: starting it"
             docker start "$ROUTER_CONTAINER" >/dev/null 2>&1 || true
         fi
@@ -83,24 +93,54 @@ set_card() { # offline|online: retried while a switch runs
     done
 }
 
-wait_engine() { # off|up, with a timeout in s
-    local want=$1 lim=$2 t=0 e h
+# The engine's container runs on the host / in the VM (an unreachable VM: it does not).
+on_host() { [ -n "$(docker ps -q -f "name=^${CONTAINER}$")" ]; }
+in_vm() {
+    local out
+    out=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$GUEST" docker ps -q -f "name=^${CONTAINER}\$" 2>/dev/null)
+    [ -n "$out" ]
+}
+answers() { # host|vm: the engine's /health says ok there
+    local h=127.0.0.1
+    [ "$1" = vm ] && h=${GUEST#*@}
+    curl -s -m 5 "http://$h:$PORT/health" 2>/dev/null | grep -q ok
+}
+
+wait_engine() { # off | up-host | up-vm, with a timeout in s
+    local want=$1 lim=$2 t=0
+    # /live can show the old state for a moment after a card change is queued
+    sleep 5
     while :; do
-        e=$(card_field engine); h=$(card_field healthy)
-        if [ "$want" = off ] && [ "$e" = off ]; then return 0; fi
-        if [ "$want" = up ] && [ "$e" != off ] && [ -n "$e" ] && [ "$e" != None ] && [ "$h" = True ] \
-            && [ "$(card_field detail)" = ready ]; then return 0; fi
+        case "$want" in
+            off) [ "$(card_field engine)" = off ] && ! on_host && ! in_vm && return 0 ;;
+            up-*) answers "${want#up-}" && [ "$(card_field healthy)" = True ] \
+                && [ "$(card_field detail)" = ready ] && return 0 ;;
+        esac
         t=$((t + 10)); [ $t -gt "$lim" ] && return 1
         sleep 10
     done
 }
 
-where() { "$HOSTD" --apps "$(dirname "$ABHOTH")" gpu-residence status --card "$CARD" 2>/dev/null; }
+where() { "$HOSTD" gpu-residence status --card "$CARD" --apps "$APPS" 2>/dev/null; }
+
+# Containers a move stops because they hold the card (an NVML exporter) start again after it.
+restart_holders() { # the container ids that ran before the move
+    local id name
+    for id in $1; do
+        name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null) || continue
+        [ "$name" = "/$CONTAINER" ] && continue
+        if [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = false ]; then
+            log "starting ${name#/} again (the move stopped it)"
+            docker start "$id" >/dev/null 2>&1 || log "could not start ${name#/}"
+        fi
+    done
+}
 
 move() { # host|vm
-    local args=(gpu-residence "to-$1" --card "$CARD" --vm "$VM" --stop-holders)
+    local args=(gpu-residence "to-$1" --card "$CARD" --vm "$VM" --stop-holders --apps "$APPS")
     log "moving: abhoth-hostd ${args[*]}"
-    "$HOSTD" --apps "$(dirname "$ABHOTH")" "${args[@]}" >>"$LOG" 2>&1 || return 1
+    # 9>&-: the VM's qemu (started by the move) must not inherit the lock
+    "$HOSTD" "${args[@]}" >>"$LOG" 2>&1 9>&- || return 1
 }
 
 if [ "$MODE" = boot ]; then
@@ -111,28 +151,34 @@ if [ "$MODE" = boot ]; then
     MODE=vm
 fi
 
+# hostd (the move tells it) must answer
+t=0
+until [ -S /run/abhoth/hostd.sock ]; do
+    t=$((t + 10)); [ $t -gt 1800 ] && die "hostd socket not up after 30 min"
+    sleep 10
+done
 wait_router
 log "start: card $CARD -> $MODE (vm $VM); now: $(where | tr '\n' ' ' | head -c 200)"
 if [ "$MODE" = host ]; then
     echo host >"$PIN"
 else
     rm -f "$PIN"
-    "$HOSTD" --apps "$(dirname "$ABHOTH")" vm-watchdog clear --card "$CARD" >>"$LOG" 2>&1 || true
+    "$HOSTD" vm-watchdog clear --card "$CARD" --apps "$APPS" >>"$LOG" 2>&1 || true
 fi
 
 set_card offline
-wait_engine off 900 || die "engine on card $CARD did not stop in 15 min"
-# the router polls telemetry every 15 s: let it settle before the card disappears
-sleep 5
+wait_engine off 900 || die "engine on card $CARD did not stop in 15 min (card left offline)"
 
+before=$(docker ps -q)
 if ! move "$MODE"; then
+    restart_holders "$before"
     log "move to $MODE failed; bringing the card back online where it is"
     set_card online
-    wait_engine up 1800 || true
     die "move to $MODE failed (see $LOG); card $CARD left where it was"
 fi
+restart_holders "$before"
 # the router's next telemetry poll sees the card where it is now
 sleep 20
 set_card online
-wait_engine up 2400 || die "engine on card $CARD not ready 40 min after the move"
+wait_engine "up-$MODE" 2400 || die "engine on card $CARD not answering 40 min after the move"
 log "done: card $CARD on $MODE, engine ready"
