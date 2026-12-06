@@ -15,6 +15,9 @@
 //! - **Fresh only:** a sample older than [`STALE_MS`] is dropped. A silent or dead VM therefore
 //!   means a *missing* temperature, never a stale one: hostd pushes nothing for that fan and the
 //!   ESP fails it safe (100%) after its own timeout. Values are never invented.
+//! - **Xid lines:** the sender also forwards the guest kernel's NVIDIA Xid reports as
+//!   `xid,<uuid>,<code>,<bus>,<text>` lines (the VM watchdog acts on them, see
+//!   [`crate::vmwatch`]). They are kept apart from the samples until the watchdog takes them.
 //! - **One way:** hostd only reads. Lines that do not parse are counted and dropped; a guest can
 //!   only report numbers about the GPU it holds (sanity limits below).
 
@@ -32,6 +35,46 @@ pub const STALE_MS: i64 = 3_000;
 /// Temperatures outside this range are treated as garbage, not as readings.
 const TEMP_RANGE: (f64, f64) = (-20.0, 130.0);
 
+/// At most this many Xid reports wait for the watchdog (older ones are dropped).
+const MAX_XIDS: usize = 64;
+
+/// An NVIDIA Xid the guest kernel reported for a card it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Xid {
+    pub uuid: String,
+    pub code: u32,
+    /// The card's bus address in the VM.
+    pub bus: String,
+    /// The rest of the kernel line (shortened).
+    pub detail: String,
+    pub at: TimestampMs,
+    pub source: String,
+}
+
+/// `xid,<uuid>,<code>,<bus>,<text>` (the text may hold anything but a newline).
+pub fn parse_xid(line: &str, source: &str, now: TimestampMs) -> Result<Xid, String> {
+    let rest = line.strip_prefix("xid,").ok_or("not an xid line")?;
+    let mut f = rest.splitn(4, ',');
+    let uuid = f.next().unwrap_or("").trim();
+    let code = f.next().unwrap_or("").trim();
+    let bus = f.next().unwrap_or("").trim();
+    let detail = f.next().unwrap_or("").trim();
+    if !uuid.starts_with("GPU-") || uuid.len() > 64 {
+        return Err(format!("xid line: bad uuid {uuid:?}"));
+    }
+    let code: u32 = code
+        .parse()
+        .map_err(|_| format!("xid line: bad code {code:?}"))?;
+    Ok(Xid {
+        uuid: uuid.to_string(),
+        code,
+        bus: bus.chars().take(32).collect(),
+        detail: detail.chars().take(200).collect(),
+        at: now,
+        source: source.to_string(),
+    })
+}
+
 /// What one source (one VM's socket) has done lately.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourceState {
@@ -47,6 +90,7 @@ struct Inner {
     /// UUID → (sample, source).
     samples: BTreeMap<String, (GpuSample, String)>,
     sources: BTreeMap<String, SourceState>,
+    xids: Vec<Xid>,
 }
 
 /// The latest samples from every VM.
@@ -80,6 +124,24 @@ impl VmTele {
         let st = g.sources.entry(source.to_string()).or_default();
         if line.is_empty() {
             return Ok(());
+        }
+        if line.starts_with("xid,") {
+            return match parse_xid(line, source, now) {
+                Ok(x) => {
+                    st.lines += 1;
+                    st.last_line = Some(now);
+                    if g.xids.len() >= MAX_XIDS {
+                        g.xids.remove(0);
+                    }
+                    g.xids.push(x);
+                    Ok(())
+                }
+                Err(e) => {
+                    st.bad_lines += 1;
+                    st.last_error = Some(e.clone());
+                    Err(e)
+                }
+            };
         }
         match gpu::parse_line(line, now) {
             Ok(s) => {
@@ -126,6 +188,11 @@ impl VmTele {
             .filter(|(s, _)| now - s.ts <= STALE_MS)
             .map(|(s, _)| s.clone())
             .collect()
+    }
+
+    /// The Xid reports received since the last call (oldest first).
+    pub fn take_xids(&self) -> Vec<Xid> {
+        std::mem::take(&mut lock(&self.inner).xids)
     }
 
     pub fn sources(&self) -> BTreeMap<String, SourceState> {
@@ -278,6 +345,27 @@ mod tests {
             .expect("FIELDS= line")
             .trim_matches('"');
         assert_eq!(fields, gpu::QUERY_FIELDS.join(","));
+    }
+
+    #[test]
+    fn xid_lines_are_kept_for_the_watchdog_not_as_samples() {
+        let t = VmTele::new();
+        t.ingest(
+            "900",
+            "xid,GPU-284c4e20-6c12-86a9-fbe9-586dfd07fb32,31,0000:01:00.0,pid=97444, name=kworker/29:0, FaultVA 0x7fdffa0e9000",
+            1_000,
+        )
+        .unwrap();
+        assert!(t.ingest("900", "xid,GPU-x,notanumber,b,c", 1_001).is_err());
+        assert!(t.ingest("900", "xid,nonsense,31,b,c", 1_002).is_err());
+        assert!(t.fresh(1_000).is_empty(), "an Xid is not a sample");
+        let x = t.take_xids();
+        assert_eq!(x.len(), 1);
+        assert_eq!(x[0].code, 31);
+        assert_eq!(x[0].bus, "0000:01:00.0");
+        assert!(x[0].detail.contains("FaultVA"), "{:?}", x[0]);
+        assert!(t.take_xids().is_empty(), "taken once");
+        assert_eq!(t.sources()["900"].bad_lines, 2);
     }
 
     #[test]

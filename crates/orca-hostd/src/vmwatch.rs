@@ -14,6 +14,13 @@
 //! (`abhoth-hostd vm-watchdog clear --card B`, which `abhoth-rollback-vm --undo` runs).
 //! The config is `vm-watchdog.toml` next to the limits file (root-owned); none = off.
 //!
+//! **Xid (2026-12-06):** an NVIDIA Xid the guest kernel reports for a watched card (forwarded
+//! by the VM's telemetry sender) is an incident: the card latches L1 and its `xid_step_down`
+//! command runs (lower that card's HBM clock a few steps, live, and keep it as the default);
+//! then a Critical `vm.watchdog` event names the card, the Xid code and the new clock. Xids of
+//! the same card within `xid_debounce_s` of an incident are the same fault: logged, no second
+//! step-down. Nothing restarts the VM for an Xid: a card that stays wedged is a human's call.
+//!
 //! **One shared VM (phase 1c):** with a `[vm]` table, an L2 on any card is a VM-wide fault:
 //! every watched card that is away latches L2 with it and `[vm] rollback` runs once (all the
 //! cards go home together; a move restarts the VM anyway). L1 stays per card (the HBM
@@ -52,6 +59,9 @@ fn d_remind() -> u64 {
 fn d_true() -> bool {
     true
 }
+fn d_xid_debounce() -> u64 {
+    600
+}
 
 /// One watched card.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -78,6 +88,12 @@ pub struct CardRule {
     /// argv of the L2 command (empty: L2 only alerts).
     #[serde(default)]
     pub rollback: Vec<String>,
+    /// argv run on an Xid incident, with `--xid <code>` appended (empty: an Xid only alerts).
+    #[serde(default)]
+    pub xid_step_down: Vec<String>,
+    /// Xids of this card within this long of an incident belong to it (no second step-down).
+    #[serde(default = "d_xid_debounce")]
+    pub xid_debounce_s: u64,
 }
 
 /// The VM the watched cards share.
@@ -257,6 +273,80 @@ pub fn decide(
     }
 }
 
+/// What an Xid report means for its card's watch.
+#[derive(Debug, Clone, PartialEq)]
+pub enum XidVerdict {
+    /// No watched card has this UUID.
+    Unwatched,
+    /// Part of the incident that began at the given time (no action).
+    SameIncident(TimestampMs),
+    /// A new incident: latch, step down, alert.
+    Incident,
+}
+
+/// One Xid against the last incident of its card (`last`: when that began).
+pub fn xid_verdict(
+    rule: Option<&CardRule>,
+    last: Option<TimestampMs>,
+    now: TimestampMs,
+) -> XidVerdict {
+    let Some(rule) = rule else {
+        return XidVerdict::Unwatched;
+    };
+    match last {
+        Some(t) if now - t < rule.xid_debounce_s as i64 * 1000 => XidVerdict::SameIncident(t),
+        _ => XidVerdict::Incident,
+    }
+}
+
+/// The alert text of an Xid incident, from the step-down command's result (its last line
+/// says what it did, e.g. `HBM 1026 -> 972 MHz (NDIV 76 -> 72), kept as the default`).
+pub fn xid_message(card: &str, x: &crate::vmtele::Xid, result: &Result<String, String>) -> String {
+    let what = match result {
+        Ok(s) if s.is_empty() => "no step-down configured".to_string(),
+        Ok(s) => format!("stepped down: {s}"),
+        Err(e) => format!("step-down FAILED: {e}"),
+    };
+    let detail: String = x.detail.chars().take(120).collect();
+    format!("card {card}: Xid {} ({detail}): {what}", x.code)
+}
+
+/// Run an Xid step-down: `Ok(last line of its output)`, or `Err` with the failure.
+async fn xid_step_down(argv: &[String], code: u32) -> Result<String, String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Ok(String::new());
+    };
+    let out = tokio::process::Command::new(prog)
+        .args(args)
+        .arg("--xid")
+        .arg(code.to_string())
+        .kill_on_drop(false)
+        .output()
+        .await
+        .map_err(|e| format!("{prog}: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let last = |t: &str| {
+        t.lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(200)
+            .collect::<String>()
+    };
+    if out.status.success() {
+        Ok(last(&text))
+    } else {
+        Err(format!(
+            "{}: {}",
+            out.status,
+            last(&format!("{text}\n{err}"))
+        ))
+    }
+}
+
 /// The running watchdog: reads the VM telemetry and residence every 2 s.
 pub fn spawn(
     shared: Arc<crate::daemon::Shared>,
@@ -268,12 +358,23 @@ pub fn spawn(
         let mut tracks: BTreeMap<String, Track> = BTreeMap::new();
         let mut reminded: BTreeMap<String, TimestampMs> = BTreeMap::new();
         let mut warned = String::new();
+        let mut xid_last: BTreeMap<String, TimestampMs> = BTreeMap::new();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             tick.tick().await;
+            // Taken every tick, so a paused watchdog does not act on old reports later.
+            let xids = vm.take_xids();
             let cfg = match Config::load(&config) {
                 Ok(Some(c)) if c.enabled => c,
-                Ok(_) => continue,
+                Ok(_) => {
+                    for x in &xids {
+                        eprintln!(
+                            "hostd: vm-watchdog off: Xid {} on {} ({}) not acted on",
+                            x.code, x.uuid, x.detail
+                        );
+                    }
+                    continue;
+                }
                 Err(e) => {
                     if e != warned {
                         eprintln!("hostd: vm-watchdog: {e}");
@@ -284,6 +385,68 @@ pub fn spawn(
             };
             let now = orca_sensors::now_ms();
             let mut l = load_latches(&latches);
+            for x in xids {
+                let rule = cfg
+                    .cards
+                    .iter()
+                    .find(|r| r.uuid.eq_ignore_ascii_case(&x.uuid));
+                let card = rule
+                    .map(|r| r.card.clone())
+                    .unwrap_or_else(|| x.uuid.clone());
+                match xid_verdict(rule, xid_last.get(&card).copied(), now) {
+                    XidVerdict::Unwatched => {
+                        shared.event(
+                            "vm.watchdog",
+                            orca_sensors::feed::Severity::Critical,
+                            format!("unwatched GPU {}: Xid {} ({})", x.uuid, x.code, x.detail),
+                            serde_json::json!({"card": card, "xid": x.code, "action": "xid"}),
+                        );
+                    }
+                    XidVerdict::SameIncident(t) => {
+                        eprintln!(
+                            "hostd: vm-watchdog: card {card}: Xid {} ({}) is part of the incident from {}s ago",
+                            x.code,
+                            x.detail,
+                            (now - t) / 1000
+                        );
+                    }
+                    XidVerdict::Incident => {
+                        let rule = rule.expect("watched");
+                        xid_last.insert(card.clone(), now);
+                        if l.get(&card).is_none_or(|x| x.level < 1) {
+                            l.insert(
+                                card.clone(),
+                                Latch {
+                                    level: 1,
+                                    since: now,
+                                    reason: format!("Xid {}", x.code),
+                                },
+                            );
+                            if let Err(e) = save_latches(&latches, &l) {
+                                eprintln!("hostd: vm-watchdog: {}: {e}", latches.display());
+                            }
+                        }
+                        reminded.insert(card.clone(), now);
+                        let shared = shared.clone();
+                        let argv = rule.xid_step_down.clone();
+                        tokio::spawn(async move {
+                            let r = xid_step_down(&argv, x.code).await;
+                            let msg = xid_message(&card, &x, &r);
+                            eprintln!("hostd: vm-watchdog: {msg}");
+                            shared.event(
+                                "vm.watchdog",
+                                orca_sensors::feed::Severity::Critical,
+                                msg,
+                                serde_json::json!({
+                                    "card": card, "level": 1, "xid": x.code, "bus": x.bus,
+                                    "action": "xid step-down", "ok": r.is_ok(),
+                                    "result": match &r { Ok(s) | Err(s) => s.clone() },
+                                }),
+                            );
+                        });
+                    }
+                }
+            }
             let fresh = vm.fresh(now);
             let away = shared.away_cards();
             for rule in &cfg.cards {
@@ -428,6 +591,76 @@ mod tests {
             core_c: Some(core),
             ..Default::default()
         }
+    }
+
+    fn xid(code: u32, detail: &str) -> crate::vmtele::Xid {
+        crate::vmtele::Xid {
+            uuid: "GPU-b".into(),
+            code,
+            bus: "0000:02:00.0".into(),
+            detail: detail.into(),
+            at: 0,
+            source: "900".into(),
+        }
+    }
+
+    #[test]
+    fn an_xid_is_one_incident_until_the_debounce_ends() {
+        let r = rule();
+        assert_eq!(r.xid_debounce_s, 600, "the default");
+        assert_eq!(xid_verdict(None, None, 5), XidVerdict::Unwatched);
+        assert_eq!(xid_verdict(Some(&r), None, 1_000), XidVerdict::Incident);
+        // the same fault reports again a second later and ten minutes less a second later
+        assert_eq!(
+            xid_verdict(Some(&r), Some(1_000), 2_000),
+            XidVerdict::SameIncident(1_000)
+        );
+        assert_eq!(
+            xid_verdict(Some(&r), Some(1_000), 600_999),
+            XidVerdict::SameIncident(1_000)
+        );
+        assert_eq!(
+            xid_verdict(Some(&r), Some(1_000), 601_000),
+            XidVerdict::Incident
+        );
+    }
+
+    #[test]
+    fn the_xid_alert_names_the_card_the_code_and_the_new_clock() {
+        let x = xid(31, "FaultVA 0x7fdffa0e9000");
+        let m = xid_message(
+            "A",
+            &x,
+            &Ok("HBM 1026 -> 972 MHz (NDIV 76 -> 72), kept as the default".into()),
+        );
+        assert_eq!(
+            m,
+            "card A: Xid 31 (FaultVA 0x7fdffa0e9000): stepped down: HBM 1026 -> 972 MHz (NDIV 76 -> 72), kept as the default"
+        );
+        assert!(
+            xid_message("A", &x, &Err("exit 1: no ssh".into()))
+                .contains("step-down FAILED: exit 1")
+        );
+        assert!(xid_message("A", &x, &Ok(String::new())).contains("no step-down configured"));
+    }
+
+    #[tokio::test]
+    async fn the_xid_step_down_gets_the_code_and_reports_its_last_line() {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "echo working; echo \"done $1 $2\"".into(),
+            "sh".into(),
+        ];
+        assert_eq!(xid_step_down(&argv, 31).await, Ok("done --xid 31".into()));
+        let bad = vec![
+            "/bin/sh".to_string(),
+            "-c".into(),
+            "echo nope >&2; exit 3".into(),
+        ];
+        let e = xid_step_down(&bad, 31).await.unwrap_err();
+        assert!(e.contains("nope"), "{e}");
+        assert_eq!(xid_step_down(&[], 31).await, Ok(String::new()));
     }
 
     #[test]

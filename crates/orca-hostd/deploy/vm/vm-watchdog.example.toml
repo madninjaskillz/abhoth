@@ -19,4 +19,11 @@ escalate_s = 180     # still hot this long after L1 -> L2
 lost_s = 120         # VM telemetry silent this long -> L2
 boot_grace_s = 1800  # ...or this long after the card went away, before its first sample
 step_down = ["/mnt/Apps/abhoth/bin/abhoth-vm-stepdown", "--guest", "root@10.77.0.11", "--uuid", "GPU-bc06470a-f862-e844-a068-285503151549", "--container", "ninfer-b"]
+# An NVIDIA Xid on the card (the guest sender forwards the kernel's Xid lines): latch L1, run
+# this with `--xid <code>` appended (lower the HBM clock 4 steps = 54 MHz, never below NDIV 71
+# = 958 MHz, live, and keep it in the guest's hbm-oc.conf), then a Critical alert with the
+# card, the code and the new clock. Xids within xid_debounce_s of an incident are the same one.
+# The VM is never restarted for an Xid.
+xid_step_down = ["/mnt/Apps/abhoth/bin/abhoth-vm-stepdown", "--guest", "root@10.77.0.11", "--uuid", "GPU-bc06470a-f862-e844-a068-285503151549", "--container", "ninfer-b", "--lower", "4", "--floor", "71", "--persist", "--log", "/mnt/Apps/abhoth/log/xid-stepdown.log"]
+xid_debounce_s = 600
 # rollback: unused with [vm] (the VM-wide one runs)
