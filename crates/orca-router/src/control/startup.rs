@@ -935,7 +935,8 @@ impl live::Actions for OrchActions {
             reason: format!("card {card} {state} by {who}"),
             caller,
             action,
-            allow_empty: false,
+            // taking a card offline is an explicit admin act, even for the last serving card
+            allow_empty: action == Action::Offline,
         };
         let orch = self.orch.clone();
         tokio::spawn(async move {

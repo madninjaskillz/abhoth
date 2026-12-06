@@ -1039,6 +1039,20 @@ async fn an_empty_layout_needs_allow_empty_and_an_admin_switch() {
     assert_eq!(r.host.calls_like("stop"), ["stop A"]);
 }
 
+/// An admin taking the last serving card offline is not refused (abhoth-rollback-vm offlines
+/// every card of the shared VM before a move; 2026-12-06 the router refused the second).
+#[tokio::test(start_paused = true)]
+async fn the_last_serving_card_can_be_taken_offline() {
+    let off = || spec(CardSpec::off(), CardSpec::off());
+    let r = rig(spec(tp(), CardSpec::off()));
+    let mut o = req("cards-free", off());
+    o.allow_empty = true;
+    o.action = Action::Offline;
+    let j = r.orch.switch(o).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
+    assert_eq!(r.host.calls_like("stop"), ["stop A"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn on_demand_from_tp_replaces_the_spanning_instance() {
     use super::ondemand_switch::{Ask, InProcess, OnDemandSwitcher};

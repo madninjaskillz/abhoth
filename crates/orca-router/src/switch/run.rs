@@ -205,7 +205,9 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             .preconditions(&req.target)
             .await
             .map_err(Fail::Refused)?;
-        let empty_ok = req.allow_empty && req.action == Action::Switch;
+        // An admin switch to an `allow_empty` layout, or an admin taking a card offline (the
+        // last serving one included: abhoth-rollback-vm offlines every card of the VM it moves).
+        let empty_ok = req.allow_empty && matches!(req.action, Action::Switch | Action::Offline);
         if !empty_ok && self.serving(&req.target).is_empty() && !self.serving(&prev).is_empty() {
             return Err(Fail::Refused(format!(
                 "{} would leave no card serving",
