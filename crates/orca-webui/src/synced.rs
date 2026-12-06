@@ -527,6 +527,13 @@ impl Synced {
         let Some(e) = inner.sessions.get_mut(&(uid, key)) else {
             return;
         };
+        // Already in the snapshot: the device sends an event and the snapshot it triggers
+        // (RESNAP) in either order, so a snapshot taken after the event can arrive first. Kept,
+        // the event would count its question or approval a second time (CI flake: 4 pending
+        // items for 2), until the next snapshot.
+        if ev.seq <= e.snapshot["lastSeq"].as_i64().unwrap_or(0) {
+            return;
+        }
         if e.events.len() >= MAX_EVENTS {
             e.events.pop_front();
         }
@@ -1036,6 +1043,48 @@ mod tests {
             at: String::new(),
             data,
         }
+    }
+
+    #[tokio::test]
+    async fn an_event_the_snapshot_already_has_is_not_counted_again() {
+        let s = Synced::new(None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        s.attach(1, "dev1", "PC", tx);
+        // The snapshot taken after events 6 and 7 arrives before them.
+        s.upsert(
+            1,
+            ("dev1", "PC", "windows"),
+            "p1",
+            "openorca",
+            json!({"lastSeq": 7,
+                "pendingQuestions": [{"id": "q1", "question": "Which?", "options": []}],
+                "pendingPermissions": [{"id": "perm1", "tool": "bash", "risk": "high"}]}),
+        );
+        s.event(
+            1,
+            "dev1",
+            "p1",
+            ev(
+                6,
+                types::QUESTION,
+                json!({"id": "q1", "question": "Which?", "options": []}),
+            ),
+        );
+        s.event(
+            1,
+            "dev1",
+            "p1",
+            ev(7, types::PERMISSION, json!({"id": "perm1", "tool": "bash"})),
+        );
+        assert_eq!(s.pending(1).len(), 2);
+        // A later event still counts.
+        s.event(
+            1,
+            "dev1",
+            "p1",
+            ev(8, types::QUESTION_RESOLVED, json!({"id": "q1"})),
+        );
+        assert_eq!(s.pending(1).len(), 1);
     }
 
     #[tokio::test]

@@ -664,9 +664,7 @@ async fn slow_health_answer_under_load_is_alive() {
 
 #[tokio::test]
 async fn refused_connection_is_down_at_once() {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
+    let port = orca_testkit::closed_port();
     assert!(
         !probe(&format!("http://127.0.0.1:{port}/v1"), 100, 3000)
             .is_healthy("B")

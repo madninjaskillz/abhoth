@@ -21,6 +21,12 @@ detect = { process = { argv_any = "run_daily.sh", label_arg = "--channel", label
 effects = [ { block_switch = "server:gpu" }, { block_on_demand = "server:gpu" } ]
 "#;
 
+/// A calendar with nothing on it: for tests that check what blocks "now" against the real
+/// clock, where FILE's daily AI News (06:45-08:30 UK with its lead) would block switches too.
+const EMPTY: &str = "[calendar]
+enabled = true
+";
+
 fn svc(text: &str) -> (tempfile::TempDir, Arc<CalendarService>) {
     let d = tempfile::tempdir().unwrap();
     let file = d.path().join("calendar.toml");
@@ -161,7 +167,7 @@ fn edits_keep_comments_back_up_audit_and_refuse_stale_revs_and_errors() {
 
 #[test]
 fn event_keys_are_shown_once_hashed_audited_and_only_good_inside_their_event() {
-    let (_d, s) = svc(FILE);
+    let (_d, s) = svc(EMPTY);
     // A one-off running now, reserving B, with a key that may lease and switch to one layout.
     let e = entry(
         json!({"title": "pipeline test", "at": local_now(&s, -60), "duration": "30m",

@@ -366,6 +366,27 @@ pub struct OnDemandConfig {
     pub max_switches_per_principal_per_hour: u32,
     /// Cards an on-demand switch never picks (dense-pi's card, a card on `on_demand = false`).
     pub exclude_cards: Vec<String>,
+    /// The 06:45-07:30 UK quiet window (no on-demand switches, no return to the home layout,
+    /// no canary). Always on in a real router: not read from or written to router.json. Tests
+    /// that are not about the window turn it off, so they pass at any time of day (CI runs at
+    /// 06:45 failed with "AI News runs at 07:00, no switches").
+    #[serde(skip, default = "quiet_window_default")]
+    pub quiet_window: bool,
+}
+
+fn quiet_window_default() -> bool {
+    true
+}
+
+impl OnDemandConfig {
+    /// [`crate::ondemand::quiet`] at `epoch`, unless the quiet window is off.
+    pub fn quiet(&self, epoch: f64) -> Option<u64> {
+        if self.quiet_window {
+            crate::ondemand::quiet(epoch)
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for OnDemandConfig {
@@ -393,6 +414,7 @@ impl Default for OnDemandConfig {
             max_switches_per_hour: 4,
             max_switches_per_principal_per_hour: 2,
             exclude_cards: Vec::new(),
+            quiet_window: true,
         }
     }
 }

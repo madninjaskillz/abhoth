@@ -292,9 +292,7 @@ async fn a_plain_server_is_not_a_router_and_a_dead_one_is_an_error() {
     // Answers 404 on the well-known path.
     let (root, _) = serve_once("/v1/models", json!({"data": []})).await;
     assert_eq!(identify(&root, &probe_client()).await, Ok(None));
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let dead = format!("http://{}", l.local_addr().unwrap());
-    drop(l);
+    let dead = format!("http://127.0.0.1:{}", orca_testkit::closed_port());
     assert!(identify(&dead, &probe_client()).await.is_err());
 }
 
@@ -505,9 +503,8 @@ async fn a_config_made_while_the_router_was_down_gets_its_model_when_asked_again
     c.lm_studio.api_key = "abk_test_key_0123456789abcdef".into();
     // config.json in router mode: no models, the router names them
     assert!(c.lm_studio.models.is_empty());
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    c.lm_studio.base_url = format!("http://{}/v1", l.local_addr().unwrap());
-    drop(l);
+    let port = orca_testkit::closed_port();
+    c.lm_studio.base_url = format!("http://127.0.0.1:{port}/v1");
     // router down: nothing yet
     assert!(resolve_model(&c, &probe_client()).await.is_none());
     let doc = json!({"principal": "user:j#1",

@@ -140,16 +140,6 @@ async fn hostui_bench_runs_a_suite_in_its_own_home_and_records_the_row_with_toke
         eprintln!("python is not on PATH: skipped");
         return;
     }
-    let window = orca_webui::bench::time::in_quiet_window(
-        std::time::SystemTime::now(),
-        std::time::Duration::from_secs(300),
-        6 * 60 + 45,
-        7 * 60 + 30,
-    );
-    if window {
-        eprintln!("inside the bench's quiet window (06:45-07:30 UK): skipped");
-        return;
-    }
     let server = FakeOpenAi::start(vec![
         // The run's session starts with a probe ("hi").
         Reply::text("hello"),
@@ -203,6 +193,9 @@ async fn hostui_bench_runs_a_suite_in_its_own_home_and_records_the_row_with_toke
             f
         })
         .env("OPENORCA_BENCHKIT", &kit)
+        // Not tied to the wall clock: inside (or within a run's timeout of) 06:45-07:30 UK the
+        // bench would hold the run back.
+        .env("ABHOTH_BENCH_QUIET_WINDOW", "off")
         .env_remove("RUST_LOG")
         .env_remove("REALTASKS_REPO")
         .stdout(Stdio::piped())

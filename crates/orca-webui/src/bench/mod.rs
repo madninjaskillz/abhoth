@@ -54,7 +54,8 @@ pub struct BenchOptions {
     /// Extra environment for runs and checks (e.g. REALTASKS_REPO).
     pub environment: BTreeMap<String, String>,
     pub session_factory: BenchSessionFactory,
-    /// No run starts or runs inside this UK-time window (minutes after midnight).
+    /// No run starts or runs inside this UK-time window (minutes after midnight); `from == to`
+    /// is no window.
     pub quiet_from: u32,
     pub quiet_to: u32,
     /// How a targeted suite's runs get their target.

@@ -439,6 +439,24 @@ fn quiet_window_in_uk_time() {
 }
 
 #[test]
+fn the_quiet_window_is_always_on_in_a_real_config() {
+    let at_7 = utc(2026, 11, 25, 7, 0, 0).timestamp() as f64;
+    let mut c = cfg();
+    assert_eq!(c.quiet(at_7), Some(1800));
+    // router.json cannot turn it off (only tests do, in code)
+    let read: OnDemandConfig = serde_json::from_value(json!({"quietWindow": false})).unwrap();
+    assert!(read.quiet_window);
+    assert!(
+        serde_json::to_value(&c)
+            .unwrap()
+            .get("quietWindow")
+            .is_none()
+    );
+    c.quiet_window = false;
+    assert_eq!(c.quiet(at_7), None);
+}
+
+#[test]
 fn last_changes_from_live_json() {
     let live = json!({"lastSwitch": {"job": "j-ondemand", "at": "2026-11-24T10:00:00Z"}});
     let t = utc(2026, 11, 24, 10, 0, 0).timestamp() as f64;

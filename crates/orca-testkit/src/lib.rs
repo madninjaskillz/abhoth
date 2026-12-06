@@ -753,3 +753,22 @@ pub fn fake_bin(name: &str) -> std::path::PathBuf {
     assert!(status.success(), "building {name} failed");
     find().unwrap_or_else(|| panic!("{file} not found above {}", exe.display()))
 }
+
+/// A loopback port where nothing listens, for "the server is down" tests: a connection to it
+/// is refused, for as long as the test process runs.
+///
+/// Binding `127.0.0.1:0` and dropping the listener is not enough: the kernel hands the freed
+/// port to the next `bind(0)`, and with the tests running in parallel that is often another
+/// test's fake server, which then answers the "dead" one (CI flakes). This keeps the port
+/// bound (without `listen`, so connections are refused) and never closes it, so no other
+/// socket can take it.
+pub fn closed_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    socket
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .expect("binding a loopback port");
+    let port = socket.local_addr().expect("its address").port();
+    // Held for the rest of the process: never listened on, never handed out again.
+    std::mem::forget(socket);
+    port
+}

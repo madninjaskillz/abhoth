@@ -805,6 +805,12 @@ fn bench_options(
     {
         o.environment.insert("REALTASKS_REPO".into(), repo);
     }
+    // ABHOTH_BENCH_QUIET_WINDOW=off: no 06:45-07:30 UK quiet window (the end-to-end test, so it
+    // runs a suite whatever the time of day). Anything else keeps the window.
+    if orca_core::brand::env_var("BENCH_QUIET_WINDOW").as_deref() == Some("off") {
+        o.quiet_from = 0;
+        o.quiet_to = 0;
+    }
     o
 }
 
@@ -1013,9 +1019,7 @@ mod tests {
     fn a_router_that_does_not_answer_leaves_the_config_alone() {
         let mut c = OrcaConfig::default();
         c.lm_studio.connection = Some("router".into());
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        c.lm_studio.base_url = format!("http://{}/v1", l.local_addr().unwrap());
-        drop(l);
+        c.lm_studio.base_url = format!("http://127.0.0.1:{}/v1", orca_testkit::closed_port());
         let (got, overlay) = with_router_model_blocking(&c);
         assert!(got.lm_studio.primary_model().is_none());
         assert!(overlay.is_none());

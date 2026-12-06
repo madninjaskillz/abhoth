@@ -20,18 +20,12 @@ async fn target(h: &Host) -> Value {
     r.json().await.unwrap()
 }
 
-/// A loopback port nothing listens on.
-fn closed_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leftover_image_server_in_router_mode_is_flagged_and_the_router_is_one_click_away() {
     let home = tempfile::tempdir().unwrap();
     let mut m = ConfigManager::new(Some(home.path()));
     m.config.lm_studio.connection = Some("router".into());
-    m.config.lm_studio.base_url = format!("http://127.0.0.1:{}/v1", closed_port());
+    m.config.lm_studio.base_url = format!("http://127.0.0.1:{}/v1", orca_testkit::closed_port());
     m.config.lm_studio.api_key = "abk_placeholder".into();
     m.config.image_gen.enabled = true;
     m.config.image_gen.base_url = "http://image-host.invalid:8189/v1".into();
@@ -59,7 +53,7 @@ async fn a_leftover_image_server_in_router_mode_is_flagged_and_the_router_is_one
     // a custom server that doesn't answer
     let r = h
         .api(Method::PUT, "/api/settings")
-        .json(&json!({"key": "imageGen.baseUrl", "value": format!("http://127.0.0.1:{}/v1", closed_port())}))
+        .json(&json!({"key": "imageGen.baseUrl", "value": format!("http://127.0.0.1:{}/v1", orca_testkit::closed_port())}))
         .send()
         .await
         .unwrap();

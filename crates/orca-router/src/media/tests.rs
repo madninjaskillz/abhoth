@@ -30,9 +30,17 @@ async fn serve(app: Router) -> SocketAddr {
 }
 
 /// A port nothing listens on.
+/// A loopback port nothing listens on, for the rest of the test process: bound without
+/// `listen` (connections are refused) and never closed. Dropping a bound listener instead
+/// frees the port for the next `bind(0)`, often another test's fake server, which then
+/// answers the "dead" engine (a CI flake: 404 from someone else's server instead of the
+/// fallback's 200).
 pub(super) fn dead_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = s.local_addr().unwrap().port();
+    std::mem::forget(s);
+    port
 }
 
 pub(super) fn config(toml_text: &str) -> ControlConfig {

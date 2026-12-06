@@ -90,8 +90,11 @@ pub fn uk_offset_secs(utc_secs: i64) -> i64 {
 }
 
 /// `InQuietWindow`: true when a run starting at `now` (up to `length` long) would touch the
-/// quiet window, `from`..`to` UK time (minutes after midnight).
+/// quiet window, `from`..`to` UK time (minutes after midnight). `from == to` is no window.
 pub fn in_quiet_window(now: SystemTime, length: Duration, from: u32, to: u32) -> bool {
+    if from == to {
+        return false;
+    }
     let (secs, nanos) = unix(now);
     let local_ms = (secs + uk_offset_secs(secs)) * 1000 + (nanos / 1_000_000) as i64;
     let start = local_ms;
@@ -202,6 +205,13 @@ mod tests {
                 blocked,
                 "{utc} +{minutes} min"
             );
+            // An empty window (ABHOTH_BENCH_QUIET_WINDOW=off) blocks nothing.
+            assert!(!in_quiet_window(
+                at(utc),
+                Duration::from_secs(minutes * 60),
+                0,
+                0
+            ));
         }
     }
 

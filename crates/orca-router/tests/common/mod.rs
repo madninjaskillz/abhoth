@@ -177,11 +177,18 @@ impl Fake {
     }
 }
 
-/// A port nothing listens on.
+/// A loopback URL nothing listens on, for the rest of the test process.
+///
+/// Not "bind 127.0.0.1:0 and drop the listener": the kernel hands the freed port to the next
+/// `bind(0)`, often another test's fake card running in parallel, which then answers the dead
+/// card (CI flakes: a 200 where a 503 was expected, a fake with one chat too many). The port
+/// stays bound without `listen` (connections are refused) and is never closed, so no other
+/// socket can take it. (orca_testkit::closed_port; this crate does not use the testkit.)
 pub async fn dead_url() -> String {
-    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let a = l.local_addr().unwrap();
-    drop(l);
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let a = s.local_addr().unwrap();
+    std::mem::forget(s);
     format!("http://{a}")
 }
 
@@ -245,7 +252,10 @@ pub fn two_cards(a: &str, b: &str, relay: Option<&str>, dir: &std::path::Path) -
              "modelInfo": {"max_input_tokens": 262144, "engine": "strata", "live": false, "ondemand": true,
                            "catalog_model": "flash-next", "switch_to": {"engine": "strata", "engineProfile": "strata-1slot"}}}));
     }
-    serde_json::from_value(v).unwrap()
+    let mut cfg: RouterConfig = serde_json::from_value(v).unwrap();
+    // Not tied to the wall clock: the 06:45-07:30 UK window would block every switch then.
+    cfg.on_demand.quiet_window = false;
+    cfg
 }
 
 pub fn http() -> reqwest::Client {

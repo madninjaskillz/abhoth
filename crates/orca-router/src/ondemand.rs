@@ -607,7 +607,7 @@ async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
     Inputs {
         cards,
         guards,
-        quiet: quiet(now),
+        quiet: od.quiet(now),
         hold,
         job,
         leases,

@@ -1090,7 +1090,12 @@ pub async fn canary(st: Arc<AppState>) {
         let (Some(lite), Some(rt)) = (&c.litellm_url, &c.router_url) else {
             continue;
         };
-        if crate::ondemand::quiet(crate::proxy::now_epoch()).is_some() {
+        if snap
+            .config
+            .on_demand
+            .quiet(crate::proxy::now_epoch())
+            .is_some()
+        {
             continue;
         }
         // only a card deployment (never a relay name: that could switch a GPU)

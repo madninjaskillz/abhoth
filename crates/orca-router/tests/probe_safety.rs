@@ -190,9 +190,6 @@ fn switches(api: &Fake) -> usize {
 
 #[tokio::test]
 async fn a_real_chat_switches_unless_forbidden() {
-    if orca_router::ondemand::quiet(orca_router::proxy::now_epoch()).is_some() {
-        return; // 06:45-07:30 UK: nothing may switch, the positive control cannot run
-    }
     let (a, b) = (Fake::ok("A").await, Fake::ok("B").await);
     let relay = Fake::ok("relay").await;
     let dir = tempfile::tempdir().unwrap();
@@ -298,9 +295,6 @@ fn control_plane() -> std::sync::Arc<orca_router::control_api::ControlPlane> {
 
 #[tokio::test]
 async fn with_the_gate_only_a_switch_key_switches() {
-    if orca_router::ondemand::quiet(orca_router::proxy::now_epoch()).is_some() {
-        return;
-    }
     let (a, b) = (Fake::ok("A").await, Fake::ok("B").await);
     let relay = Fake::ok("relay").await;
     let dir = tempfile::tempdir().unwrap();
@@ -351,9 +345,6 @@ impl orca_router::switch::ondemand_switch::OnDemandSwitcher for Switcher {
 
 #[tokio::test]
 async fn with_the_control_plane_on_demand_goes_to_the_orchestrator() {
-    if orca_router::ondemand::quiet(orca_router::proxy::now_epoch()).is_some() {
-        return;
-    }
     let (a, b) = (Fake::ok("A").await, Fake::ok("B").await);
     let relay = Fake::ok("relay").await;
     let dir = tempfile::tempdir().unwrap();

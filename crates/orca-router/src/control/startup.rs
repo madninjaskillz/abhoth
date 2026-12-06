@@ -1023,7 +1023,7 @@ fn spawn_return(
                 continue;
             }
             let now = now_ms() as f64 / 1000.0;
-            if crate::ondemand::quiet(now).is_some() {
+            if st.snapshot().config.on_demand.quiet(now).is_some() {
                 continue;
             }
             let switched = store
