@@ -49,6 +49,11 @@ pub struct ExecHost {
     pub stage_book: Arc<super::stage::Book>,
     /// One staging step at a time on this server (a switch's copy, an eviction, the tick).
     stage_lock: tokio::sync::Mutex<()>,
+    /// UUIDs (lower case) this server's own nvidia-smi listed at the last poll: a card with a
+    /// satellite that is not among them is in its VM (see [`schema::Card::satellite`]).
+    on_host: std::sync::Mutex<Option<std::collections::BTreeSet<String>>>,
+    /// Called when a satellite card's site changes (re-applies the data plane's overlay).
+    pub on_moved: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 fn herr(what: &str, e: impl std::fmt::Display) -> HostError {
@@ -80,6 +85,40 @@ impl ExecHost {
             active: Arc::new(|| None),
             stage_book: Arc::new(super::stage::Book::default()),
             stage_lock: tokio::sync::Mutex::new(()),
+            on_host: std::sync::Mutex::new(None),
+            on_moved: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Where `card`'s engine commands, hooks and telemetry go now: this server, or the card's
+    /// satellite VM while the card is observed there (its UUID is missing from this server's
+    /// nvidia-smi). Unknown (no telemetry): this server.
+    pub async fn site(&self, c: &ControlConfig, card: &str) -> String {
+        let Some((uuid, sat)) = c.cards.get(card).and_then(|x| {
+            x.satellite
+                .as_ref()
+                .map(|s| (x.gpu_uuid.clone(), s.server.clone()))
+        }) else {
+            return self.server.clone();
+        };
+        let _ = self.poll_telemetry().await;
+        match self
+            .on_host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            Some(seen) if !seen.contains(&uuid.to_ascii_lowercase()) => sat,
+            _ => self.server.clone(),
+        }
+    }
+
+    /// The config `card`'s commands are rendered with on `site` (its satellite's CPU numbering,
+    /// no host NUMA pinning there).
+    fn cfg_on(c: &Arc<ControlConfig>, card: &str, site: &str) -> Arc<ControlConfig> {
+        match super::satellite_view(c, card, site) {
+            Some(v) => Arc::new(v),
+            None => c.clone(),
         }
     }
 
@@ -218,9 +257,14 @@ impl ExecHost {
     }
 
     async fn run(&self, cmd: &Cmd) -> HostResult<ExecOutput> {
+        let server = self.server.clone();
+        self.run_on(&server, cmd).await
+    }
+
+    async fn run_on(&self, site: &str, cmd: &Cmd) -> HostResult<ExecOutput> {
         let out = self
             .exec
-            .run(cmd.request(&self.server), &Cancel::new())
+            .run(cmd.request(site), &Cancel::new())
             .await
             .map_err(|e| herr(&cmd.id, e))?;
         if !out.ok() && !cmd.allow_fail {
@@ -237,6 +281,18 @@ impl ExecHost {
         timeout: Duration,
     ) -> HostResult<ExecOutput> {
         self.run(&Cmd::builtin(name, args, root, timeout)).await
+    }
+
+    async fn builtin_on(
+        &self,
+        site: &str,
+        name: &str,
+        args: Value,
+        root: bool,
+        timeout: Duration,
+    ) -> HostResult<ExecOutput> {
+        self.run_on(site, &Cmd::builtin(name, args, root, timeout))
+            .await
     }
 
     fn driver(
@@ -262,18 +318,19 @@ impl ExecHost {
     fn engine_base(
         &self,
         c: &ControlConfig,
+        site: &str,
         card: &str,
         spec: &CardSpec,
     ) -> HostResult<(String, schema::Engine, resolve_out::R)> {
         let r = resolve::resolve(c, card, &Self::schema_spec(spec)).map_err(|e| herr(card, e))?;
         let host = c
             .servers
-            .get(&self.server)
+            .get(site)
             .map(|s| s.host.clone())
             .unwrap_or_else(|| "127.0.0.1".into());
         let host = if c
             .servers
-            .get(&self.server)
+            .get(site)
             .is_some_and(|s| s.exec == schema::ExecKind::Local)
         {
             "127.0.0.1".to_string()
@@ -294,9 +351,10 @@ impl ExecHost {
         let (d, _) = self.driver(c, engine)?;
         let iref = resolve::instance_ref(c, card, engine).map_err(|e| herr(card, e))?;
         let cmd = d.status(&iref).map_err(|e| herr(card, e))?;
+        let site = self.site(c, card).await;
         let out = self
             .exec
-            .run(cmd.request(&self.server), &Cancel::new())
+            .run(cmd.request(&site), &Cancel::new())
             .await
             .map_err(|e| herr(&cmd.id, e))?;
         let o = d.parse_status(&iref, &out).map_err(|e| herr(card, e))?;
@@ -308,10 +366,65 @@ impl ExecHost {
         if let Some(s) = self.telemetry.fresh(&self.server) {
             return Ok(s);
         }
+        self.poll_now().await
+    }
+
+    /// One poll of this server, plus each satellite that holds one of its cards now (those
+    /// cards' samples are listed here, as if local: dashboards and clocks follow the card).
+    async fn poll_now(&self) -> HostResult<Vec<telemetry::GpuSample>> {
         let out = self
             .builtin("telemetry", json!({}), false, Duration::from_secs(20))
             .await?;
-        let s = telemetry::parse(&out.stdout);
+        let mut s = telemetry::parse(&out.stdout);
+        let seen: std::collections::BTreeSet<String> =
+            s.iter().map(|g| g.uuid.to_ascii_lowercase()).collect();
+        let c = self.cfg();
+        let mut away: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for card in c.managed_cards(&self.server) {
+            let x = &c.cards[card];
+            if let Some(sat) = &x.satellite
+                && !seen.contains(&x.gpu_uuid.to_ascii_lowercase())
+            {
+                away.entry(sat.server.clone())
+                    .or_default()
+                    .push(x.gpu_uuid.to_ascii_lowercase());
+            }
+        }
+        // Where the data plane reaches each satellite-capable card now (the overlay reads it).
+        let mut moved = false;
+        for card in c.managed_cards(&self.server) {
+            let x = &c.cards[card];
+            let Some(sat) = &x.satellite else { continue };
+            let host = (!seen.contains(&x.gpu_uuid.to_ascii_lowercase()))
+                .then(|| c.servers.get(&sat.server).map(|s| s.host.clone()))
+                .flatten();
+            if super::set_satellite_site(card, host.clone()) {
+                tracing::info!(
+                    "card {card}: now {}",
+                    host.map(|h| format!("in its satellite {} ({h})", sat.server))
+                        .unwrap_or_else(|| format!("on {}", self.server))
+                );
+                moved = true;
+            }
+        }
+        if moved && let Some(f) = self.on_moved.get() {
+            f();
+        }
+        *self.on_host.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+        for (sat, uuids) in away {
+            match self
+                .builtin_on(&sat, "telemetry", json!({}), false, Duration::from_secs(20))
+                .await
+            {
+                Ok(o) => s.extend(
+                    telemetry::parse(&o.stdout)
+                        .into_iter()
+                        .filter(|g| uuids.contains(&g.uuid.to_ascii_lowercase())),
+                ),
+                Err(e) => tracing::debug!("telemetry from satellite {sat}: {e}"),
+            }
+        }
         self.telemetry.put(&self.server, s.clone());
         Ok(s)
     }
@@ -320,12 +433,7 @@ impl ExecHost {
         let c = self.cfg();
         let uuid = self.card_uuid(&c, card)?;
         let samples = if fresh {
-            let out = self
-                .builtin("telemetry", json!({}), false, Duration::from_secs(20))
-                .await?;
-            let s = telemetry::parse(&out.stdout);
-            self.telemetry.put(&self.server, s.clone());
-            s
+            self.poll_now().await?
         } else {
             self.poll_telemetry().await?
         };
@@ -369,6 +477,7 @@ impl ExecHost {
     async fn run_hook(
         &self,
         c: &ControlConfig,
+        site: &str,
         h: &schema::Hook,
         vars: &template::Vars,
     ) -> HostResult<String> {
@@ -376,23 +485,26 @@ impl ExecHost {
         if let Some(b) = &h.builtin {
             let args = Self::render_params(&h.params, vars)?;
             let root = super::builtins::WRITES.contains(&b.as_str());
-            let out = self.builtin(b, args, root, timeout).await?;
+            let out = self.builtin_on(site, b, args, root, timeout).await?;
             return Ok(format!("{b}: {}", out.stdout.trim()));
         }
         if let Some(name) = &h.command {
             // Server templates are exported as written (`hostctl export`): no variables.
             let text = c
                 .servers
-                .get(&self.server)
+                .get(site)
                 .and_then(|s| s.templates.get(name))
-                .ok_or_else(|| HostError(format!("no template {name} on {}", self.server)))?;
+                .ok_or_else(|| HostError(format!("no template {name} on {site}")))?;
             let out = self
-                .run(&Cmd::shell(
-                    &format!("template:{name}"),
-                    text.clone(),
-                    false,
-                    Duration::from_secs(60),
-                ))
+                .run_on(
+                    site,
+                    &Cmd::shell(
+                        &format!("template:{name}"),
+                        text.clone(),
+                        false,
+                        Duration::from_secs(60),
+                    ),
+                )
                 .await?;
             return Ok(format!("{name}: {}", out.stdout.trim()));
         }
@@ -418,11 +530,8 @@ impl ExecHost {
         let Ok(cmd) = d.logs(&iref, super::hostctl::LOG_LINES) else {
             return String::new();
         };
-        match self
-            .exec
-            .run(cmd.request(&self.server), &Cancel::new())
-            .await
-        {
+        let site = self.site(c, card).await;
+        match self.exec.run(cmd.request(&site), &Cancel::new()).await {
             Ok(o) => {
                 let text = format!("{}{}", o.stdout, o.stderr);
                 let tail: Vec<&str> = text.lines().rev().take(15).collect();
@@ -524,12 +633,33 @@ impl HostOps for ExecHost {
                 .insert(card.clone(), found.unwrap_or_else(CardSpec::off));
         }
         // Compute holders that are not our instances (best effort: an older host without
-        // compute-apps just reports none).
-        if let Ok(out) = self
-            .builtin("compute-apps", json!({}), true, Duration::from_secs(30))
-            .await
-            && let Ok(apps) = serde_json::from_str::<Vec<super::builtins::ComputeApp>>(&out.stdout)
-        {
+        // compute-apps just reports none). Cards in a satellite VM are asked there.
+        let mut sites: Vec<String> = vec![self.server.clone()];
+        for card in &cards {
+            let s = self.site(&c, card).await;
+            if !sites.contains(&s) {
+                sites.push(s);
+            }
+        }
+        let mut apps: Vec<super::builtins::ComputeApp> = Vec::new();
+        let mut any = false;
+        for site in &sites {
+            if let Ok(out) = self
+                .builtin_on(
+                    site,
+                    "compute-apps",
+                    json!({}),
+                    true,
+                    Duration::from_secs(30),
+                )
+                .await
+                && let Ok(a) = serde_json::from_str::<Vec<super::builtins::ComputeApp>>(&out.stdout)
+            {
+                any = true;
+                apps.extend(a);
+            }
+        }
+        if any {
             let ignore = c
                 .servers
                 .get(&self.server)
@@ -556,11 +686,13 @@ impl HostOps for ExecHost {
     }
 
     async fn preconditions(&self, target: &Spec) -> Result<(), String> {
-        let c = self.cfg();
+        let c0 = self.cfg();
         for (card, spec) in target {
             if spec.is_off() {
                 continue;
             }
+            let site = self.site(&c0, card).await;
+            let c = Self::cfg_on(&c0, card, &site);
             let s = Self::schema_spec(spec);
             let r = resolve::resolve(&c, card, &s).map_err(|e| format!("card {card}: {e}"))?;
             let e = &c.engines[&spec.engine];
@@ -568,8 +700,13 @@ impl HostOps for ExecHost {
                 .start(&r)
                 .map_err(|e| format!("card {card}: {e}"))?;
             // A model kept in RAM: its disk copy must be there (the RAM copy is made later).
-            let staged = super::stage::plan(&c, &self.server, &spec.model, &spec.engine)
-                .map_err(|e| format!("card {card}: {e}"))?;
+            // A satellite VM keeps nothing in RAM for it (the host's stage is not there).
+            let staged = if site == self.server {
+                super::stage::plan(&c, &self.server, &spec.model, &spec.engine)
+                    .map_err(|e| format!("card {card}: {e}"))?
+            } else {
+                None
+            };
             let disk = staged.as_ref().and_then(|p| {
                 r.model_file
                     .as_deref()
@@ -578,7 +715,8 @@ impl HostOps for ExecHost {
             });
             if let Some(path) = disk.as_ref().or(r.model_file.as_ref()) {
                 let present = self
-                    .builtin(
+                    .builtin_on(
+                        &site,
                         "file-exists",
                         json!({"path": path}),
                         false,
@@ -608,6 +746,9 @@ impl HostOps for ExecHost {
 
     async fn restore_models(&self, card: &str, spec: &CardSpec) -> HostResult<Vec<String>> {
         let c = self.cfg();
+        if self.site(&c, card).await != self.server {
+            return Ok(vec![]);
+        }
         let r = resolve::resolve(&c, card, &Self::schema_spec(spec)).map_err(|e| herr(card, e))?;
         let Some(path) = r.model_file else {
             return Ok(vec![]);
@@ -641,11 +782,14 @@ impl HostOps for ExecHost {
 
     async fn stage_models(
         &self,
-        _card: &str,
+        card: &str,
         spec: &CardSpec,
         keep: &crate::switch::Spec,
         progress: tokio::sync::mpsc::UnboundedSender<String>,
     ) -> HostResult<Vec<String>> {
+        if self.site(&self.cfg(), card).await != self.server {
+            return Ok(vec![]);
+        }
         let keep: Vec<&CardSpec> = keep.values().collect();
         self.stage(spec, &keep, true, &move |m| {
             let _ = progress.send(m);
@@ -690,6 +834,7 @@ impl HostOps for ExecHost {
         let c = self.cfg();
         let (d, e) = self.driver(&c, &spec.engine)?;
         let iref = resolve::instance_ref(&c, card, &spec.engine).map_err(|x| herr(card, x))?;
+        let site = self.site(&c, card).await;
         for cmd in d
             .stop(&iref, Duration::from_secs(e.stop.timeout_seconds))
             .map_err(|x| herr(card, x))?
@@ -697,7 +842,7 @@ impl HostOps for ExecHost {
             // A stop that fails is judged by the status read below, not by its exit code.
             let _ = self
                 .exec
-                .run(cmd.request(&self.server), &Cancel::new())
+                .run(cmd.request(&site), &Cancel::new())
                 .await
                 .map_err(|x| herr(&cmd.id, x))?;
         }
@@ -716,12 +861,14 @@ impl HostOps for ExecHost {
     }
 
     async fn before_start(&self, card: &str, spec: &CardSpec) -> HostResult<Vec<String>> {
-        let c = self.cfg();
+        let c0 = self.cfg();
+        let site = self.site(&c0, card).await;
+        let c = Self::cfg_on(&c0, card, &site);
         let (_, e) = self.driver(&c, &spec.engine)?;
         let vars = self.hook_vars(&c, card, spec)?;
         let mut notes = Vec::new();
         for h in e.prepare.iter().chain(&e.before_start) {
-            let n = self.run_hook(&c, h, &vars).await?;
+            let n = self.run_hook(&c, &site, h, &vars).await?;
             if !n.is_empty() {
                 notes.push(n);
             }
@@ -730,24 +877,31 @@ impl HostOps for ExecHost {
     }
 
     async fn start(&self, card: &str, spec: &CardSpec) -> HostResult<()> {
+        let c0 = self.cfg();
+        let site = self.site(&c0, card).await;
         // Files kept in RAM are staged before the start (the switch did it already with
         // progress; a rollback's start lands here with nothing to copy, or copies without
-        // evicting anything).
-        for m in self.stage(spec, &[], false, &|_| {}).await? {
-            tracing::info!("{card}: {m}");
+        // evicting anything). Not for a card in its satellite VM.
+        if site == self.server {
+            for m in self.stage(spec, &[], false, &|_| {}).await? {
+                tracing::info!("{card}: {m}");
+            }
+        } else {
+            tracing::info!("{card}: in its satellite {site}: starting there");
         }
-        let c = self.cfg();
+        let c = Self::cfg_on(&c0, card, &site);
         let cmds = resolve::start_commands(&c, card, &Self::schema_spec(spec))
             .map_err(|e| herr(card, e))?;
         for cmd in &cmds {
-            self.run(cmd).await?;
+            self.run_on(&site, cmd).await?;
         }
         Ok(())
     }
 
     async fn health(&self, card: &str, spec: &CardSpec) -> Health {
         let c = self.cfg();
-        let (base, e, _) = match self.engine_base(&c, card, spec) {
+        let site = self.site(&c, card).await;
+        let (base, e, _) = match self.engine_base(&c, &site, card, spec) {
             Ok(x) => x,
             Err(err) => return Health::NotYet(err.0),
         };
@@ -796,7 +950,8 @@ impl HostOps for ExecHost {
 
     async fn verify_chat(&self, card: &str, spec: &CardSpec) -> Result<(), String> {
         let c = self.cfg();
-        let (base, e, r) = self.engine_base(&c, card, spec).map_err(|x| x.0)?;
+        let site = self.site(&c, card).await;
+        let (base, e, r) = self.engine_base(&c, &site, card, spec).map_err(|x| x.0)?;
         let body = json!({
             "model": r.served_id,
             "messages": [{"role": "user", "content": e.verify.prompt}],

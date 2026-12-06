@@ -1,0 +1,138 @@
+#!/bin/bash
+# abhoth-rollback-vm: move a GPU that lives in a VM back to the host driver (and its engine
+# with it), or with --undo send it back to the VM. The router keeps the card in its layout
+# the whole time: the card goes offline (its engine stops wherever it runs), moves, and comes
+# back online (the router starts the engine where the card is now, host or VM).
+#
+#   abhoth-rollback-vm            card B -> host, pinned there (the boot unit leaves it)
+#   abhoth-rollback-vm --undo     card B -> VM 900, pin cleared, watchdog latch cleared
+#   abhoth-rollback-vm --boot     at boot: --undo unless the card is pinned to the host
+#   options: --card B --vm 900 --auto (run by the watchdog; same as the default)
+#
+# Exit 0 = the card is where it was asked to be and its engine answers again.
+set -uo pipefail
+
+CARD=B
+VM=900
+MODE=host
+ABHOTH=${ABHOTH_DIR:-/mnt/Apps/abhoth}
+HOSTD="$ABHOTH/bin/abhoth-hostd"
+STATE="$ABHOTH/state"
+ROUTER=${ABHOTH_ROUTER:-http://127.0.0.1:8098}
+KEYF=${ABHOTH_ROUTER_KEY:-/mnt/Storage/ai/orca/secrets/router-bench-key}
+LOG=/var/log/abhoth-rollback-vm.log
+# At boot the router's container can fail to start (an NFS volume not reachable yet): --boot
+# starts it again while it waits for the API.
+ROUTER_CONTAINER=${ABHOTH_ROUTER_CONTAINER:-openorca-web-openorca-1}
+BOOT=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --undo) MODE=vm ;;
+        --boot) MODE=boot; BOOT=1 ;;
+        --auto) MODE=host ;;
+        --card) CARD=$2; shift ;;
+        --vm) VM=$2; shift ;;
+        -h|--help) sed -n 2,13p "$0"; exit 0 ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+PIN="$STATE/residence-pin.$CARD"
+
+log() { echo "$(date -Is) [$CARD] $*" | tee -a "$LOG" >&2; }
+die() { log "FAILED: $*"; exit 1; }
+
+exec 9>"/run/abhoth-rollback-vm.$CARD.lock"
+flock -n 9 || die "another abhoth-rollback-vm runs for card $CARD"
+
+api() { # METHOD PATH [BODY]
+    local m=$1 p=$2 b=${3:-}
+    curl -sS -m 30 -X "$m" -H "Authorization: Bearer $(cat "$KEYF")" \
+        -H 'Content-Type: application/json' ${b:+-d "$b"} -w '\n%{http_code}' "$ROUTER$p"
+}
+
+card_field() { # FIELD: card's field in /live
+    api GET /live | sed '$d' | python3 -c "import json,sys; print(json.load(sys.stdin)['cards']['$CARD'].get('$1'))" 2>/dev/null
+}
+
+wait_router() {
+    local t=0
+    until [ "$(api GET /live | tail -n1)" = 200 ]; do
+        if [ "$BOOT" = 1 ] && [ -n "$ROUTER_CONTAINER" ]             && [ "$(docker inspect -f '{{.State.Running}}' "$ROUTER_CONTAINER" 2>/dev/null)" = false ]; then
+            log "router container $ROUTER_CONTAINER is not running: starting it"
+            docker start "$ROUTER_CONTAINER" >/dev/null 2>&1 || true
+        fi
+        t=$((t + 10)); [ $t -gt 1800 ] && die "router API not up after 30 min"
+        sleep 10
+    done
+}
+
+set_card() { # offline|online: retried while a switch runs
+    local t=0 out code
+    while :; do
+        out=$(api POST "/cards/$CARD/$1" "{\"reason\":\"abhoth-rollback-vm $MODE\"}")
+        code=$(echo "$out" | tail -n1)
+        case "$code" in
+            2*) log "card $1: $(echo "$out" | sed '$d' | head -c 200)"; return 0 ;;
+            409) ;;
+            *) die "card $1: HTTP $code $(echo "$out" | sed '$d' | head -c 300)" ;;
+        esac
+        t=$((t + 10)); [ $t -gt 900 ] && die "card $1: router busy for 15 min"
+        sleep 10
+    done
+}
+
+wait_engine() { # off|up, with a timeout in s
+    local want=$1 lim=$2 t=0 e h
+    while :; do
+        e=$(card_field engine); h=$(card_field healthy)
+        if [ "$want" = off ] && [ "$e" = off ]; then return 0; fi
+        if [ "$want" = up ] && [ "$e" != off ] && [ -n "$e" ] && [ "$e" != None ] && [ "$h" = True ] \
+            && [ "$(card_field detail)" = ready ]; then return 0; fi
+        t=$((t + 10)); [ $t -gt "$lim" ] && return 1
+        sleep 10
+    done
+}
+
+where() { "$HOSTD" --apps "$(dirname "$ABHOTH")" gpu-residence status --card "$CARD" 2>/dev/null; }
+
+move() { # host|vm
+    local args=(gpu-residence "to-$1" --card "$CARD" --vm "$VM" --stop-holders)
+    log "moving: abhoth-hostd ${args[*]}"
+    "$HOSTD" --apps "$(dirname "$ABHOTH")" "${args[@]}" >>"$LOG" 2>&1 || return 1
+}
+
+if [ "$MODE" = boot ]; then
+    if [ "$(cat "$PIN" 2>/dev/null)" = host ]; then
+        log "boot: pinned to the host ($PIN): left on the host"
+        exit 0
+    fi
+    MODE=vm
+fi
+
+wait_router
+log "start: card $CARD -> $MODE (vm $VM); now: $(where | tr '\n' ' ' | head -c 200)"
+if [ "$MODE" = host ]; then
+    echo host >"$PIN"
+else
+    rm -f "$PIN"
+    "$HOSTD" --apps "$(dirname "$ABHOTH")" vm-watchdog clear --card "$CARD" >>"$LOG" 2>&1 || true
+fi
+
+set_card offline
+wait_engine off 900 || die "engine on card $CARD did not stop in 15 min"
+# the router polls telemetry every 15 s: let it settle before the card disappears
+sleep 5
+
+if ! move "$MODE"; then
+    log "move to $MODE failed; bringing the card back online where it is"
+    set_card online
+    wait_engine up 1800 || true
+    die "move to $MODE failed (see $LOG); card $CARD left where it was"
+fi
+# the router's next telemetry poll sees the card where it is now
+sleep 20
+set_card online
+wait_engine up 2400 || die "engine on card $CARD not ready 40 min after the move"
+log "done: card $CARD on $MODE, engine ready"

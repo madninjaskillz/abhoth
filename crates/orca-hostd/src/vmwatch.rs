@@ -1,0 +1,466 @@
+//! The VM health watchdog (phase 1b): guards a GPU passed through to a VM, where the host's
+//! own safety nets (clock controller, nvidia-smi on the host) cannot see it.
+//!
+//! Per watched card, from the VM's telemetry ([`crate::vmtele`]) while the card is away:
+//! - **L1 (step down):** core or memory temperature over its limit for `hold_s` → run the
+//!   card's `step_down` command (stop the engine, drop the memory overclock, start it again).
+//! - **L2 (roll back):** still hot `escalate_s` after L1, or no fresh telemetry for `lost_s`
+//!   (`boot_grace_s` after the card went away, before its first sample) → run `rollback`
+//!   (the card goes back to the host driver and its engine with it).
+//!
+//! Each level fires once and **latches** (`vm-watchdog.json` in the state dir, kept across
+//! restarts): a latched card is reminded as a Critical `vm.watchdog` event every
+//! `remind_s`, so its alert stays open until someone clears the latch
+//! (`abhoth-hostd vm-watchdog clear --card B`, which `abhoth-rollback-vm --undo` runs).
+//! The config is `vm-watchdog.toml` next to the limits file (root-owned); none = off.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use orca_sensors::samples::GpuSample;
+use serde::{Deserialize, Serialize};
+
+pub use orca_sensors::TimestampMs;
+
+fn d_temp() -> f64 {
+    85.0
+}
+fn d_mem_temp() -> f64 {
+    90.0
+}
+fn d_hold() -> u64 {
+    30
+}
+fn d_escalate() -> u64 {
+    180
+}
+fn d_lost() -> u64 {
+    120
+}
+fn d_boot_grace() -> u64 {
+    1800
+}
+fn d_remind() -> u64 {
+    600
+}
+fn d_true() -> bool {
+    true
+}
+
+/// One watched card.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardRule {
+    /// The card label (as in `card.away`).
+    pub card: String,
+    pub uuid: String,
+    #[serde(default = "d_temp")]
+    pub temp_c: f64,
+    #[serde(default = "d_mem_temp")]
+    pub mem_temp_c: f64,
+    #[serde(default = "d_hold")]
+    pub hold_s: u64,
+    #[serde(default = "d_escalate")]
+    pub escalate_s: u64,
+    #[serde(default = "d_lost")]
+    pub lost_s: u64,
+    #[serde(default = "d_boot_grace")]
+    pub boot_grace_s: u64,
+    /// argv of the L1 command (empty: L1 only alerts).
+    #[serde(default)]
+    pub step_down: Vec<String>,
+    /// argv of the L2 command (empty: L2 only alerts).
+    #[serde(default)]
+    pub rollback: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_remind")]
+    pub remind_s: u64,
+    #[serde(default, rename = "card")]
+    pub cards: Vec<CardRule>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Option<Config>, String> {
+        match std::fs::read_to_string(path) {
+            Ok(t) => toml::from_str(&t)
+                .map(Some)
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+/// A latched level (1 = stepped down, 2 = rolled back).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Latch {
+    pub level: u8,
+    pub since: TimestampMs,
+    pub reason: String,
+}
+
+pub type Latches = BTreeMap<String, Latch>;
+
+pub fn latch_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("vm-watchdog.json")
+}
+
+pub fn load_latches(path: &Path) -> Latches {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_latches(path: &Path, l: &Latches) -> std::io::Result<()> {
+    let j = serde_json::to_vec_pretty(l).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, j)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Per-card memory between ticks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Track {
+    pub hot_since: Option<TimestampMs>,
+    pub last_seen: Option<TimestampMs>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    StepDown { card: String, reason: String },
+    Rollback { card: String, reason: String },
+}
+
+/// One decision for one card. `away_since`: when the card went to its VM (`None`: it is on
+/// the host, nothing to watch). `sample`: its fresh VM sample, if any.
+pub fn decide(
+    rule: &CardRule,
+    track: &mut Track,
+    latch: Option<&Latch>,
+    away_since: Option<TimestampMs>,
+    sample: Option<&GpuSample>,
+    now: TimestampMs,
+) -> Option<Action> {
+    let Some(since) = away_since else {
+        *track = Track::default();
+        return None;
+    };
+    let level = latch.map(|l| l.level).unwrap_or(0);
+    if level >= 2 {
+        return None;
+    }
+    let card = rule.card.clone();
+    match sample {
+        Some(s) => {
+            track.last_seen = Some(now);
+            let core = s.core_c.filter(|t| *t > rule.temp_c);
+            let mem = s.mem_temp_c.filter(|t| *t > rule.mem_temp_c);
+            if core.is_none() && mem.is_none() {
+                track.hot_since = None;
+                return None;
+            }
+            let hot = *track.hot_since.get_or_insert(now);
+            let what = match (core, mem) {
+                (Some(c), _) => format!("core {c:.0} °C > {:.0}", rule.temp_c),
+                (_, Some(m)) => format!("memory {m:.0} °C > {:.0}", rule.mem_temp_c),
+                _ => unreachable!(),
+            };
+            let secs = |ms: i64| ms / 1000;
+            if level == 0 && secs(now - hot) >= rule.hold_s as i64 {
+                return Some(Action::StepDown {
+                    card,
+                    reason: format!("{what} for {}s", secs(now - hot)),
+                });
+            }
+            if level == 1
+                && let Some(l) = latch
+                && secs(now - l.since.max(hot)) >= rule.escalate_s as i64
+            {
+                return Some(Action::Rollback {
+                    card,
+                    reason: format!("{what} {}s after the step-down", secs(now - l.since)),
+                });
+            }
+            None
+        }
+        None => {
+            track.hot_since = None;
+            let (from, limit) = match track.last_seen {
+                Some(t) => (t, rule.lost_s),
+                None => (since, rule.boot_grace_s),
+            };
+            if (now - from) / 1000 >= limit as i64 {
+                return Some(Action::Rollback {
+                    card,
+                    reason: format!("no telemetry from the VM for {}s", (now - from) / 1000),
+                });
+            }
+            None
+        }
+    }
+}
+
+/// The running watchdog: reads the VM telemetry and residence every 2 s.
+pub fn spawn(
+    shared: Arc<crate::daemon::Shared>,
+    vm: Arc<crate::vmtele::VmTele>,
+    config: PathBuf,
+    latches: PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tracks: BTreeMap<String, Track> = BTreeMap::new();
+        let mut reminded: BTreeMap<String, TimestampMs> = BTreeMap::new();
+        let mut warned = String::new();
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let cfg = match Config::load(&config) {
+                Ok(Some(c)) if c.enabled => c,
+                Ok(_) => continue,
+                Err(e) => {
+                    if e != warned {
+                        eprintln!("hostd: vm-watchdog: {e}");
+                        warned = e;
+                    }
+                    continue;
+                }
+            };
+            let now = orca_sensors::now_ms();
+            let mut l = load_latches(&latches);
+            let fresh = vm.fresh(now);
+            let away = shared.away_cards();
+            for rule in &cfg.cards {
+                let away_since = away
+                    .get(&rule.card)
+                    .filter(|a| !a.stranded)
+                    .map(|a| a.since);
+                let sample = fresh
+                    .iter()
+                    .find(|s| s.uuid.eq_ignore_ascii_case(&rule.uuid));
+                let track = tracks.entry(rule.card.clone()).or_default();
+                if let Some(a) = decide(rule, track, l.get(&rule.card), away_since, sample, now) {
+                    let (level, reason, argv) = match &a {
+                        Action::StepDown { reason, .. } => (1u8, reason.clone(), &rule.step_down),
+                        Action::Rollback { reason, .. } => (2u8, reason.clone(), &rule.rollback),
+                    };
+                    l.insert(
+                        rule.card.clone(),
+                        Latch {
+                            level,
+                            since: now,
+                            reason: reason.clone(),
+                        },
+                    );
+                    if let Err(e) = save_latches(&latches, &l) {
+                        eprintln!("hostd: vm-watchdog: {}: {e}", latches.display());
+                    }
+                    reminded.insert(rule.card.clone(), now);
+                    let what = if level == 1 {
+                        "stepping down"
+                    } else {
+                        "rolling back"
+                    };
+                    shared.event(
+                        "vm.watchdog",
+                        orca_sensors::feed::Severity::Critical,
+                        format!("card {}: L{level} {what}: {reason}", rule.card),
+                        serde_json::json!({"card": rule.card, "level": level, "reason": reason, "action": what}),
+                    );
+                    run(shared.clone(), rule.card.clone(), level, argv.clone());
+                }
+            }
+            // Latched cards stay alerted until the latch is cleared.
+            for (card, latch) in &l {
+                let due = reminded
+                    .get(card)
+                    .is_none_or(|t| now - t >= cfg.remind_s as i64 * 1000);
+                if due {
+                    reminded.insert(card.clone(), now);
+                    shared.event(
+                        "vm.watchdog",
+                        orca_sensors::feed::Severity::Critical,
+                        format!("card {card}: L{} latched: {}", latch.level, latch.reason),
+                        serde_json::json!({"card": card, "level": latch.level, "reason": latch.reason, "action": "latched"}),
+                    );
+                }
+            }
+            reminded.retain(|c, _| l.contains_key(c));
+        }
+    })
+}
+
+fn run(shared: Arc<crate::daemon::Shared>, card: String, level: u8, argv: Vec<String>) {
+    let Some((prog, args)) = argv.split_first() else {
+        return;
+    };
+    let (prog, args) = (prog.clone(), args.to_vec());
+    tokio::spawn(async move {
+        let out = tokio::process::Command::new(&prog)
+            .args(&args)
+            .kill_on_drop(false)
+            .output()
+            .await;
+        let (ok, detail) = match out {
+            Ok(o) => {
+                let mut t = String::from_utf8_lossy(&o.stdout).to_string();
+                t.push_str(&String::from_utf8_lossy(&o.stderr));
+                let n = t.chars().count();
+                let tail: String = t.chars().skip(n.saturating_sub(400)).collect();
+                (o.status.success(), format!("{}: {}", o.status, tail.trim()))
+            }
+            Err(e) => (false, format!("{prog}: {e}")),
+        };
+        shared.event(
+            "vm.watchdog.action",
+            if ok {
+                orca_sensors::feed::Severity::Info
+            } else {
+                orca_sensors::feed::Severity::Critical
+            },
+            format!(
+                "card {card}: L{level} action {}: {detail}",
+                if ok { "done" } else { "FAILED" }
+            ),
+            serde_json::json!({"card": card, "level": level, "ok": ok}),
+        );
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule() -> CardRule {
+        toml::from_str::<Config>(
+            r#"
+            [[card]]
+            card = "B"
+            uuid = "GPU-b"
+            step_down = ["/bin/true"]
+            rollback = ["/bin/true"]
+            "#,
+        )
+        .unwrap()
+        .cards
+        .remove(0)
+    }
+
+    fn s(core: f64) -> GpuSample {
+        GpuSample {
+            uuid: "GPU-b".into(),
+            core_c: Some(core),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn on_the_host_nothing_is_watched() {
+        let mut t = Track::default();
+        assert_eq!(decide(&rule(), &mut t, None, None, None, 1_000_000), None);
+    }
+
+    #[test]
+    fn hot_for_hold_steps_down_then_escalates() {
+        let r = rule();
+        let mut t = Track::default();
+        assert_eq!(
+            decide(&r, &mut t, None, Some(0), Some(&s(90.0)), 10_000),
+            None
+        );
+        assert_eq!(
+            decide(&r, &mut t, None, Some(0), Some(&s(90.0)), 30_000),
+            None
+        );
+        let a = decide(&r, &mut t, None, Some(0), Some(&s(90.0)), 40_000);
+        assert!(matches!(a, Some(Action::StepDown { .. })), "{a:?}");
+        let l1 = Latch {
+            level: 1,
+            since: 40_000,
+            reason: String::new(),
+        };
+        // cooled down: hot_since resets, no escalation
+        assert_eq!(
+            decide(&r, &mut t, Some(&l1), Some(0), Some(&s(70.0)), 60_000),
+            None
+        );
+        assert_eq!(
+            decide(&r, &mut t, Some(&l1), Some(0), Some(&s(90.0)), 100_000),
+            None
+        );
+        assert_eq!(
+            decide(&r, &mut t, Some(&l1), Some(0), Some(&s(90.0)), 279_000),
+            None
+        );
+        let a = decide(&r, &mut t, Some(&l1), Some(0), Some(&s(90.0)), 281_000);
+        assert!(matches!(a, Some(Action::Rollback { .. })), "{a:?}");
+        let l2 = Latch {
+            level: 2,
+            since: 281_000,
+            reason: String::new(),
+        };
+        assert_eq!(
+            decide(&r, &mut t, Some(&l2), Some(0), Some(&s(99.0)), 900_000),
+            None
+        );
+    }
+
+    #[test]
+    fn short_spikes_do_not_step_down() {
+        let r = rule();
+        let mut t = Track::default();
+        for i in 0..20 {
+            let temp = if i % 5 == 4 { 70.0 } else { 90.0 };
+            assert_eq!(
+                decide(&r, &mut t, None, Some(0), Some(&s(temp)), i * 8_000),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn lost_telemetry_rolls_back_after_grace() {
+        let r = rule();
+        let mut t = Track::default();
+        // before the first sample: the boot grace
+        assert_eq!(decide(&r, &mut t, None, Some(0), None, 600_000), None);
+        let a = decide(&r, &mut t, None, Some(0), None, 1_800_000);
+        assert!(matches!(a, Some(Action::Rollback { .. })), "{a:?}");
+        // after samples: lost_s
+        let mut t = Track::default();
+        assert_eq!(
+            decide(&r, &mut t, None, Some(0), Some(&s(50.0)), 10_000),
+            None
+        );
+        assert_eq!(decide(&r, &mut t, None, Some(0), None, 100_000), None);
+        let a = decide(&r, &mut t, None, Some(0), None, 131_000);
+        assert!(matches!(a, Some(Action::Rollback { .. })), "{a:?}");
+    }
+
+    #[test]
+    fn latches_round_trip() {
+        let d = std::env::temp_dir().join(format!("vmwatch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = latch_path(&d);
+        assert!(load_latches(&p).is_empty());
+        let mut l = Latches::new();
+        l.insert(
+            "B".into(),
+            Latch {
+                level: 2,
+                since: 5,
+                reason: "x".into(),
+            },
+        );
+        save_latches(&p, &l).unwrap();
+        assert_eq!(load_latches(&p), l);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -187,6 +187,10 @@ pub fn event_signal(kind: &str, text: &str, data: &Value, now_ms: i64) -> Option
             "gpu_stranded",
             vars(&[("card", s("card")), ("detail", s("reason"))]),
         ),
+        "hostd.vm.watchdog" => (
+            "vm_watchdog",
+            vars(&[("card", s("card")), ("detail", text.into())]),
+        ),
         "hostd.oom" => (
             "oom_kill",
             vars(&[
@@ -380,6 +384,28 @@ mod tests {
         assert_eq!(a[0]["identity"], "gpu_stranded/B", "{a}");
         assert_eq!(a[0]["severity"], "critical", "{a}");
         assert!(event_signal("hostd.gpu.away", "", &json!({}), 0).is_none());
+    }
+
+    #[test]
+    fn vm_watchdog_event_opens_a_critical_alert() {
+        let (mut e, issues) = Engine::new(&AlertsConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        assert!(issues.is_empty(), "{issues:?}");
+        let s = event_signal(
+            "hostd.vm.watchdog",
+            "card B: L2 latched: no telemetry",
+            &json!({"card": "B", "level": 2}),
+            5_000,
+        )
+        .expect("mapped");
+        let mute = |_: &str, _: bool| None;
+        e.observe(s, &mute);
+        e.tick(5, &mute);
+        let a = alerts_section(&e);
+        assert_eq!(a[0]["identity"], "vm_watchdog/B", "{a}");
+        assert_eq!(a[0]["severity"], "critical", "{a}");
     }
 
     #[test]

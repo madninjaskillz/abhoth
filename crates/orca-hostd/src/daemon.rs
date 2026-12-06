@@ -212,6 +212,11 @@ impl Shared {
         }
     }
 
+    /// The cards away from the host driver now.
+    pub fn away_cards(&self) -> BTreeMap<String, files::AwayCard> {
+        lock(&self.residence).clone()
+    }
+
     pub fn event(&self, kind: &str, severity: Severity, text: String, data: Value) {
         let e = HostdEvent {
             ts: now_ms(),

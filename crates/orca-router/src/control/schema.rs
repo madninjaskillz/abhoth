@@ -490,6 +490,28 @@ pub struct Card {
     /// (the behaviour before the inventory model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engines: Option<IndexMap<String, Vec<String>>>,
+    /// A VM on the same machine the card can be passed through to (VM engine hosts, phase
+    /// 1b). The card stays on `server` for layouts and switches; while it is **observed** in
+    /// the VM (its UUID is not in `server`'s nvidia-smi), its engine commands, hooks and
+    /// telemetry go to the satellite server instead. Moving the card is not the router's job
+    /// (`abhoth-hostd gpu-residence`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub satellite: Option<Satellite>,
+}
+
+/// Where a card goes when it is passed through to a VM (see [`Card::satellite`]).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Satellite {
+    /// A `[servers.*]` entry (the VM, `exec = "ssh"`).
+    pub server: String,
+    /// `cpus` for engines on the card there (the VM's own CPU numbering). Unset: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    /// Keep the profiles' `mems` (`--cpuset-mems`) there. Default false: the VM's NUMA
+    /// nodes are not the host's.
+    #[serde(default)]
+    pub keep_mems: bool,
 }
 
 /// What a card is (D153).

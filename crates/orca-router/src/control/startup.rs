@@ -433,6 +433,10 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
                 up.served_id = r.served_id.clone();
             }
             up.url = with_port(&up.url, r.port);
+            // A card in its satellite VM is reached at the VM (phase 1b).
+            if let Some(h) = super::satellite_host(card) {
+                up.url = super::with_host(&up.url, &h);
+            }
             let sampling = c
                 .engines
                 .get(&s.engine)
@@ -1476,6 +1480,13 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
     };
     st.overlay.set(ov).ok();
     st.reapply_overlay();
+    // A card that moves between its server and its satellite VM is reached elsewhere.
+    {
+        let st = st.clone();
+        host.on_moved
+            .set(Arc::new(move || st.reapply_overlay()))
+            .ok();
+    }
 
     let routes = Arc::new(LiveRoutes {
         st: st.clone(),

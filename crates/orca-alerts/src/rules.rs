@@ -202,6 +202,13 @@ pub const BUILTINS: &[(&str, Severity, &str, i64, &str)] = &[
         "GPU {card} stranded (neither on the host driver nor in a VM): {detail}",
     ),
     (
+        "vm_watchdog",
+        Severity::Critical,
+        "card",
+        0,
+        "VM watchdog on card {card}: {detail}",
+    ),
+    (
         "clock_mismatch",
         Severity::Warning,
         "card",

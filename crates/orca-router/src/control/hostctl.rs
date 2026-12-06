@@ -549,6 +549,39 @@ pub fn commands_for(c: &ControlConfig, server: &str) -> Result<Vec<Cmd>, String>
             add(d.logs(&iref, LOG_LINES).map_err(|x| x.to_string())?);
         }
     }
+    // Cards that are passed through to this server (a satellite VM), rendered as they run
+    // there (`satellite_view`).
+    for (card, x) in &c.cards {
+        if !x.managed || x.satellite.as_ref().is_none_or(|s| s.server != server) {
+            continue;
+        }
+        let Some(v) = super::satellite_view(c, card, server) else {
+            continue;
+        };
+        for spec in resolve::known_specs(&v, card) {
+            let Some(e) = v.engines.get(&spec.engine) else {
+                continue;
+            };
+            if e.port.get(card.as_str()).is_none() {
+                continue;
+            }
+            let d = drivers::for_engine(e);
+            if let Ok(r) = resolve::resolve(&v, card, &spec) {
+                for cmd in d.start(&r).map_err(|x| x.to_string())? {
+                    add(cmd);
+                }
+            }
+            let iref = resolve::instance_ref(&v, card, &spec.engine)?;
+            for cmd in d
+                .stop(&iref, Duration::from_secs(e.stop.timeout_seconds))
+                .map_err(|x| x.to_string())?
+            {
+                add(cmd);
+            }
+            add(d.status(&iref).map_err(|x| x.to_string())?);
+            add(d.logs(&iref, LOG_LINES).map_err(|x| x.to_string())?);
+        }
+    }
     // Keep-in-RAM staging (0.16.81): mount, status, copy, link, fall back, evict; each with
     // its paths fixed in the text (the stage area and the model's own folder).
     for cmd in super::stage::commands_for(c, server) {
@@ -1055,5 +1088,67 @@ mod tests {
             .collect();
         assert_eq!(both.len(), 1, "{cmds:#?}");
         assert!(!cmds.iter().any(|x| x.id.contains(":C:")));
+    }
+
+    /// Phase 1b: a card passed through to a satellite VM gets its commands in the VM's
+    /// allowlist, rendered with the VM's CPUs and without host NUMA pinning; the host keeps its
+    /// own rendering (the card comes back).
+    #[test]
+    fn satellite_cards_are_exported_to_the_vm_as_they_run_there() {
+        let mut c = crate::control::validate::tests::sample();
+        let mut vm = c.servers["gpu"].clone();
+        vm.host = "10.77.0.11".into();
+        c.servers.insert("vm".into(), vm);
+        c.cards.get_mut("B").unwrap().satellite = Some(crate::control::schema::Satellite {
+            server: "vm".into(),
+            cpus: Some("0-11".into()),
+            keep_mems: false,
+        });
+        let errs: Vec<_> = crate::control::validate::validate(&c)
+            .into_iter()
+            .filter(|i| i.level == crate::control::validate::Level::Error)
+            .collect();
+        assert!(errs.is_empty(), "{errs:#?}");
+        let runs = |server: &str| -> Vec<String> {
+            commands_for(&c, server)
+                .unwrap()
+                .into_iter()
+                .filter(|x| x.id.starts_with("docker-run:") && x.id.contains(":B:"))
+                .map(|x| x.text().to_string())
+                .collect()
+        };
+        let vm_runs = runs("vm");
+        assert!(!vm_runs.is_empty());
+        assert!(
+            vm_runs.iter().all(|t| t.contains("--cpuset-cpus=0-11")),
+            "{vm_runs:#?}"
+        );
+        assert!(
+            vm_runs.iter().all(|t| !t.contains("--cpuset-mems")),
+            "{vm_runs:#?}"
+        );
+        let host_runs = runs("gpu");
+        assert!(host_runs.iter().all(|t| t.contains("--cpuset-cpus=24-47")));
+        assert!(host_runs.iter().any(|t| t.contains("--cpuset-mems")));
+        // A is not passed through: nothing of it in the VM.
+        assert!(
+            !commands_for(&c, "vm")
+                .unwrap()
+                .iter()
+                .any(|x| x.id.contains(":A:"))
+        );
+        // A satellite must exist and be another ssh server.
+        c.cards
+            .get_mut("B")
+            .unwrap()
+            .satellite
+            .as_mut()
+            .unwrap()
+            .server = "nope".into();
+        assert!(
+            crate::control::validate::validate(&c)
+                .iter()
+                .any(|i| i.path == "cards.B.satellite.server")
+        );
     }
 }

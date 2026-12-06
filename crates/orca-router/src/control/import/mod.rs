@@ -403,6 +403,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                 managed: true,
                 on_demand: true,
                 engines: None,
+                satellite: None,
             },
         );
     }
@@ -448,6 +449,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                     managed: false,
                     on_demand: false,
                     engines: None,
+                    satellite: None,
                 },
             );
             rep.add(

@@ -40,3 +40,83 @@ pub mod store;
 pub mod telemetry;
 pub mod template;
 pub mod validate;
+
+/// The config a card's commands are rendered with on its satellite VM `site` (phase 1b, VM
+/// engine hosts): the satellite's `cpus` for the card and, unless `keep_mems`, no profile
+/// `mems` (the VM's NUMA nodes are not the host's). `None` when `site` is not the card's
+/// satellite (render with the config as it is).
+pub fn satellite_view(
+    c: &schema::ControlConfig,
+    card: &str,
+    site: &str,
+) -> Option<schema::ControlConfig> {
+    let sat = c.cards.get(card)?.satellite.clone()?;
+    if sat.server != site {
+        return None;
+    }
+    let mut v = c.clone();
+    if let Some(x) = v.cards.get_mut(card) {
+        x.cpus = sat.cpus.clone();
+    }
+    if !sat.keep_mems {
+        for e in v.engines.values_mut() {
+            for p in e.profiles.values_mut() {
+                p.mems = None;
+            }
+        }
+    }
+    Some(v)
+}
+
+/// Cards observed in their satellite VM now, with the host the data plane reaches them at
+/// (phase 1b). Written by the executor host's telemetry poll, read by the overlay (which
+/// rewrites those cards' upstream host). Process-wide: one orchestrator per router.
+static SATELLITE_SITES: std::sync::RwLock<std::collections::BTreeMap<String, String>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Record where `card` is: `Some(host)` in its satellite, `None` on its own server. Returns
+/// true when that changed.
+pub fn set_satellite_site(card: &str, host: Option<String>) -> bool {
+    let mut g = SATELLITE_SITES.write().unwrap_or_else(|e| e.into_inner());
+    let before = g.get(card).cloned();
+    match &host {
+        Some(h) => g.insert(card.to_string(), h.clone()),
+        None => g.remove(card),
+    };
+    before != host
+}
+
+/// The host `card` is reached at while it is in its satellite VM.
+pub fn satellite_host(card: &str) -> Option<String> {
+    SATELLITE_SITES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(card)
+        .cloned()
+}
+
+/// `url` with its host replaced (scheme, port and path kept).
+pub fn with_host(url: &str, host: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let port = match hostport.rsplit_once(':') {
+        Some((_, p)) if p.chars().all(|c| c.is_ascii_digit()) => format!(":{p}"),
+        _ => String::new(),
+    };
+    format!("{scheme}://{host}{port}{path}")
+}
+
+#[cfg(test)]
+mod satellite_tests {
+    #[test]
+    fn with_host_keeps_scheme_port_and_path() {
+        assert_eq!(
+            super::with_host("http://127.0.0.1:8096/v1", "10.77.0.11"),
+            "http://10.77.0.11:8096/v1"
+        );
+        assert_eq!(super::with_host("http://h", "x"), "http://x");
+    }
+}

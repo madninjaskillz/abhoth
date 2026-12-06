@@ -9,6 +9,7 @@
 //! - [`files`]: last-known-good policy, heartbeat, lowered-cards file.
 //! - [`vmtele`]: telemetry of GPUs passed through to VMs (virtio-serial), merged by UUID.
 //! - [`residence`]: `gpu-residence`: moving a GPU between the host driver and a VM.
+//! - [`vmwatch`]: the VM health watchdog (step down, roll back, latched alerts).
 //! - [`cli`]: `run`, `boot`, `failsafe`, `collect`, `limits-check`, `policy-show`,
 //!   `gpu-residence`.
 //!
@@ -27,3 +28,4 @@ pub mod residence;
 pub mod sample;
 pub mod sniff;
 pub mod vmtele;
+pub mod vmwatch;

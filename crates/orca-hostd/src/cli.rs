@@ -8,6 +8,7 @@
 //! - `collect`: read-only telemetry to stdout as JSON lines (no socket, no control; safe to
 //!   run as an unprivileged user for checks);
 //! - `limits-check`, `policy-show`;
+//! - `vm-watchdog status|clear --card X`: the VM watchdog's config and latches.
 //! - `gpu-residence status|to-vm|to-host --card X --vm N`: move a GPU between the host driver
 //!   and a VM ([`crate::residence`]).
 
@@ -35,6 +36,7 @@ commands:
   policy-put    --policy FILE: build a policy from TOML, validate it against the limits and
                 send it to the running hostd (or, if none runs, save it as last-known-good)
   gpu-residence status|to-vm|to-host --card X [--vm N] [--stop-holders]
+  vm-watchdog status|clear [--card X]
                 move a GPU between the host's nvidia driver and VM N (VFIO); tells hostd
                 (card.away / card.back). Re-runnable; never reboots. --vm defaults to the VM
                 the residence file names.
@@ -138,7 +140,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--vm" => o.vm = Some(val()?),
             "--stop-holders" => o.stop_holders = true,
             "-h" | "--help" => return Err(String::new()),
-            x if o.cmd == "gpu-residence" && o.action.is_none() && !x.starts_with('-') => {
+            x if matches!(o.cmd.as_str(), "gpu-residence" | "vm-watchdog")
+                && o.action.is_none()
+                && !x.starts_with('-') =>
+            {
                 o.action = Some(x.to_string())
             }
             x => return Err(format!("unknown option {x}")),
@@ -158,6 +163,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             | "policy-show"
             | "policy-put"
             | "gpu-residence"
+            | "vm-watchdog"
     );
     if needs_paths {
         o.paths.limits = need(limits, "etc/hostd-limits.toml", "limits")?;
@@ -193,6 +199,7 @@ pub async fn main(args: &[String]) -> i32 {
         }),
         "policy-put" => policy_put(&o).await,
         "gpu-residence" => gpu_residence(&o).await,
+        "vm-watchdog" => vm_watchdog(&o),
         c => Err(format!("unknown command {c}\n{USAGE}")),
     };
     match r {
@@ -531,6 +538,12 @@ async fn run(o: &Opts) -> Result<(), String> {
         }
         let vm = crate::vmtele::VmTele::new();
         crate::vmtele::spawn(dir, vm.clone());
+        crate::vmwatch::spawn(
+            shared.clone(),
+            vm.clone(),
+            vmwatch_config(&o.paths),
+            crate::vmwatch::latch_path(&o.paths.state_dir),
+        );
         c.vm = Some(vm);
         c
     };
@@ -632,6 +645,47 @@ fn serve_socket(
     _paths: &Paths,
 ) -> Result<tokio::task::JoinHandle<()>, String> {
     Err("hostd's socket server needs a Unix host".into())
+}
+
+/// `vm-watchdog.toml`: next to the limits file (root-owned, like it).
+fn vmwatch_config(p: &files::Paths) -> PathBuf {
+    p.limits
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .join("vm-watchdog.toml")
+}
+
+/// `vm-watchdog status` | `vm-watchdog clear --card X`.
+fn vm_watchdog(o: &Opts) -> Result<(), String> {
+    use crate::vmwatch;
+    let path = vmwatch::latch_path(&o.paths.state_dir);
+    let mut l = vmwatch::load_latches(&path);
+    match o.action.as_deref() {
+        Some("status") | None => {
+            let cfg = vmwatch::Config::load(&vmwatch_config(&o.paths))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "config": cfg,
+                    "latched": l,
+                }))
+                .unwrap_or_default()
+            );
+            Ok(())
+        }
+        Some("clear") => {
+            let card = o.card.as_deref().ok_or("vm-watchdog clear: --card")?;
+            match l.remove(card) {
+                Some(x) => {
+                    vmwatch::save_latches(&path, &l).map_err(|e| e.to_string())?;
+                    println!("card {card}: L{} latch cleared ({})", x.level, x.reason);
+                }
+                None => println!("card {card}: not latched"),
+            }
+            Ok(())
+        }
+        Some(a) => Err(format!("vm-watchdog {a}: status or clear")),
+    }
 }
 
 #[cfg(test)]

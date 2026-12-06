@@ -534,6 +534,23 @@ fn cards(c: &ControlConfig, v: &mut Vec<Issue>) {
         if !is_uuid(&card.gpu_uuid) {
             v.push(Issue::err(format!("{p}.gpu_uuid"), format!("{:?} is not a GPU UUID (GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx; see nvidia-smi -L)", card.gpu_uuid)));
         }
+        if let Some(sat) = &card.satellite {
+            match c.servers.get(&sat.server) {
+                None => v.push(Issue::err(
+                    format!("{p}.satellite.server"),
+                    format!("no server {}", sat.server),
+                )),
+                Some(s) if s.exec != super::schema::ExecKind::Ssh => v.push(Issue::err(
+                    format!("{p}.satellite.server"),
+                    "a satellite is a VM reached over ssh (exec = \"ssh\")",
+                )),
+                Some(_) if sat.server == card.server => v.push(Issue::err(
+                    format!("{p}.satellite.server"),
+                    "the satellite must be another server than the card's",
+                )),
+                Some(_) => {}
+            }
+        }
         if let Some(other) = uuids.insert(card.gpu_uuid.to_ascii_lowercase(), id) {
             v.push(Issue::err(
                 format!("{p}.gpu_uuid"),
