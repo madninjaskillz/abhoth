@@ -35,10 +35,12 @@ commands:
   policy-show   print the last-known-good policy
   policy-put    --policy FILE: build a policy from TOML, validate it against the limits and
                 send it to the running hostd (or, if none runs, save it as last-known-good)
-  gpu-residence status|to-vm|to-host --card X [--vm N] [--stop-holders]
-                move a GPU between the host's nvidia driver and VM N (VFIO); tells hostd
-                (card.away / card.back). Re-runnable; never reboots. --vm defaults to the VM
-                the residence file names.
+  gpu-residence status|to-vm|to-host --cards X[,Y] | --all [--vm N] [--stop-holders]
+                [--restart-vm]
+                move GPUs between the host's nvidia driver and VM N (VFIO), which holds
+                every card passed through to it (its hostpciN lines follow the cards); tells
+                hostd (card.away / card.back). A move restarts the VM. Re-runnable; never
+                reboots. --vm defaults to the VM the residence file names.
   vm-watchdog status|clear [--card X]
                 the VM watchdog's config and latched cards; clear unlatches a card
 
@@ -59,9 +61,13 @@ options:
   --readings          collect: print flat sensor readings instead of batches
   --policy FILE       policy-put: the policy TOML
   --dev               run: allow a non-root-owned limits file (development only)
-  --card X            gpu-residence: the card label (policy [cards.X])
+  --card X            the card label (policy [cards.X]); gpu-residence also takes
+  --cards X,Y         several (moved together: one VM restart)
+  --all               gpu-residence to-host/status: every card the VM's config holds
   --vm N              gpu-residence: the Proxmox VM id
   --stop-holders      gpu-residence to-vm: stop containers that hold the card (left stopped)
+  --restart-vm        gpu-residence to-vm: the VM runs with other cards: restart it (take
+                      their engines offline first)
 ";
 
 #[derive(Debug, Clone)]
@@ -79,6 +85,9 @@ struct Opts {
     card: Option<String>,
     vm: Option<String>,
     stop_holders: bool,
+    cards: Vec<String>,
+    all: bool,
+    restart_vm: bool,
 }
 
 fn split_cmd(s: &str) -> Vec<String> {
@@ -108,6 +117,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         card: None,
         vm: None,
         stop_holders: false,
+        cards: Vec::new(),
+        all: false,
+        restart_vm: false,
     };
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -140,6 +152,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--card" => o.card = Some(val()?),
             "--vm" => o.vm = Some(val()?),
             "--stop-holders" => o.stop_holders = true,
+            "--cards" => o.cards.extend(
+                val()?
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty()),
+            ),
+            "--all" => o.all = true,
+            "--restart-vm" => o.restart_vm = true,
             "-h" | "--help" => return Err(String::new()),
             x if matches!(o.cmd.as_str(), "gpu-residence" | "vm-watchdog")
                 && o.action.is_none()
@@ -266,26 +286,46 @@ async fn policy_put(o: &Opts) -> Result<(), String> {
 
 /// `gpu-residence status|to-vm|to-host`.
 async fn gpu_residence(o: &Opts) -> Result<(), String> {
+    use crate::residence::Card;
     let action = o
         .action
         .clone()
         .ok_or("gpu-residence: status, to-vm or to-host")?;
-    let label = o.card.clone().ok_or("--card X is required")?;
     let policy = files::load_policy(&o.paths)?
-        .ok_or("no policy on disk: the card's UUID and bus come from it")?;
-    let b = policy
+        .ok_or("no policy on disk: the cards' UUID and bus come from it")?;
+    let known: Vec<Card> = policy
         .cards
-        .get(&label)
-        .ok_or(format!("no card {label} in the policy"))?;
-    let bus = b
-        .bus
-        .clone()
-        .ok_or(format!("card {label} has no bus in the policy"))?;
-    let card = crate::residence::Card::new(&label, &b.uuid, &bus);
+        .iter()
+        .filter_map(|(l, b)| b.bus.as_ref().map(|bus| Card::new(l, &b.uuid, bus)))
+        .collect();
+    let mut labels: Vec<String> = o.card.iter().cloned().collect();
+    labels.extend(o.cards.iter().cloned());
+    labels.sort();
+    labels.dedup();
+    let mut picked: Vec<Card> = Vec::new();
+    for l in &labels {
+        let b = policy
+            .cards
+            .get(l)
+            .ok_or(format!("no card {l} in the policy"))?;
+        let bus = b
+            .bus
+            .clone()
+            .ok_or(format!("card {l} has no bus in the policy"))?;
+        picked.push(Card::new(l, &b.uuid, &bus));
+    }
+    if picked.is_empty() && !o.all {
+        return Err("--card X, --cards X,Y or --all is required".into());
+    }
+    if o.all && action == "to-vm" {
+        return Err("to-vm needs the cards named (--cards X,Y), not --all".into());
+    }
     let away = files::load_residence(&o.paths)?;
     let vm = o.vm.clone().or_else(|| {
-        away.get(&label)
-            .and_then(|a| a.reason.strip_prefix("vm ").map(String::from))
+        labels
+            .iter()
+            .chain(away.keys())
+            .find_map(|l| away.get(l)?.reason.strip_prefix("vm ").map(String::from))
     });
     #[cfg(unix)]
     {
@@ -293,25 +333,56 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
         let o = o.clone();
         let action2 = action.clone();
         tokio::task::spawn_blocking(move || {
-            use crate::residence::{HostSys, Sys, to_host, to_vm};
+            use crate::residence::{HostSys, Sys, parse_hostpci, to_host_set, to_vm_set};
             let mut sys = HostSys::new(o.paths.socket(), o.sources.nvidia_smi.clone());
+            let in_vm: Vec<String> = match &vm {
+                Some(v) => parse_hostpci(&sys.run(&["qm", "config", v]).unwrap_or_default())
+                    .into_iter()
+                    .map(|(_, b)| b)
+                    .collect(),
+                None => Vec::new(),
+            };
+            if o.all {
+                for c in &known {
+                    if in_vm.contains(&c.bdf) && !picked.iter().any(|p| p.bdf == c.bdf) {
+                        picked.push(c.clone());
+                    }
+                }
+            }
+            let names = picked
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
             let t0 = std::time::Instant::now();
             let r = match action2.as_str() {
                 "status" => {
-                    println!(
-                        "card {} {} at {}: driver {}",
-                        card.label,
-                        card.uuid,
-                        card.bdf,
-                        sys.driver(&card.bdf).as_deref().unwrap_or("none")
-                    );
-                    match away.get(&card.label) {
-                        Some(a) => println!(
-                            "hostd residence: away ({}){}",
-                            a.reason,
-                            if a.stranded { ", STRANDED" } else { "" }
-                        ),
-                        None => println!("hostd residence: on the host"),
+                    let show: Vec<&Card> = if picked.is_empty() {
+                        known.iter().collect()
+                    } else {
+                        picked.iter().collect()
+                    };
+                    for card in show {
+                        println!(
+                            "card {} {} at {}: driver {}{}",
+                            card.label,
+                            card.uuid,
+                            card.bdf,
+                            sys.driver(&card.bdf).as_deref().unwrap_or("none"),
+                            if in_vm.contains(&card.bdf) {
+                                ", in the VM's config"
+                            } else {
+                                ""
+                            }
+                        );
+                        match away.get(&card.label) {
+                            Some(a) => println!(
+                                "hostd residence: away ({}){}",
+                                a.reason,
+                                if a.stranded { ", STRANDED" } else { "" }
+                            ),
+                            None => println!("hostd residence: on the host"),
+                        }
                     }
                     if let Some(vm) = &vm {
                         let s = sys.run(&["qm", "status", vm]).unwrap_or_else(|e| e);
@@ -321,13 +392,17 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
                 }
                 "to-vm" => {
                     let vm = vm.ok_or("--vm N is required")?;
-                    println!("gpu-residence: card {} -> VM {vm}", card.label);
-                    to_vm(&mut sys, &card, &vm, o.stop_holders)
+                    println!("gpu-residence: cards {names} -> VM {vm}");
+                    to_vm_set(&mut sys, &picked, &known, &vm, o.stop_holders, o.restart_vm)
                 }
                 "to-host" => {
                     let vm = vm.ok_or("--vm N is required (no VM in the residence file)")?;
-                    println!("gpu-residence: card {} <- VM {vm}", card.label);
-                    to_host(&mut sys, &card, &vm)
+                    if picked.is_empty() {
+                        println!("gpu-residence: VM {vm} holds no known card");
+                        return Ok(());
+                    }
+                    println!("gpu-residence: cards {names} <- VM {vm}");
+                    to_host_set(&mut sys, &picked, &known, &vm)
                 }
                 a => return Err(format!("gpu-residence: unknown action {a}")),
             };
@@ -344,7 +419,7 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
     }
     #[cfg(not(unix))]
     {
-        let _ = (action, card, away, vm);
+        let _ = (action, picked, known, away, vm);
         Err("gpu-residence runs on Linux only".into())
     }
 }

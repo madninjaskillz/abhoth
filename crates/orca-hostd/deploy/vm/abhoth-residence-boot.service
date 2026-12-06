@@ -1,14 +1,14 @@
-# At boot, send card B to its VM (the router starts its engine there) unless it is pinned to
-# the host (abhoth-rollback-vm pins it; --undo unpins). Install as
+# At boot, send the cards of vm-cards.conf to the shared VM (the router starts their engines
+# there) unless pinned to the host (abhoth-rollback-vm pins; --undo unpins). Install as
 # /etc/systemd/system/abhoth-residence-boot.service and enable it.
 [Unit]
-Description=Abhoth: GPU residence at boot (card B to VM 900 unless pinned to the host)
+Description=Abhoth: GPU residence at boot (cards to the shared VM 900 unless pinned to the host)
 After=abhoth-hostd.service docker.service network-online.target pve-guests.service
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/mnt/Apps/abhoth/bin/abhoth-rollback-vm --boot --card B --vm 900
+ExecStart=/mnt/Apps/abhoth/bin/abhoth-rollback-vm --boot --vm 900
 TimeoutStartSec=4h
 RemainAfterExit=yes
 

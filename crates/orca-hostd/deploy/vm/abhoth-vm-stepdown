@@ -1,31 +1,42 @@
 #!/bin/bash
-# abhoth-vm-stepdown: the VM watchdog's L1 for a card in a VM: stop its engine, drop the HBM
-# overclock (only safe while the card is idle), start the engine again. The router sees the
-# same container come back (no layout change). A guest reboot restores the boot-time ndiv.
-#   abhoth-vm-stepdown [--guest root@10.77.0.11] [--container ninfer-b]
+# abhoth-vm-stepdown: the VM watchdog's L1 for one card in the shared VM: stop that card's
+# engine, drop that card's HBM overclock (a v100_hbm_ndiv_map entry of 0 = stock clock, set
+# live; the other cards keep theirs), start the engine again. The router sees the same
+# container come back (no layout change). A VM restart (any move) clears the map entry.
+#   abhoth-vm-stepdown --uuid GPU-... --container ninfer-b [--guest root@10.77.0.11]
 set -uo pipefail
 GUEST=root@10.77.0.11
 CONTAINER=ninfer-b
+UUID=
 while [ $# -gt 0 ]; do
     case "$1" in
         --guest) GUEST=$2; shift ;;
         --container) CONTAINER=$2; shift ;;
+        --uuid) UUID=$2; shift ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
-ssh -o BatchMode=yes -o ConnectTimeout=10 "$GUEST" bash -s -- "$CONTAINER" <<'EOF'
+[ -n "$UUID" ] || { echo "--uuid GPU-... is required (the card to step down)" >&2; exit 2; }
+ssh -o BatchMode=yes -o ConnectTimeout=10 "$GUEST" bash -s -- "$CONTAINER" "$UUID" <<'EOF'
 set -u
-c=$1
-p=/sys/module/nvidia_rs/parameters/v100_hbm_ndiv
-was=$(cat "$p" 2>/dev/null || echo "?")
+c=$1 uuid=$2
+m=/sys/module/nvidia_rs/parameters/v100_hbm_ndiv_map
+# the card's bus address in the guest (not the host's)
+bus=$(nvidia-smi --query-gpu=uuid,pci.bus_id --format=csv,noheader 2>/dev/null \
+    | awk -F', *' -v u="$uuid" '$1 == u { print tolower(substr($2, length($2) - 6)) }')
+[ -n "$bus" ] || { echo "card $uuid is not in this VM" >&2; exit 1; }
 docker stop -t 60 "$c" >/dev/null || exit 1
 for i in $(seq 1 30); do
-    n=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l)
+    n=$(nvidia-smi -i "$uuid" --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l)
     [ "$n" = 0 ] && break
     sleep 1
 done
-[ -w "$p" ] && echo 0 > "$p"
+was=$(cat "$m" 2>/dev/null)
+# keep the other cards' entries, this card -> 0 (stock)
+new=$(echo "$was" | tr ',' '\n' | grep -v -e "^$" -e "$bus=" -e "^0000:$bus=" -e "^(null)" | tr '\n' ',')
+new="${new}${bus}=0"
+echo "$new" > "$m" || { docker start "$c" >/dev/null; exit 1; }
 docker start "$c" >/dev/null || exit 1
-echo "stepped down: ndiv $was -> $(cat "$p" 2>/dev/null), $c restarted"
+echo "stepped down card $uuid ($bus): map '${was}' -> '$(cat "$m")', $c restarted"
 EOF

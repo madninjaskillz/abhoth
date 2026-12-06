@@ -1,9 +1,13 @@
 # /mnt/Apps/abhoth/etc/vm-watchdog.toml (root-owned): the VM watchdog of abhoth-hostd.
-# L1 = step down (stop the engine, drop the HBM overclock, start it); L2 = roll the card back
-# to the host. Each level latches (alert re-sent every remind_s) until
+# L1 = step down one card (stop its engine, drop its HBM overclock, start it); L2 = roll back.
+# With [vm], L2 on any card is VM-wide: every card in the VM latches and goes home together.
+# Each level latches (alert re-sent every remind_s) until
 # `abhoth-hostd vm-watchdog clear --card B` (abhoth-rollback-vm --undo clears it).
 enabled = true
 remind_s = 600
+
+[vm]
+rollback = ["/mnt/Apps/abhoth/bin/abhoth-rollback-vm", "--auto", "--all", "--vm", "900"]
 
 [[card]]
 card = "B"
@@ -14,5 +18,5 @@ hold_s = 30
 escalate_s = 180     # still hot this long after L1 -> L2
 lost_s = 120         # VM telemetry silent this long -> L2
 boot_grace_s = 1800  # ...or this long after the card went away, before its first sample
-step_down = ["/mnt/Apps/abhoth/bin/abhoth-vm-stepdown", "--guest", "root@10.77.0.11", "--container", "ninfer-b"]
-rollback = ["/mnt/Apps/abhoth/bin/abhoth-rollback-vm", "--auto", "--card", "B", "--vm", "900"]
+step_down = ["/mnt/Apps/abhoth/bin/abhoth-vm-stepdown", "--guest", "root@10.77.0.11", "--uuid", "GPU-bc06470a-f862-e844-a068-285503151549", "--container", "ninfer-b"]
+# rollback: unused with [vm] (the VM-wide one runs)

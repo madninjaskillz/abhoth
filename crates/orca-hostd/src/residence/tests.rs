@@ -23,6 +23,8 @@ struct Fake {
     shutdown_ignored: bool,
     persistenced_stays: bool,
     thp: Option<String>,
+    /// `qm config`'s hostpci lines.
+    hostpci: Vec<(String, String)>,
     ran: Vec<String>,
     wrote: Vec<(String, String)>,
     told: Vec<ToHostd>,
@@ -43,6 +45,7 @@ impl Fake {
             override_: VFIO.into(),
             vm: true,
             tele_ok: true,
+            hostpci: vec![("hostpci0".into(), "0000:01:00.0,pcie=1".into())],
             ..Default::default()
         }
     }
@@ -136,6 +139,27 @@ impl Sys for Fake {
             }
             ["qm", "stop", _] => {
                 self.vm = false;
+                Ok(String::new())
+            }
+            ["qm", "config", _] => Ok(self
+                .hostpci
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{k}: {v}
+"
+                    )
+                })
+                .collect()),
+            ["qm", "set", _, "--delete", k] => {
+                assert!(!self.vm, "config changed with the VM stopped");
+                self.hostpci.retain(|(x, _)| x != k);
+                Ok(String::new())
+            }
+            ["qm", "set", _, k, v] => {
+                assert!(!self.vm, "config changed with the VM stopped");
+                self.hostpci
+                    .push((k.trim_start_matches("--").into(), v.to_string()));
                 Ok(String::new())
             }
             ["nvidia-smi", "--query-gpu=uuid", ..] => {
@@ -428,4 +452,222 @@ fn a_transient_nvidia_smi_is_waited_for_not_refused() {
     let e = to_vm(&mut f, &card(), "900", true).unwrap_err();
     assert!(!e.contains("outside containers"), "{e}");
     assert_eq!(f.driver.as_deref(), Some(NVIDIA));
+}
+
+#[test]
+fn the_vm_config_follows_the_card() {
+    let mut f = Fake::on_host();
+    to_vm(&mut f, &card(), "900", false).unwrap();
+    assert_eq!(
+        f.hostpci,
+        [("hostpci0".into(), "0000:01:00.0,pcie=1".into())]
+    );
+    to_host(&mut f, &card(), "900").unwrap();
+    assert!(
+        f.hostpci.is_empty(),
+        "a card on the host is not in the VM's config"
+    );
+    assert_eq!(
+        parse_hostpci(
+            "cores: 24\nhostpci0: 0000:01:00.0,pcie=1\nhostpci1: 21:00.0\nhostpci2: mapping=x\n"
+        ),
+        [
+            ("hostpci0".to_string(), "0000:01:00.0".to_string()),
+            ("hostpci1".to_string(), "0000:21:00.0".to_string())
+        ]
+    );
+}
+
+/// Several cards, one shared VM (phase 1c).
+mod sets {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const A: &str = "0000:21:00.0";
+    const B: &str = "0000:01:00.0";
+
+    fn a() -> Card {
+        Card::new("A", "GPU-a", "21:00.0")
+    }
+    fn b() -> Card {
+        Card::new("B", "GPU-b", "01:00.0")
+    }
+
+    #[derive(Default)]
+    struct Multi {
+        drivers: BTreeMap<String, String>,
+        hostpci: Vec<(String, String)>,
+        vm: bool,
+        /// cards (UUIDs) whose telemetry never arrives
+        silent: Vec<String>,
+        waited: Vec<String>,
+        ran: Vec<String>,
+        told: Vec<ToHostd>,
+    }
+
+    impl Multi {
+        /// B in the running VM, A on the host.
+        fn b_in_vm() -> Multi {
+            Multi {
+                drivers: [(A.into(), NVIDIA.into()), (B.into(), VFIO.into())].into(),
+                hostpci: vec![("hostpci0".into(), format!("{B},pcie=1"))],
+                vm: true,
+                ..Default::default()
+            }
+        }
+        fn in_cfg(&self, bdf: &str) -> bool {
+            self.hostpci.iter().any(|(_, v)| v.starts_with(bdf))
+        }
+    }
+
+    impl Sys for Multi {
+        fn read(&self, path: &str) -> Option<String> {
+            let bdf = path.strip_prefix("/proc/driver/nvidia/gpus/")?.get(..12)?;
+            (self.drivers.get(bdf).map(String::as_str) == Some(NVIDIA))
+                .then(|| "Device Minor: 1\n".to_string())
+        }
+        fn write(&mut self, path: &str, data: &str, _t: Duration) -> Result<(), String> {
+            if path.ends_with("/unbind") {
+                self.drivers.remove(data);
+            } else if path.ends_with("/vfio-pci/bind") {
+                self.drivers.insert(data.into(), VFIO.into());
+            } else if path.ends_with("/nvidia/bind") {
+                self.drivers.insert(data.into(), NVIDIA.into());
+            }
+            Ok(())
+        }
+        fn driver(&self, bdf: &str) -> Option<String> {
+            self.drivers.get(bdf).cloned()
+        }
+        fn iommu_group(&self, bdf: &str) -> Option<String> {
+            Some(bdf.into())
+        }
+        fn run(&mut self, argv: &[&str]) -> Result<String, String> {
+            self.ran.push(argv.join(" "));
+            match argv {
+                ["qm", "status", _] => Ok(format!(
+                    "status: {}\n",
+                    if self.vm { "running" } else { "stopped" }
+                )),
+                ["qm", "config", _] => Ok(self
+                    .hostpci
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}\n"))
+                    .collect()),
+                ["qm", "set", _, "--delete", k] => {
+                    assert!(!self.vm);
+                    self.hostpci.retain(|(x, _)| x != k);
+                    Ok(String::new())
+                }
+                ["qm", "set", _, k, v] => {
+                    assert!(!self.vm);
+                    self.hostpci
+                        .push((k.trim_start_matches("--").into(), v.to_string()));
+                    Ok(String::new())
+                }
+                ["qm", "start", ..] => {
+                    for (_, v) in &self.hostpci {
+                        let bdf = &v[..12];
+                        assert_eq!(
+                            self.drivers.get(bdf).map(String::as_str),
+                            Some(VFIO),
+                            "every card in the config is on vfio-pci at start"
+                        );
+                    }
+                    self.vm = true;
+                    Ok(String::new())
+                }
+                ["qm", "shutdown" | "stop", ..] => {
+                    self.vm = false;
+                    Ok(String::new())
+                }
+                ["nvidia-smi", "--query-gpu=uuid", ..] => Ok([(A, "GPU-a"), (B, "GPU-b")]
+                    .iter()
+                    .filter(|(bdf, _)| self.drivers.get(*bdf).map(String::as_str) == Some(NVIDIA))
+                    .map(|(_, u)| format!("{u}\n"))
+                    .collect()),
+                _ => Ok(String::new()),
+            }
+        }
+        fn holders(&self, _devs: &[String]) -> Vec<Holder> {
+            Vec::new()
+        }
+        fn hostd(&mut self, msg: ToHostd) -> Result<FromHostd, String> {
+            self.told.push(msg);
+            Ok(FromHostd::Ack)
+        }
+        fn wait_telemetry(&mut self, uuid: &str, _t: Duration) -> Result<(), String> {
+            self.waited.push(uuid.into());
+            let bdf = if uuid == "GPU-a" { A } else { B };
+            if self.vm && self.in_cfg(bdf) && !self.silent.iter().any(|s| s == uuid) {
+                Ok(())
+            } else {
+                Err("no fresh sample".into())
+            }
+        }
+        fn sleep(&mut self, _d: Duration) {}
+        fn say(&mut self, _line: &str) {}
+    }
+
+    #[test]
+    fn adding_a_card_restarts_the_vm_only_when_allowed() {
+        let mut f = Multi::b_in_vm();
+        let e = to_vm_set(&mut f, &[a()], &[a(), b()], "900", false, false).unwrap_err();
+        assert!(
+            e.contains("--restart-vm") && e.contains("A (on nvidia)"),
+            "{e}"
+        );
+        assert!(f.vm && f.told.is_empty(), "nothing touched");
+
+        to_vm_set(&mut f, &[a()], &[a(), b()], "900", false, true).unwrap();
+        assert!(f.vm);
+        assert_eq!(f.driver(A).as_deref(), Some(VFIO));
+        assert!(f.in_cfg(A) && f.in_cfg(B));
+        assert_eq!(f.hostpci[1].0, "hostpci1");
+        assert!(f.waited.contains(&"GPU-a".into()) && f.waited.contains(&"GPU-b".into()));
+        // again: nothing to do
+        f.ran.clear();
+        assert!(
+            to_vm_set(&mut f, &[a(), b()], &[a(), b()], "900", false, false)
+                .unwrap()
+                .already
+        );
+        assert!(!f.ran.iter().any(|c| c.starts_with("qm start")));
+    }
+
+    #[test]
+    fn one_card_home_restarts_the_vm_with_the_rest() {
+        let mut f = Multi::b_in_vm();
+        to_vm_set(&mut f, &[a()], &[a(), b()], "900", false, true).unwrap();
+        f.waited.clear();
+        to_host_set(&mut f, &[a()], &[a(), b()], "900").unwrap();
+        assert_eq!(f.driver(A).as_deref(), Some(NVIDIA));
+        assert!(!f.in_cfg(A) && f.in_cfg(B));
+        assert!(f.vm, "B's VM runs again");
+        assert_eq!(f.waited, ["GPU-b"]);
+        // all home: the VM stays stopped
+        to_host_set(&mut f, &[a(), b()], &[a(), b()], "900").unwrap();
+        assert!(!f.vm && f.hostpci.is_empty());
+        assert_eq!(f.driver(B).as_deref(), Some(NVIDIA));
+        assert!(
+            f.told
+                .iter()
+                .any(|m| matches!(m, ToHostd::CardBack { card } if card == "B"))
+        );
+    }
+
+    #[test]
+    fn a_vm_wide_fault_sends_every_card_home() {
+        let mut f = Multi::b_in_vm();
+        f.silent = vec!["GPU-b".into()];
+        let e = to_vm_set(&mut f, &[a()], &[a(), b()], "900", false, true).unwrap_err();
+        assert!(
+            e.contains("never reported card B") && e.contains("every other card"),
+            "{e}"
+        );
+        assert!(!f.vm);
+        assert_eq!(f.driver(A).as_deref(), Some(NVIDIA));
+        assert_eq!(f.driver(B).as_deref(), Some(NVIDIA));
+        assert!(f.hostpci.is_empty(), "a later qm start cannot take them");
+    }
 }

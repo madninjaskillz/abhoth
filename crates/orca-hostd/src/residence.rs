@@ -1,6 +1,8 @@
-//! `abhoth-hostd gpu-residence status|to-vm|to-host --card X --vm N`: moves a GPU between the
+//! `abhoth-hostd gpu-residence status|to-vm|to-host --cards X,Y --vm N`: moves GPUs between the
 //! host's nvidia driver and a VM (VFIO passthrough), and tells hostd (`card.away` /
-//! `card.back`) so clock control pauses and resumes around the move.
+//! `card.back`) so clock control pauses and resumes around the move. One shared VM holds
+//! every passed-through card (phase 1c, [`to_vm_set`] / [`to_host_set`]): its `hostpciN`
+//! lines follow the cards, and a move restarts it.
 //!
 //! ```text
 //! to-vm:   holders? ─▶ card.away ─▶ -pm 0 ─▶ unbind nvidia (30 s, hang = stranded)
@@ -17,7 +19,7 @@
 //! [`Sys`] so the tests drive it with a fake host.
 //!
 //! The card's identity (UUID, bus) comes from hostd's policy (`[cards.X]`). The VM's config
-//! must pass the card through (`hostpci0: 0000:01:00.0`) and carry the telemetry port
+//! gets a `hostpciN: <bus>,pcie=1` line per card in it, and must carry the telemetry port
 //! (deploy/vm/qemu-args.txt); the guest runs `abhoth-vmtele` (deploy/vm/).
 
 use std::time::{Duration, Instant};
@@ -202,74 +204,178 @@ fn strand<S: Sys + ?Sized>(sys: &mut S, card: &Card, why: &str) -> String {
     )
 }
 
-/// Gives the card to VM `vmid`.
+/// Gives the card to VM `vmid` (which must be stopped, or already hold it).
 pub fn to_vm<S: Sys + ?Sized>(
     sys: &mut S,
     card: &Card,
     vmid: &str,
     stop_holders: bool,
 ) -> Result<Report, String> {
+    let one = [card.clone()];
+    to_vm_set(sys, &one, &one, vmid, stop_holders, false)
+}
+
+/// Gives `cards` to VM `vmid`, beside the cards it already holds (phase 1c: one shared VM
+/// holds every nvdriver card). The VM is restarted for it, so with the VM running this needs
+/// `restart_vm` (the caller has taken every card in it offline first). `known`: every card in
+/// the policy, to name and watch the cards the VM already holds (by bus address).
+///
+/// Order: check every card can leave → stop the VM → each card off nvidia onto vfio-pci →
+/// add the missing `hostpciN` lines → start the VM → telemetry from every card in it. A card
+/// that cannot be prepared aborts the move (the cards prepared so far go back, the VM starts
+/// again with what it had); a VM that does not start or report sends every card in it home.
+pub fn to_vm_set<S: Sys + ?Sized>(
+    sys: &mut S,
+    cards: &[Card],
+    known: &[Card],
+    vmid: &str,
+    stop_holders: bool,
+    restart_vm: bool,
+) -> Result<Report, String> {
     let mut st = Steps::new(sys);
-    let drv = st.sys.driver(&card.bdf);
     let running = vm_running(st.sys, vmid)?;
+    let cfg = vm_hostpci(st.sys, vmid);
+    let listed = |c: &Card| cfg.iter().any(|(_, b)| *b == c.bdf);
+    let drivers: Vec<Option<String>> = cards.iter().map(|c| st.sys.driver(&c.bdf)).collect();
     st.done(format!(
-        "observed: driver {}, VM {vmid} {}",
-        drv.as_deref().unwrap_or("none"),
-        if running { "running" } else { "stopped" }
+        "observed: {}; VM {vmid} {} with {}",
+        cards
+            .iter()
+            .zip(&drivers)
+            .map(|(c, d)| format!("{} on {}", c.label, d.as_deref().unwrap_or("no driver")))
+            .collect::<Vec<_>>()
+            .join(", "),
+        if running { "running" } else { "stopped" },
+        if cfg.is_empty() {
+            "no cards".to_string()
+        } else {
+            cfg.iter()
+                .map(|(_, b)| b.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
     ));
-    if drv.as_deref() == Some(VFIO) && running {
-        hostd_note(st.sys, away_msg(card, vmid));
-        st.sys.wait_telemetry(&card.uuid, TELE_WAIT).map_err(|e| {
-            format!(
-                "card {} is in VM {vmid} but its telemetry is missing: {e}",
-                card.label
-            )
-        })?;
+    let inside = |i: usize| drivers[i].as_deref() == Some(VFIO) && listed(&cards[i]);
+    if running && (0..cards.len()).all(inside) {
+        for c in cards {
+            hostd_note(st.sys, away_msg(c, vmid));
+            st.sys.wait_telemetry(&c.uuid, TELE_WAIT).map_err(|e| {
+                format!(
+                    "card {} is in VM {vmid} but its telemetry is missing: {e}",
+                    c.label
+                )
+            })?;
+        }
         st.done("already in the VM; telemetry fresh");
         st.report.already = true;
         return Ok(st.report);
     }
-    if running {
+    if running && !restart_vm {
+        let out: Vec<String> = (0..cards.len())
+            .filter(|i| !inside(*i))
+            .map(|i| {
+                format!(
+                    "{} (on {})",
+                    cards[i].label,
+                    drivers[i].as_deref().unwrap_or("no driver")
+                )
+            })
+            .collect();
         return Err(format!(
-            "VM {vmid} is running without card {} (it is on {}): stop the VM first",
-            card.label,
-            drv.as_deref().unwrap_or("no driver")
+            "VM {vmid} is running without card {}: stop the VM first, or pass --restart-vm \
+             (every card in it goes offline while it restarts)",
+            out.join(", ")
         ));
     }
-    if drv.as_deref() == Some(NVIDIA) {
-        let devs: Vec<String> = nvidia_dev(st.sys, card).into_iter().collect();
-        let holders: Vec<Holder> = st
-            .sys
-            .holders(&devs)
-            .into_iter()
-            .filter(|h| !is_persistenced(&h.comm) && !is_transient(&h.comm))
-            .collect();
-        let loose: Vec<String> = holders
-            .iter()
-            .filter(|h| h.container.is_none())
-            .map(|h| format!("{} ({})", h.pid, h.comm))
-            .collect();
-        if !loose.is_empty() {
-            return Err(format!(
-                "card {} is in use by processes outside containers: {}; refusing",
-                card.label,
-                loose.join(", ")
-            ));
+    // Every card must be free to go before anything is touched.
+    let mut plans: Vec<(&Card, Vec<String>)> = Vec::new();
+    for (i, c) in cards.iter().enumerate() {
+        if !inside(i) {
+            plans.push((c, preflight(st.sys, c, stop_holders)?));
         }
-        let mut containers: Vec<String> =
-            holders.iter().filter_map(|h| h.container.clone()).collect();
-        containers.sort();
-        containers.dedup();
-        if !containers.is_empty() {
-            if !stop_holders {
-                return Err(format!(
-                    "card {} is in use by containers {}: move them off first (switch the \
-                     layout), or pass --stop-holders",
-                    card.label,
-                    containers.join(", ")
-                ));
+    }
+    let before: Vec<Card> = cfg_cards(&cfg, known, cards);
+    if running {
+        stop_vm(&mut st, vmid)?;
+    }
+    let mut done: Vec<Card> = Vec::new();
+    for (c, containers) in &plans {
+        if let Err(e) = onto_vfio(&mut st, c, vmid, containers) {
+            for d in &done {
+                let _ = to_host_inner(&mut st, d, vmid);
             }
-            for c in &containers {
+            if running && !before.is_empty() {
+                st.sys
+                    .say("  the move is off: starting the VM again with the cards it had");
+                let _ = start_and_check(&mut st, vmid, &before);
+            }
+            return Err(e);
+        }
+        done.push((*c).clone());
+    }
+    ensure_hostpci(&mut st, vmid, &cfg, cards)?;
+    let mut all = before;
+    for c in cards {
+        if !all.iter().any(|a| a.bdf == c.bdf) {
+            all.push(c.clone());
+        }
+    }
+    start_and_check(&mut st, vmid, &all)?;
+    Ok(st.report)
+}
+
+/// Can the card leave the host? The containers holding it (to stop), or why not.
+fn preflight<S: Sys + ?Sized>(
+    sys: &mut S,
+    card: &Card,
+    stop_holders: bool,
+) -> Result<Vec<String>, String> {
+    if sys.driver(&card.bdf).as_deref() != Some(NVIDIA) {
+        return Ok(Vec::new());
+    }
+    let devs: Vec<String> = nvidia_dev(sys, card).into_iter().collect();
+    let holders: Vec<Holder> = sys
+        .holders(&devs)
+        .into_iter()
+        .filter(|h| !is_persistenced(&h.comm) && !is_transient(&h.comm))
+        .collect();
+    let loose: Vec<String> = holders
+        .iter()
+        .filter(|h| h.container.is_none())
+        .map(|h| format!("{} ({})", h.pid, h.comm))
+        .collect();
+    if !loose.is_empty() {
+        return Err(format!(
+            "card {} is in use by processes outside containers: {}; refusing",
+            card.label,
+            loose.join(", ")
+        ));
+    }
+    let mut containers: Vec<String> = holders.iter().filter_map(|h| h.container.clone()).collect();
+    containers.sort();
+    containers.dedup();
+    if !containers.is_empty() && !stop_holders {
+        return Err(format!(
+            "card {} is in use by containers {}: move them off first (switch the layout), or \
+             pass --stop-holders",
+            card.label,
+            containers.join(", ")
+        ));
+    }
+    Ok(containers)
+}
+
+/// Takes the card off the host driver onto vfio-pci, with the VM stopped.
+fn onto_vfio<S: Sys + ?Sized>(
+    st: &mut Steps<'_, S>,
+    card: &Card,
+    vmid: &str,
+    containers: &[String],
+) -> Result<(), String> {
+    if st.sys.driver(&card.bdf).as_deref() == Some(NVIDIA) {
+        let devs: Vec<String> = nvidia_dev(st.sys, card).into_iter().collect();
+        if !containers.is_empty() {
+            for c in containers {
                 st.sys.run(&["docker", "stop", c])?;
             }
             st.done(format!(
@@ -278,7 +384,10 @@ pub fn to_vm<S: Sys + ?Sized>(
             ));
         }
         hostd_note(st.sys, away_msg(card, vmid));
-        st.done("hostd: card.away (clock control paused)");
+        st.done(format!(
+            "hostd: card.away {} (clock control paused)",
+            card.label
+        ));
         if let Err(e) = st.sys.run(&["nvidia-smi", "-i", &card.uuid, "-pm", "0"]) {
             st.sys.say(&format!("  warning: -pm 0: {e}"));
         }
@@ -317,7 +426,7 @@ pub fn to_vm<S: Sys + ?Sized>(
         {
             return Err(strand(st.sys, card, &format!("nvidia unbind failed: {e}")));
         }
-        st.done("unbound from nvidia");
+        st.done(format!("{} unbound from nvidia", card.label));
     } else {
         // No driver (an earlier run stopped half way), or vfio-pci with the VM stopped.
         hostd_note(st.sys, away_msg(card, vmid));
@@ -343,11 +452,21 @@ pub fn to_vm<S: Sys + ?Sized>(
         if st.sys.driver(&card.bdf).as_deref() != Some(VFIO) {
             st.sys
                 .say("  vfio-pci bind failed: putting the card back on the host");
-            to_host_inner(&mut st, card, vmid)?;
+            to_host_inner(st, card, vmid)?;
             return Err(format!("card {}: binding vfio-pci failed", card.label));
         }
-        st.done("bound to vfio-pci");
+        st.done(format!("{} bound to vfio-pci", card.label));
     }
+    Ok(())
+}
+
+/// Starts the VM and waits for every card in it to report. Either failing is a VM-wide
+/// fault: every card in it goes home (and out of its config), the VM stays stopped.
+fn start_and_check<S: Sys + ?Sized>(
+    st: &mut Steps<'_, S>,
+    vmid: &str,
+    cards: &[Card],
+) -> Result<(), String> {
     // With THP defrag on `madvise`, every 2 MiB fault of the VM's (madvised) RAM compacts
     // directly; on a fragmented host the VFIO pin then crawls (2026-12-06: 52 GiB stalled at
     // ~10 MB/s; `defer`: 2 GB/s). Defer for the start, then put the setting back.
@@ -363,24 +482,136 @@ pub fn to_vm<S: Sys + ?Sized>(
         let _ = st.sys.write(THP_DEFRAG, m, Duration::from_secs(5));
     }
     if let Err(e) = started {
-        st.sys
-            .say(&format!("  qm start failed ({e}): putting the card back"));
-        to_host_inner(&mut st, card, vmid)?;
+        st.sys.say(&format!(
+            "  qm start failed ({e}): every card in it goes home"
+        ));
+        all_home(st, vmid, cards);
         return Err(format!("VM {vmid} did not start: {e}"));
     }
     st.done(format!("VM {vmid} started"));
-    if let Err(e) = st.sys.wait_telemetry(&card.uuid, TELE_WAIT) {
-        st.sys.say(&format!(
-            "  no telemetry from the VM ({e}): stopping it and putting the card back"
-        ));
-        to_host_inner(&mut st, card, vmid)?;
-        return Err(format!(
-            "VM {vmid} never reported card {}'s telemetry; the card is back on the host",
-            card.label
-        ));
+    for c in cards {
+        if let Err(e) = st.sys.wait_telemetry(&c.uuid, TELE_WAIT) {
+            st.sys.say(&format!(
+                "  no telemetry for card {} from the VM ({e}): stopping it, every card in it \
+                 goes home",
+                c.label
+            ));
+            all_home(st, vmid, cards);
+            return Err(format!(
+                "VM {vmid} never reported card {}'s telemetry; the card is back on the host{}",
+                c.label,
+                if cards.len() > 1 {
+                    ", and every other card in the VM with it"
+                } else {
+                    ""
+                }
+            ));
+        }
     }
-    st.done("VM telemetry fresh (fans follow the VM)");
-    Ok(st.report)
+    st.done(format!(
+        "VM telemetry fresh for {} (fans follow the VM)",
+        cards
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    Ok(())
+}
+
+/// A VM-wide fault: the VM stops and every card in it goes back to the host driver and out
+/// of the VM's config (so a later `qm start` cannot take it again). Best effort per card.
+fn all_home<S: Sys + ?Sized>(st: &mut Steps<'_, S>, vmid: &str, cards: &[Card]) {
+    for c in cards {
+        if let Err(e) = to_host_inner(st, c, vmid) {
+            st.sys.say(&format!("  card {}: {e}", c.label));
+        }
+    }
+    let cfg = vm_hostpci(st.sys, vmid);
+    let _ = drop_hostpci(st, vmid, &cfg, cards);
+}
+
+fn stop_vm<S: Sys + ?Sized>(st: &mut Steps<'_, S>, vmid: &str) -> Result<(), String> {
+    let _ = st.sys.run(&["qm", "shutdown", vmid, "--timeout", "120"]);
+    if vm_running(st.sys, vmid)? {
+        st.sys.say("  shutdown timed out: qm stop");
+        st.sys.run(&["qm", "stop", vmid])?;
+    }
+    st.done(format!("VM {vmid} stopped"));
+    Ok(())
+}
+
+/// The VM's passed-through devices from `qm config`: (`hostpciN`, full bus address).
+fn vm_hostpci<S: Sys + ?Sized>(sys: &mut S, vmid: &str) -> Vec<(String, String)> {
+    let out = sys.run(&["qm", "config", vmid]).unwrap_or_default();
+    parse_hostpci(&out)
+}
+
+pub fn parse_hostpci(qm_config: &str) -> Vec<(String, String)> {
+    qm_config
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            let k = k.trim();
+            let n = k.strip_prefix("hostpci")?;
+            if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let dev = v.trim().split(',').next()?.trim();
+            if dev.is_empty() || dev.contains('=') {
+                return None;
+            }
+            Some((k.to_string(), Card::new("", "", dev).bdf))
+        })
+        .collect()
+}
+
+/// The cards the VM's config holds, named from `known` (and `extra`), in config order.
+fn cfg_cards(cfg: &[(String, String)], known: &[Card], extra: &[Card]) -> Vec<Card> {
+    cfg.iter()
+        .filter_map(|(_, b)| known.iter().chain(extra).find(|c| c.bdf == *b).cloned())
+        .collect()
+}
+
+/// Adds a `hostpciN` line for each card the config lacks (first free N, PCIe).
+fn ensure_hostpci<S: Sys + ?Sized>(
+    st: &mut Steps<'_, S>,
+    vmid: &str,
+    cfg: &[(String, String)],
+    cards: &[Card],
+) -> Result<(), String> {
+    let mut used: Vec<String> = cfg.iter().map(|(k, _)| k.clone()).collect();
+    for c in cards {
+        if cfg.iter().any(|(_, b)| *b == c.bdf) {
+            continue;
+        }
+        let key = (0..16)
+            .map(|n| format!("hostpci{n}"))
+            .find(|k| !used.contains(k))
+            .ok_or("no free hostpci slot")?;
+        let val = format!("{},pcie=1", c.bdf);
+        st.sys
+            .run(&["qm", "set", vmid, &format!("--{key}"), &val])?;
+        st.done(format!("VM {vmid}: {key} = card {} ({val})", c.label));
+        used.push(key);
+    }
+    Ok(())
+}
+
+/// Removes the cards' `hostpciN` lines (the VM must be stopped).
+fn drop_hostpci<S: Sys + ?Sized>(
+    st: &mut Steps<'_, S>,
+    vmid: &str,
+    cfg: &[(String, String)],
+    cards: &[Card],
+) -> Result<(), String> {
+    for (k, b) in cfg {
+        if let Some(c) = cards.iter().find(|c| c.bdf == *b) {
+            st.sys.run(&["qm", "set", vmid, "--delete", k])?;
+            st.done(format!("VM {vmid}: {k} (card {}) removed", c.label));
+        }
+    }
+    Ok(())
 }
 
 pub const THP_DEFRAG: &str = "/sys/kernel/mm/transparent_hugepage/defrag";
@@ -402,9 +633,60 @@ fn away_msg(card: &Card, vmid: &str) -> ToHostd {
 
 /// Brings the card back from VM `vmid` to the host's nvidia driver.
 pub fn to_host<S: Sys + ?Sized>(sys: &mut S, card: &Card, vmid: &str) -> Result<Report, String> {
+    let one = [card.clone()];
+    to_host_set(sys, &one, &one, vmid)
+}
+
+/// Brings `cards` back from VM `vmid` to the host's nvidia driver and out of its config. The
+/// VM stops for it; if it holds other cards it starts again with those (their engines were
+/// taken offline by the caller), and a fault there sends them home too. Every card is tried
+/// even when one fails; the errors come back together.
+pub fn to_host_set<S: Sys + ?Sized>(
+    sys: &mut S,
+    cards: &[Card],
+    known: &[Card],
+    vmid: &str,
+) -> Result<Report, String> {
     let mut st = Steps::new(sys);
-    to_host_inner(&mut st, card, vmid)?;
-    Ok(st.report)
+    let running = vm_running(st.sys, vmid)?;
+    let cfg = vm_hostpci(st.sys, vmid);
+    let listed = |c: &Card| cfg.iter().any(|(_, b)| *b == c.bdf);
+    let home: Vec<bool> = cards
+        .iter()
+        .map(|c| st.sys.driver(&c.bdf).as_deref() == Some(NVIDIA) && smi_sees(st.sys, &c.uuid))
+        .collect();
+    if home.iter().all(|h| *h) && !cards.iter().any(listed) {
+        for c in cards {
+            finish_back(&mut st, c);
+        }
+        st.report.already = true;
+        return Ok(st.report);
+    }
+    let staying: Vec<Card> = cfg_cards(&cfg, known, &[])
+        .into_iter()
+        .filter(|k| !cards.iter().any(|c| c.bdf == k.bdf))
+        .collect();
+    let mut errs: Vec<String> = Vec::new();
+    if running {
+        stop_vm(&mut st, vmid)?;
+    }
+    for c in cards {
+        if let Err(e) = to_host_inner(&mut st, c, vmid) {
+            errs.push(e);
+        }
+    }
+    drop_hostpci(&mut st, vmid, &cfg, cards)?;
+    if running
+        && !staying.is_empty()
+        && let Err(e) = start_and_check(&mut st, vmid, &staying)
+    {
+        errs.push(e);
+    }
+    if errs.is_empty() {
+        Ok(st.report)
+    } else {
+        Err(errs.join("; "))
+    }
 }
 
 fn to_host_inner<S: Sys + ?Sized>(
@@ -423,12 +705,7 @@ fn to_host_inner<S: Sys + ?Sized>(
         return Ok(());
     }
     if vm_running(st.sys, vmid)? {
-        let _ = st.sys.run(&["qm", "shutdown", vmid, "--timeout", "120"]);
-        if vm_running(st.sys, vmid)? {
-            st.sys.say("  shutdown timed out: qm stop");
-            st.sys.run(&["qm", "stop", vmid])?;
-        }
-        st.done(format!("VM {vmid} stopped"));
+        stop_vm(st, vmid)?;
     }
     if drv.as_deref() == Some(VFIO) {
         let group = st.sys.iommu_group(&card.bdf);

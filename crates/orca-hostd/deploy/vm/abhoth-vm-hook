@@ -1,0 +1,55 @@
+#!/bin/bash
+# abhoth-vm-hook: Proxmox hookscript of the shared nvdriver VM (dt-nvd). After the VM starts
+# it pins each guest NUMA node's vCPUs to host CPUs of the host node that node's memory is
+# bound to, so the guest's topology mirrors the sockets (guest node 0 = host node 0, ...).
+# Proxmox's `affinity` is one set for the whole VM; this makes it per node.
+#
+# Install: cp to /var/lib/vz/snippets/abhoth-vm-hook; qm set 900 --hookscript local:snippets/abhoth-vm-hook
+# Host CPUs per host node: $ABHOTH/etc/vm-vcpu-pin.conf, lines "HOSTNODE CPULIST" (default:
+# every CPU of that node). The VM's numaN lines give each guest node's vCPUs and host node.
+#   abhoth-vm-hook <vmid> post-start   (Proxmox)   |   abhoth-vm-hook <vmid> pin   (by hand)
+set -uo pipefail
+VMID=$1 PHASE=$2
+[ "$PHASE" = post-start ] || [ "$PHASE" = pin ] || exit 0
+ABHOTH=${ABHOTH_DIR:-/mnt/Apps/abhoth}
+CONF="$ABHOTH/etc/vm-vcpu-pin.conf"
+LOG=/var/log/abhoth-vm-hook.log
+log() { echo "$(date -Is) [vm $VMID] $*" >>"$LOG"; }
+
+expand() { # 0-2,5 -> 0 1 2 5
+    local part a b
+    for part in ${1//,/ }; do
+        a=${part%-*} b=${part#*-}
+        seq "$a" "$b"
+    done
+}
+host_cpus() { # HOSTNODE -> cpulist
+    local l
+    l=$( [ -r "$CONF" ] && awk -v n="$1" '$1 == n { print $2 }' "$CONF")
+    [ -n "$l" ] && { echo "$l"; return; }
+    cat "/sys/devices/system/node/node$1/cpulist"
+}
+
+pidf=/run/qemu-server/$VMID.pid
+for _ in $(seq 1 30); do [ -s "$pidf" ] && break; sleep 1; done
+PID=$(cat "$pidf" 2>/dev/null) || { log "no qemu pid"; exit 0; }
+declare -A TID
+for t in /proc/$PID/task/*; do
+    c=$(cat "$t/comm" 2>/dev/null)
+    case "$c" in "CPU "*"/KVM") n=${c#CPU }; TID[${n%/KVM}]=${t##*/} ;; esac
+done
+qm config "$VMID" | awk -F': ' '/^numa[0-9]+: /{ print $2 }' | while read -r spec; do
+    vc=$(echo "$spec" | tr ',' '\n' | awk -F= '$1 == "cpus" { print $2 }')
+    hn=$(echo "$spec" | tr ',' '\n' | awk -F= '$1 == "hostnodes" { print $2 }')
+    [ -n "$vc" ] && [ -n "$hn" ] || continue
+    # cpus=0-11 may be written cpus=0-11;... in Proxmox: take the ranges
+    hc=$(host_cpus "${hn%%[-;]*}")
+    n=0
+    for v in $(expand "${vc//;/,}"); do
+        tid=${TID[$v]:-}
+        [ -n "$tid" ] || continue
+        taskset -pc "$hc" "$tid" >/dev/null 2>&1 && n=$((n + 1))
+    done
+    log "guest node vCPUs $vc -> host node $hn CPUs $hc ($n threads pinned)"
+done
+exit 0

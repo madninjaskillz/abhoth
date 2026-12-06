@@ -13,6 +13,11 @@
 //! `remind_s`, so its alert stays open until someone clears the latch
 //! (`abhoth-hostd vm-watchdog clear --card B`, which `abhoth-rollback-vm --undo` runs).
 //! The config is `vm-watchdog.toml` next to the limits file (root-owned); none = off.
+//!
+//! **One shared VM (phase 1c):** with a `[vm]` table, an L2 on any card is a VM-wide fault:
+//! every watched card that is away latches L2 with it and `[vm] rollback` runs once (all the
+//! cards go home together; a move restarts the VM anyway). L1 stays per card (the HBM
+//! overclock is set per card through `v100_hbm_ndiv_map`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -75,6 +80,15 @@ pub struct CardRule {
     pub rollback: Vec<String>,
 }
 
+/// The VM the watched cards share.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VmRule {
+    /// argv of the VM-wide L2 command (every card home), run in place of the cards' own.
+    #[serde(default)]
+    pub rollback: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -82,8 +96,32 @@ pub struct Config {
     pub enabled: bool,
     #[serde(default = "d_remind")]
     pub remind_s: u64,
+    #[serde(default)]
+    pub vm: Option<VmRule>,
     #[serde(default, rename = "card")]
     pub cards: Vec<CardRule>,
+}
+
+/// An L2 on `trigger` with a `[vm]` rule: the cards that latch with it (every watched card
+/// away now and not latched at L2 yet, `trigger` first) and the command. `None`: no `[vm]`
+/// rule (the card's own L2).
+pub fn vm_wide(
+    cfg: &Config,
+    trigger: &str,
+    away: &[String],
+    latches: &Latches,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let vm = cfg.vm.as_ref()?;
+    let mut cards = vec![trigger.to_string()];
+    for r in &cfg.cards {
+        if r.card != trigger
+            && away.contains(&r.card)
+            && latches.get(&r.card).is_none_or(|l| l.level < 2)
+        {
+            cards.push(r.card.clone());
+        }
+    }
+    Some((cards, vm.rollback.clone()))
 }
 
 impl Config {
@@ -131,6 +169,9 @@ pub fn save_latches(path: &Path, l: &Latches) -> std::io::Result<()> {
 pub struct Track {
     pub hot_since: Option<TimestampMs>,
     pub last_seen: Option<TimestampMs>,
+    /// When this hostd began watching the card (a restart starts again: the VM's telemetry
+    /// needs a moment to reach the new process).
+    pub watching: Option<TimestampMs>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +194,7 @@ pub fn decide(
         *track = Track::default();
         return None;
     };
+    let watching = *track.watching.get_or_insert(now);
     let level = latch.map(|l| l.level).unwrap_or(0);
     if level >= 2 {
         return None;
@@ -193,11 +235,18 @@ pub fn decide(
         }
         None => {
             track.hot_since = None;
-            let (from, limit) = match track.last_seen {
-                Some(t) => (t, rule.lost_s),
-                None => (since, rule.boot_grace_s),
+            // Seen before: `lost_s` since then. Never seen by this process: the boot grace
+            // from when the card went away, but never less than `lost_s` from when this
+            // hostd started watching (a hostd restart long after the move is not a lost VM).
+            let (from, deadline) = match track.last_seen {
+                Some(t) => (t, t + rule.lost_s as i64 * 1000),
+                None => (
+                    since.min(watching),
+                    (since + rule.boot_grace_s as i64 * 1000)
+                        .max(watching + rule.lost_s as i64 * 1000),
+                ),
             };
-            if (now - from) / 1000 >= limit as i64 {
+            if now >= deadline {
                 return Some(Action::Rollback {
                     card,
                     reason: format!("no telemetry from the VM for {}s", (now - from) / 1000),
@@ -251,30 +300,50 @@ pub fn spawn(
                         Action::StepDown { reason, .. } => (1u8, reason.clone(), &rule.step_down),
                         Action::Rollback { reason, .. } => (2u8, reason.clone(), &rule.rollback),
                     };
-                    l.insert(
-                        rule.card.clone(),
-                        Latch {
-                            level,
-                            since: now,
-                            reason: reason.clone(),
-                        },
-                    );
+                    let away_now: Vec<String> = away
+                        .iter()
+                        .filter(|(_, a)| !a.stranded)
+                        .map(|(c, _)| c.clone())
+                        .collect();
+                    let wide = if level == 2 {
+                        vm_wide(&cfg, &rule.card, &away_now, &l)
+                    } else {
+                        None
+                    };
+                    let (cards, argv, reason) = match wide {
+                        Some((cards, argv)) => {
+                            let r = format!("VM-wide, from card {}: {reason}", rule.card);
+                            (cards, argv, r)
+                        }
+                        None => (vec![rule.card.clone()], argv.clone(), reason),
+                    };
+                    for c in &cards {
+                        l.insert(
+                            c.clone(),
+                            Latch {
+                                level,
+                                since: now,
+                                reason: reason.clone(),
+                            },
+                        );
+                        reminded.insert(c.clone(), now);
+                    }
                     if let Err(e) = save_latches(&latches, &l) {
                         eprintln!("hostd: vm-watchdog: {}: {e}", latches.display());
                     }
-                    reminded.insert(rule.card.clone(), now);
                     let what = if level == 1 {
                         "stepping down"
                     } else {
                         "rolling back"
                     };
+                    let who = cards.join(", ");
                     shared.event(
                         "vm.watchdog",
                         orca_sensors::feed::Severity::Critical,
-                        format!("card {}: L{level} {what}: {reason}", rule.card),
-                        serde_json::json!({"card": rule.card, "level": level, "reason": reason, "action": what}),
+                        format!("card {who}: L{level} {what}: {reason}"),
+                        serde_json::json!({"card": rule.card, "cards": cards, "level": level, "reason": reason, "action": what}),
                     );
-                    run(shared.clone(), rule.card.clone(), level, argv.clone());
+                    run(shared.clone(), who, level, argv);
                 }
             }
             // Latched cards stay alerted until the latch is cleared.
@@ -442,6 +511,19 @@ mod tests {
         assert_eq!(decide(&r, &mut t, None, Some(0), None, 100_000), None);
         let a = decide(&r, &mut t, None, Some(0), None, 131_000);
         assert!(matches!(a, Some(Action::Rollback { .. })), "{a:?}");
+        // hostd restarted long after the move (2026-12-06: an instant L2 "no telemetry for
+        // 4418s"): lost_s from the restart, not the boot grace from the move
+        let mut t = Track::default();
+        assert_eq!(decide(&r, &mut t, None, Some(0), None, 4_418_000), None);
+        assert_eq!(decide(&r, &mut t, None, Some(0), None, 4_500_000), None);
+        let a = decide(&r, &mut t, None, Some(0), None, 4_538_000);
+        assert!(matches!(a, Some(Action::Rollback { .. })), "{a:?}");
+        let mut t = Track::default();
+        decide(&r, &mut t, None, Some(0), None, 4_418_000);
+        assert_eq!(
+            decide(&r, &mut t, None, Some(0), Some(&s(40.0)), 4_420_000),
+            None
+        );
     }
 
     #[test]
@@ -462,5 +544,42 @@ mod tests {
         save_latches(&p, &l).unwrap();
         assert_eq!(load_latches(&p), l);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_vm_wide_rule_latches_every_away_card() {
+        let mut cfg: Config = toml::from_str(
+            "[vm]
+rollback = [\"rb\", \"--all\"]
+             [[card]]
+card = \"A\"
+uuid = \"GPU-a\"
+             [[card]]
+card = \"B\"
+uuid = \"GPU-b\"
+             [[card]]
+card = \"C\"
+uuid = \"GPU-c\"
+",
+        )
+        .unwrap();
+        let mut l = Latches::new();
+        l.insert(
+            "C".into(),
+            Latch {
+                level: 2,
+                since: 0,
+                reason: "x".into(),
+            },
+        );
+        let away = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let (cards, argv) = vm_wide(&cfg, "B", &away, &l).unwrap();
+        assert_eq!(cards, ["B", "A"], "C is latched already");
+        assert_eq!(argv, ["rb", "--all"]);
+        // a card on the host is not part of it
+        let (cards, _) = vm_wide(&cfg, "B", &["B".to_string()], &l).unwrap();
+        assert_eq!(cards, ["B"]);
+        cfg.vm = None;
+        assert!(vm_wide(&cfg, "B", &away, &l).is_none());
     }
 }

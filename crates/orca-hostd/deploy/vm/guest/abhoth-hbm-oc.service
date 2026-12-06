@@ -1,0 +1,10 @@
+[Unit]
+Description=Abhoth: per-card V100 HBM overclock (/etc/abhoth/hbm-oc.conf) while the cards are idle
+After=systemd-modules-load.service nvidia-persistenced.service
+Before=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/abhoth-hbm-oc
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

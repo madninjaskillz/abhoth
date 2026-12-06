@@ -1,0 +1,26 @@
+#!/bin/bash
+# abhoth-hbm-oc (in the nvdriver VM, before docker): per-card V100 HBM overclock while the cards
+# are idle. /etc/abhoth/hbm-oc.conf: "UUID NDIV" lines (82 = 1107 MHz; 0 or absent = stock).
+# The cards are found by UUID (their bus address in the VM depends on the hostpciN order) and
+# written as v100_hbm_ndiv_map (BDF=NDIV,...); the global v100_hbm_ndiv stays 0 (stock).
+set -u
+CONF=/etc/abhoth/hbm-oc.conf
+P=/sys/module/nvidia_rs/parameters
+for i in $(seq 1 60); do [ -w $P/v100_hbm_ndiv_map ] && break; sleep 1; done
+[ -r "$CONF" ] || { echo "no $CONF: stock clocks"; exit 0; }
+map=
+while read -r uuid ndiv; do
+    case "$uuid" in ""|\#*) continue ;; esac
+    bus=
+    for i in $(seq 1 30); do
+        bus=$(nvidia-smi --query-gpu=uuid,pci.bus_id --format=csv,noheader 2>/dev/null \
+            | awk -F', *' -v u="$uuid" '$1 == u { print tolower(substr($2, length($2) - 6)) }')
+        [ -n "$bus" ] && break
+        sleep 1
+    done
+    [ -n "$bus" ] || { echo "card $uuid not in this VM: skipped"; continue; }
+    map="${map:+$map,}$bus=$ndiv"
+done <"$CONF"
+echo 0 > $P/v100_hbm_ndiv
+echo "$map" > $P/v100_hbm_ndiv_map
+echo "v100_hbm_ndiv_map = $(cat $P/v100_hbm_ndiv_map)"

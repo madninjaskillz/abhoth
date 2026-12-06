@@ -1,29 +1,33 @@
 #!/bin/bash
-# abhoth-rollback-vm: move a GPU that lives in a VM back to the host driver (and its engine
-# with it), or with --undo send it back to the VM. The router keeps the card in its layout
-# the whole time: the card goes offline (its engine stops wherever it runs), moves, and comes
-# back online (the router starts the engine where the card is now, host or VM).
+# abhoth-rollback-vm: move GPUs that live in the shared nvdriver VM back to the host driver
+# (their engines with them), or with --undo send them to the VM. The router keeps the cards
+# in its layout the whole time: they go offline (their engines stop wherever they run), move,
+# and come back online (the router starts each engine where its card is now, host or VM).
+# A move restarts the VM, so every card in the VM goes offline for it, not only those moved.
 #
-#   abhoth-rollback-vm            card B -> host, pinned there (the boot unit leaves it)
-#   abhoth-rollback-vm --undo     card B -> VM 900, pin cleared, watchdog latch cleared
-#   abhoth-rollback-vm --boot     at boot: --undo unless the card is pinned to the host
-#   options: --card B --vm 900 --auto (run by the watchdog; same as the default)
-#            --container ninfer-b --port 8096 --guest root@10.77.0.11: the card's engine and
-#            the VM, to check the engine really stopped and really answers again
+#   abhoth-rollback-vm                 card B -> host, pinned there (the boot unit leaves it)
+#   abhoth-rollback-vm --all           every card in the VM -> host, pinned (VM-wide fault)
+#   abhoth-rollback-vm --undo          card B -> VM, pin and watchdog latch cleared
+#   abhoth-rollback-vm --boot          at boot: every card of the table not pinned -> VM
+#   options: --cards B,A (or --card B) --vm 900 --auto (run by the watchdog; same as the
+#            default) --guest root@10.77.0.11
+#   the cards: $ABHOTH/etc/vm-cards.conf, one "CARD CONTAINER PORT" line each (default
+#   "B ninfer-b 8096"): the engine's container and port, to check it really stopped and
+#   really answers again
 #
-# Exit 0 = the card is where it was asked to be and its engine answers there.
+# Exit 0 = every card is where it was asked to be and every affected engine answers.
 set -uo pipefail
 
-CARD=B
+CARDS=
+ALL=0
 VM=900
-CONTAINER=ninfer-b
-PORT=8096
 GUEST=root@10.77.0.11
 MODE=host
 ABHOTH=${ABHOTH_DIR:-/mnt/Apps/abhoth}
 APPS=$(dirname "$ABHOTH")
 HOSTD="$ABHOTH/bin/abhoth-hostd"
 STATE="$ABHOTH/state"
+TABLE="$ABHOTH/etc/vm-cards.conf"
 ROUTER=${ABHOTH_ROUTER:-http://127.0.0.1:8098}
 KEYF=${ABHOTH_ROUTER_KEY:-/mnt/Storage/ai/orca/secrets/router-bench-key}
 LOG=/var/log/abhoth-rollback-vm.log
@@ -37,23 +41,29 @@ while [ $# -gt 0 ]; do
         --undo) MODE=vm ;;
         --boot) MODE=boot; BOOT=1 ;;
         --auto) MODE=host ;;
-        --card) CARD=$2; shift ;;
+        --all) ALL=1 ;;
+        --card|--cards) CARDS="$CARDS ${2//,/ }"; shift ;;
         --vm) VM=$2; shift ;;
-        --container) CONTAINER=$2; shift ;;
-        --port) PORT=$2; shift ;;
         --guest) GUEST=$2; shift ;;
-        -h|--help) sed -n 2,14p "$0"; exit 0 ;;
+        --container|--port) shift ;; # old per-card options: the table has them now
+        -h|--help) sed -n 2,19p "$0"; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
-PIN="$STATE/residence-pin.$CARD"
 
-log() { echo "$(date -Is) [$CARD] $*" | tee -a "$LOG" >&2; }
+log() { echo "$(date -Is) [vm $VM] $*" | tee -a "$LOG" >&2; }
 die() { log "FAILED: $*"; exit 1; }
 
-exec 9>"/run/abhoth-rollback-vm.$CARD.lock"
-flock -n 9 || die "another abhoth-rollback-vm runs for card $CARD"
+table() { # the card table: CARD CONTAINER PORT
+    if [ -r "$TABLE" ]; then grep -v -e '^#' -e '^[[:space:]]*$' "$TABLE"; else echo "B ninfer-b 8096"; fi
+}
+container_of() { table | awk -v c="$1" '$1 == c { print $2 }'; }
+port_of() { table | awk -v c="$1" '$1 == c { print $3 }'; }
+
+# One move at a time per VM (every move restarts it).
+exec 9>"/run/abhoth-rollback-vm.vm$VM.lock"
+flock -n 9 || die "another abhoth-rollback-vm runs for VM $VM"
 
 api() { # METHOD PATH [BODY]
     local m=$1 p=$2 b=${3:-}
@@ -61,8 +71,8 @@ api() { # METHOD PATH [BODY]
         -H 'Content-Type: application/json' ${b:+-d "$b"} -w '\n%{http_code}' "$ROUTER$p"
 }
 
-card_field() { # FIELD: the card's field in /live
-    api GET /live | sed '$d' | python3 -c "import json,sys; print(json.load(sys.stdin)['cards']['$CARD'].get('$1'))" 2>/dev/null
+card_field() { # CARD FIELD: the card's field in /live
+    api GET /live | sed '$d' | python3 -c "import json,sys; print(json.load(sys.stdin)['cards']['$1'].get('$2'))" 2>/dev/null
 }
 
 wait_router() {
@@ -78,57 +88,65 @@ wait_router() {
     done
 }
 
-set_card() { # offline|online: retried while a switch runs
-    local t=0 out code
+set_card() { # CARD offline|online: retried while a switch runs
+    local card=$1 t=0 out code
     while :; do
-        out=$(api POST "/cards/$CARD/$1" "{\"reason\":\"abhoth-rollback-vm $MODE\"}")
+        out=$(api POST "/cards/$card/$2" "{\"reason\":\"abhoth-rollback-vm $MODE\"}")
         code=$(echo "$out" | tail -n1)
         case "$code" in
-            2*) log "card $1: $(echo "$out" | sed '$d' | head -c 200)"; return 0 ;;
+            2*) log "card $card $2: $(echo "$out" | sed '$d' | head -c 200)"; return 0 ;;
             409) ;;
-            *) die "card $1: HTTP $code $(echo "$out" | sed '$d' | head -c 300)" ;;
+            *) log "card $card $2: HTTP $code $(echo "$out" | sed '$d' | head -c 300)"; return 1 ;;
         esac
-        t=$((t + 10)); [ $t -gt 900 ] && die "card $1: router busy for 15 min"
+        t=$((t + 10)); [ $t -gt 900 ] && { log "card $card $2: router busy for 15 min"; return 1; }
         sleep 10
     done
 }
 
 # The engine's container runs on the host / in the VM (an unreachable VM: it does not).
-on_host() { [ -n "$(docker ps -q -f "name=^${CONTAINER}$")" ]; }
+on_host() { [ -n "$(docker ps -q -f "name=^${1}$")" ]; }
 in_vm() {
     local out
-    out=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$GUEST" docker ps -q -f "name=^${CONTAINER}\$" 2>/dev/null)
+    out=$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$GUEST" docker ps -q -f "name=^${1}\$" 2>/dev/null)
     [ -n "$out" ]
 }
-answers() { # host|vm: the engine's /health says ok there
+answers() { # host|vm PORT: the engine's /health says ok there
     local h=127.0.0.1
     [ "$1" = vm ] && h=${GUEST#*@}
-    curl -s -m 5 "http://$h:$PORT/health" 2>/dev/null | grep -q ok
+    curl -s -m 5 "http://$h:$2/health" 2>/dev/null | grep -q ok
 }
 
-wait_engine() { # off | up-host | up-vm, with a timeout in s
-    local want=$1 lim=$2 t=0
+wait_engine() { # CARD off|up-host|up-vm LIMIT_S
+    local card=$1 want=$2 lim=$3 t=0 c p
+    c=$(container_of "$card"); p=$(port_of "$card")
     # /live can show the old state for a moment after a card change is queued
     sleep 5
     while :; do
         case "$want" in
-            off) [ "$(card_field engine)" = off ] && ! on_host && ! in_vm && return 0 ;;
-            up-*) answers "${want#up-}" && [ "$(card_field healthy)" = True ] \
-                && [ "$(card_field detail)" = ready ] && return 0 ;;
+            off) [ "$(card_field "$card" engine)" = off ] \
+                && { [ -z "$c" ] || { ! on_host "$c" && ! in_vm "$c"; }; } && return 0 ;;
+            up-*) { [ -z "$p" ] || answers "${want#up-}" "$p"; } \
+                && [ "$(card_field "$card" healthy)" = True ] \
+                && [ "$(card_field "$card" detail)" = ready ] && return 0 ;;
         esac
         t=$((t + 10)); [ $t -gt "$lim" ] && return 1
         sleep 10
     done
 }
 
-where() { "$HOSTD" gpu-residence status --card "$CARD" --apps "$APPS" 2>/dev/null; }
+# The cards the VM's config holds now (hostd names them from its policy).
+vm_cards() {
+    "$HOSTD" gpu-residence status --all --vm "$VM" --apps "$APPS" 2>/dev/null \
+        | awk '/in the VM.s config/ { print $2 }' | sort -u | tr '\n' ' '
+}
 
-# Containers a move stops because they hold the card (an NVML exporter) start again after it.
+# Containers a move stops because they hold a card (an NVML exporter) start again after it.
 restart_holders() { # the container ids that ran before the move
-    local id name
+    local id name engines
+    engines=" $(table | awk '{ printf "/%s ", $2 }')"
     for id in $1; do
         name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null) || continue
-        [ "$name" = "/$CONTAINER" ] && continue
+        case "$engines" in *" $name "*) continue ;; esac
         if [ "$(docker inspect -f '{{.State.Running}}' "$id" 2>/dev/null)" = false ]; then
             log "starting ${name#/} again (the move stopped it)"
             docker start "$id" >/dev/null 2>&1 || log "could not start ${name#/}"
@@ -136,20 +154,15 @@ restart_holders() { # the container ids that ran before the move
     done
 }
 
-move() { # host|vm
-    local args=(gpu-residence "to-$1" --card "$CARD" --vm "$VM" --stop-holders --apps "$APPS")
+move() { # host|vm CARD...
+    local to=$1; shift
+    local list; list=$(echo "$*" | tr ' ' ',')
+    local args=(gpu-residence "to-$to" --cards "$list" --vm "$VM" --apps "$APPS")
+    [ "$to" = vm ] && args+=(--stop-holders --restart-vm)
     log "moving: abhoth-hostd ${args[*]}"
     # 9>&-: the VM's qemu (started by the move) must not inherit the lock
     "$HOSTD" "${args[@]}" >>"$LOG" 2>&1 9>&- || return 1
 }
-
-if [ "$MODE" = boot ]; then
-    if [ "$(cat "$PIN" 2>/dev/null)" = host ]; then
-        log "boot: pinned to the host ($PIN): left on the host"
-        exit 0
-    fi
-    MODE=vm
-fi
 
 # hostd (the move tells it) must answer
 t=0
@@ -157,28 +170,72 @@ until [ -S /run/abhoth/hostd.sock ]; do
     t=$((t + 10)); [ $t -gt 1800 ] && die "hostd socket not up after 30 min"
     sleep 10
 done
-wait_router
-log "start: card $CARD -> $MODE (vm $VM); now: $(where | tr '\n' ' ' | head -c 200)"
-if [ "$MODE" = host ]; then
-    echo host >"$PIN"
-else
-    rm -f "$PIN"
-    "$HOSTD" vm-watchdog clear --card "$CARD" --apps "$APPS" >>"$LOG" 2>&1 || true
-fi
 
-set_card offline
-wait_engine off 900 || die "engine on card $CARD did not stop in 15 min (card left offline)"
+if [ "$MODE" = boot ]; then
+    # every card of the table that is not pinned to the host
+    want=
+    for c in ${CARDS:-$(table | awk '{ print $1 }')}; do
+        if [ "$(cat "$STATE/residence-pin.$c" 2>/dev/null)" = host ]; then
+            log "boot: card $c pinned to the host: left there"
+        else
+            want="$want $c"
+        fi
+    done
+    [ -n "${want// /}" ] || exit 0
+    CARDS=$want
+    MODE=vm
+fi
+if [ "$ALL" = 1 ]; then
+    [ "$MODE" = host ] || die "--all moves every card in the VM home; name the cards for --undo"
+    CARDS="$CARDS $(vm_cards)"
+fi
+CARDS=$(echo ${CARDS:-B} | tr ' ' '\n' | sort -u | tr '\n' ' ')
+CARDS=${CARDS% }
+[ -n "$CARDS" ] || { log "no cards to move"; exit 0; }
+
+wait_router
+INVM=$(vm_cards)
+AFFECTED=$(echo $CARDS $INVM | tr ' ' '\n' | sort -u | tr '\n' ' ')
+log "start: cards $CARDS -> $MODE; VM holds: ${INVM:-none}; offline for the move: $AFFECTED"
+for c in $CARDS; do
+    if [ "$MODE" = host ]; then
+        echo host >"$STATE/residence-pin.$c"
+    else
+        rm -f "$STATE/residence-pin.$c"
+        "$HOSTD" vm-watchdog clear --card "$c" --apps "$APPS" >>"$LOG" 2>&1 || true
+    fi
+done
+
+for c in $AFFECTED; do
+    set_card "$c" offline || die "card $c would not go offline (nothing moved)"
+done
+for c in $AFFECTED; do
+    wait_engine "$c" off 900 || die "engine on card $c did not stop in 15 min (cards left offline)"
+done
 
 before=$(docker ps -q)
-if ! move "$MODE"; then
+if ! move "$MODE" $CARDS; then
     restart_holders "$before"
-    log "move to $MODE failed; bringing the card back online where it is"
-    set_card online
-    die "move to $MODE failed (see $LOG); card $CARD left where it was"
+    log "move to $MODE failed; bringing the cards back online where they are"
+    for c in $AFFECTED; do set_card "$c" online; done
+    die "move to $MODE failed (see $LOG)"
 fi
 restart_holders "$before"
-# the router's next telemetry poll sees the card where it is now
+# the router's next telemetry poll sees the cards where they are now
 sleep 20
-set_card online
-wait_engine "up-$MODE" 2400 || die "engine on card $CARD not answering 40 min after the move"
-log "done: card $CARD on $MODE, engine ready"
+NOW=" $(vm_cards) "
+fail=
+for c in $AFFECTED; do
+    set_card "$c" online || fail="$fail $c"
+done
+for c in $AFFECTED; do
+    case "$NOW" in *" $c "*) site=vm ;; *) site=host ;; esac
+    if wait_engine "$c" "up-$site" 2400; then
+        log "card $c on $site, engine ready"
+    else
+        fail="$fail $c"
+        log "card $c: engine not answering on $site 40 min after the move"
+    fi
+done
+[ -z "$fail" ] || die "cards$fail not serving after the move"
+log "done: cards $CARDS on $MODE; VM holds: $(echo $NOW)"
