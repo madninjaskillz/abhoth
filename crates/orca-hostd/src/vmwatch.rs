@@ -16,8 +16,10 @@
 //!
 //! **Xid (2026-12-06):** an NVIDIA Xid the guest kernel reports for a watched card (forwarded
 //! by the VM's telemetry sender) is an incident: the card latches L1 and its `xid_step_down`
-//! command runs (lower that card's HBM clock a few steps, live, and keep it as the default);
-//! then a Critical `vm.watchdog` event names the card, the Xid code and the new clock. Xids of
+//! command runs (`abhoth-vm-stepdown --save-only`: lower that card's SAVED HBM default a few
+//! steps; the live clock and the engine are never touched, since a live HBM change plus an
+//! engine restart wedged card A on 2026-12-06); then a Critical `vm.watchdog` event names the
+//! card, the Xid code and the new default (taking effect at the next VM restart). Xids of
 //! the same card within `xid_debounce_s` of an incident are the same fault: logged, no second
 //! step-down. Nothing restarts the VM for an Xid: a card that stays wedged is a human's call.
 //!
@@ -300,11 +302,11 @@ pub fn xid_verdict(
 }
 
 /// The alert text of an Xid incident, from the step-down command's result (its last line
-/// says what it did, e.g. `HBM 1026 -> 972 MHz (NDIV 76 -> 72), kept as the default`).
+/// says what it did, e.g. `saved HBM default 1026 MHz -> 972 MHz (NDIV 76 -> 72) …`).
 pub fn xid_message(card: &str, x: &crate::vmtele::Xid, result: &Result<String, String>) -> String {
     let what = match result {
         Ok(s) if s.is_empty() => "no step-down configured".to_string(),
-        Ok(s) => format!("stepped down: {s}"),
+        Ok(s) => s.clone(),
         Err(e) => format!("step-down FAILED: {e}"),
     };
     let detail: String = x.detail.chars().take(120).collect();
@@ -631,17 +633,57 @@ mod tests {
         let m = xid_message(
             "A",
             &x,
-            &Ok("HBM 1026 -> 972 MHz (NDIV 76 -> 72), kept as the default".into()),
+            &Ok("saved HBM default 1026 MHz -> 972 MHz (NDIV 76 -> 72) in /etc/abhoth/hbm-oc.conf; live clock (NDIV 76) and engine untouched: takes effect at the next VM restart".into()),
         );
         assert_eq!(
             m,
-            "card A: Xid 31 (FaultVA 0x7fdffa0e9000): stepped down: HBM 1026 -> 972 MHz (NDIV 76 -> 72), kept as the default"
+            "card A: Xid 31 (FaultVA 0x7fdffa0e9000): saved HBM default 1026 MHz -> 972 MHz (NDIV 76 -> 72) in /etc/abhoth/hbm-oc.conf; live clock (NDIV 76) and engine untouched: takes effect at the next VM restart"
         );
         assert!(
             xid_message("A", &x, &Err("exit 1: no ssh".into()))
                 .contains("step-down FAILED: exit 1")
         );
         assert!(xid_message("A", &x, &Ok(String::new())).contains("no step-down configured"));
+    }
+
+    #[test]
+    fn the_example_xid_step_down_never_changes_the_live_clock() {
+        // 2026-12-06: a live HBM change plus an engine restart wedged card A three times.
+        let cfg: Config =
+            toml::from_str(include_str!("../deploy/vm/vm-watchdog.example.toml")).unwrap();
+        let xs: Vec<&Vec<String>> = cfg
+            .cards
+            .iter()
+            .map(|c| &c.xid_step_down)
+            .filter(|v| !v.is_empty())
+            .collect();
+        assert!(!xs.is_empty());
+        for v in xs {
+            assert!(v.iter().any(|a| a == "--save-only"), "{v:?}");
+            assert!(!v.iter().any(|a| a == "--persist"), "{v:?}");
+        }
+        let script = include_str!("../deploy/vm/abhoth-vm-stepdown");
+        let save_only = script
+            .split("if [ \"$save_only\" = 1 ]; then")
+            .nth(1)
+            .and_then(|t| {
+                t.split(
+                    "
+fi
+",
+                )
+                .next()
+            })
+            .expect("the save-only branch");
+        assert!(save_only.contains("exit 0"));
+        for live in [
+            "v100_hbm_ndiv_map",
+            "> \"$m\"",
+            "docker stop",
+            "docker start",
+        ] {
+            assert!(!save_only.contains(live), "save-only touches {live}");
+        }
     }
 
     #[tokio::test]
