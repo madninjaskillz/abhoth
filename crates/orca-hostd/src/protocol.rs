@@ -207,6 +207,23 @@ pub enum ToHostd {
     Assert { card: String },
     #[serde(rename = "status")]
     Status,
+    /// The card left the host driver (`gpu-residence to-vm`): clock control pauses, its
+    /// telemetry may come from a VM (`vmtele`). `stranded`: it is neither on the host driver nor
+    /// in a running VM (a move failed); raises a critical `gpu.stranded` event. Persisted across
+    /// hostd restarts.
+    #[serde(rename = "card.away")]
+    CardAway {
+        card: String,
+        /// Where it went or why, e.g. `vm 900`.
+        #[serde(default)]
+        reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stranded: bool,
+    },
+    /// The card is back on the host driver: clock control resumes with a full assert
+    /// (answered `assert.result`).
+    #[serde(rename = "card.back")]
+    CardBack { card: String },
 }
 
 // ── hostd → supervisor ────────────────────────────────────────────────────────────────────
@@ -533,6 +550,17 @@ curve = [[60, 30], [82, 100]]
             }),
             ToHostd::Assert { card: "A".into() },
             ToHostd::Status,
+            ToHostd::CardAway {
+                card: "B".into(),
+                reason: "vm 900".into(),
+                stranded: false,
+            },
+            ToHostd::CardAway {
+                card: "B".into(),
+                reason: "rebind failed".into(),
+                stranded: true,
+            },
+            ToHostd::CardBack { card: "B".into() },
         ]
     }
 

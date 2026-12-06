@@ -19,9 +19,14 @@
 //! - **External lock removal** while Low (something ran `-rgc`) is re-locked; three times in
 //!   ten minutes and the card stands down for fifteen (gpu-power parity).
 //!
+//! - **Away** (`set_away`): the card has left this host's driver (passed through to a VM, or
+//!   stranded on its way). The controller leaves it alone entirely: no samples, timers,
+//!   asserts, wakes or commands, and no "unreadable" asserts. Coming back runs a
+//!   `DriverReload` assert, which applies the whole policy (app clocks included).
+//!
 //! Time is a `Duration` since any fixed origin, supplied by the caller, so tests drive it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -270,11 +275,15 @@ pub struct CardStatus {
     pub low_secs: u64,
     pub saved_wh: f64,
     pub reading: Option<GpuReading>,
+    /// The card is away from this host's driver (in a VM, or stranded): not controlled.
+    pub away: bool,
 }
 
 pub struct Controller {
     pub mode: Mode,
     cards: BTreeMap<String, CardState>,
+    /// Cards away from this host's driver (see the module docs): skipped by everything.
+    away: BTreeSet<String>,
     out: Vec<ClockEvent>,
 }
 
@@ -292,6 +301,7 @@ impl Controller {
                 .into_iter()
                 .map(|(id, uuid, cfg)| (id.clone(), CardState::new(id, uuid, cfg, now)))
                 .collect(),
+            away: BTreeSet::new(),
             out: Vec::new(),
         }
     }
@@ -308,12 +318,74 @@ impl Controller {
         std::mem::take(&mut self.out)
     }
 
+    /// The cards `sel` names (`"all"` or one id), never an away card.
     fn ids(&self, sel: &str) -> Vec<String> {
-        if sel == "all" {
-            self.cards.keys().cloned().collect()
-        } else {
-            self.cards.keys().filter(|k| *k == sel).cloned().collect()
+        self.cards
+            .keys()
+            .filter(|k| (sel == "all" || *k == sel) && !self.away.contains(*k))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the card is away from this host's driver.
+    pub fn is_away(&self, id: &str) -> bool {
+        self.away.contains(id)
+    }
+
+    /// The cards that are away, in id order.
+    pub fn away_cards(&self) -> Vec<String> {
+        self.away.iter().cloned().collect()
+    }
+
+    /// Marks a card away before [`Controller::start`] (hostd restarting while a card is in a VM):
+    /// no commands. Unknown ids are ignored.
+    pub fn mark_away(&mut self, id: &str) {
+        if self.cards.contains_key(id) {
+            self.away.insert(id.to_string());
         }
+    }
+
+    /// The card left this host's driver (`away = true`) or came back (`false`).
+    ///
+    /// Leaving sends nothing to the hardware (the card is not there); the card's low state is
+    /// forgotten, so the lowered-cards file and the dead-man cron leave it alone. Coming back
+    /// clears the state the controller had and runs a `DriverReload` assert, which applies the
+    /// whole policy (persistence, power limit, app clocks, serving clocks). `None` for an
+    /// unknown card or when there is nothing to assert (leaving, or already here).
+    pub fn set_away(
+        &mut self,
+        gpu: &mut dyn GpuControl,
+        id: &str,
+        away: bool,
+        now: Duration,
+    ) -> (Option<AssertOutcome>, Vec<ClockEvent>) {
+        let Some(c) = self.cards.get_mut(id) else {
+            return (None, Vec::new());
+        };
+        if away {
+            if self.away.insert(id.to_string()) {
+                c.phase = Phase::Serving;
+                c.applied_low = false;
+                c.low_since = None;
+                c.drift_since = None;
+                c.drift_alerted = false;
+                c.inflight = 0;
+                c.last_reading = None;
+                c.last_sample = None;
+            }
+            return (None, self.take());
+        }
+        if !self.away.remove(id) {
+            return (None, self.take());
+        }
+        c.phase = Phase::Serving;
+        c.applied_low = false;
+        c.last_work = now;
+        c.ext_resets.clear();
+        c.backoff_until = Duration::ZERO;
+        c.next_periodic = c.cfg.periodic().map(|p| now + p);
+        let o = self.assert_inner(gpu, id, AssertReason::DriverReload, now);
+        (Some(o), self.take())
     }
 
     /// Sends one command, honouring the mode. Returns whether it reached the hardware cleanly.
@@ -380,7 +452,7 @@ impl Controller {
         now: Duration,
         reading: Option<GpuReading>,
     ) -> Vec<ClockEvent> {
-        if self.cards.contains_key(card) {
+        if self.cards.contains_key(card) && !self.away.contains(card) {
             self.sample_inner(gpu, card, now, reading);
         }
         self.take()
@@ -682,6 +754,9 @@ impl Controller {
 
     /// The router's in-flight count for a card: while it is above zero the card never idles.
     pub fn set_inflight(&mut self, card: &str, n: u32, now: Duration) {
+        if self.away.contains(card) {
+            return;
+        }
         if let Some(c) = self.cards.get_mut(card) {
             c.inflight = n;
             if n > 0 {
@@ -700,7 +775,7 @@ impl Controller {
     /// Port -> cards for the sniffer, for cards whose idle policy wakes on `sniff`.
     pub fn sniff_map(&self) -> BTreeMap<u16, Vec<String>> {
         let mut m: BTreeMap<u16, Vec<String>> = BTreeMap::new();
-        for c in self.cards.values() {
+        for c in self.cards.values().filter(|c| !self.away.contains(&c.id)) {
             let Some(i) = c.cfg.idle().filter(|i| i.wake.contains(&WakeSource::Sniff)) else {
                 continue;
             };
@@ -762,6 +837,9 @@ impl Controller {
         limits: Option<&Limits>,
         now: Duration,
     ) -> Result<Vec<ClockEvent>, String> {
+        if self.away.contains(card) {
+            return Err(format!("card {card} is away (not on this host's driver)"));
+        }
         let c = self
             .cards
             .get(card)
@@ -815,6 +893,9 @@ impl Controller {
         card: &str,
         now: Duration,
     ) -> (Option<AssertOutcome>, Vec<ClockEvent>) {
+        if self.away.contains(card) {
+            return (None, Vec::new());
+        }
         let Some(c) = self.cards.get_mut(card) else {
             return (None, Vec::new());
         };
@@ -834,7 +915,7 @@ impl Controller {
         reason: AssertReason,
         now: Duration,
     ) -> (Option<AssertOutcome>, Vec<ClockEvent>) {
-        if !self.cards.contains_key(card) {
+        if !self.cards.contains_key(card) || self.away.contains(card) {
             return (None, Vec::new());
         }
         let o = self.assert_inner(gpu, card, reason, now);
@@ -1005,7 +1086,7 @@ impl Controller {
     pub fn lowered_uuids(&self) -> Vec<String> {
         self.cards
             .values()
-            .filter(|c| c.applied_low)
+            .filter(|c| c.applied_low && !self.away.contains(&c.id))
             .map(|c| c.uuid.clone())
             .collect()
     }
@@ -1033,6 +1114,7 @@ impl Controller {
                 low_secs: c.low_secs as u64,
                 saved_wh: (c.saved_wh * 1000.0).round() / 1000.0,
                 reading: c.last_reading.clone(),
+                away: self.away.contains(&c.id),
             })
             .collect()
     }

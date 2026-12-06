@@ -47,6 +47,8 @@ pub struct Shared {
     pub clocks: std::sync::mpsc::Sender<ClockMsg>,
     pub telemetry: broadcast::Sender<Arc<TelemetryBatch>>,
     pub events: broadcast::Sender<HostdEvent>,
+    /// Cards away from the host driver (`card.away`), as on disk (`residence.json`).
+    pub residence: Mutex<BTreeMap<String, files::AwayCard>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -77,7 +79,137 @@ impl Shared {
             clocks,
             telemetry: broadcast::channel(64).0,
             events: broadcast::channel(256).0,
+            residence: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Restores the away cards from disk (hostd start, before the policy is applied): the clocks
+    /// loop marks them away before its controller starts.
+    pub fn restore_residence(&self, away: BTreeMap<String, files::AwayCard>) {
+        for (card, a) in &away {
+            let (tx, _rx) = oneshot::channel();
+            let _ = self.clocks.send(ClockMsg::Away {
+                card: card.clone(),
+                away: true,
+                reply: tx,
+            });
+            eprintln!(
+                "hostd: card {card} is away ({}{})",
+                a.reason,
+                if a.stranded { ", STRANDED" } else { "" }
+            );
+        }
+        *lock(&self.residence) = away;
+    }
+
+    fn save_residence(&self) -> Result<(), String> {
+        if let Some(p) = &self.paths {
+            files::save_residence(p, &lock(&self.residence))
+                .map_err(|e| format!("saving the residence file: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// A card known to the policy (any card when there is no policy yet).
+    fn known_card(&self, card: &str) -> bool {
+        lock(&self.policy)
+            .as_ref()
+            .is_none_or(|p| p.cards.contains_key(card))
+    }
+
+    async fn card_away(&self, card: String, reason: String, stranded: bool) -> (FromHostd, bool) {
+        if !self.known_card(&card) {
+            return (
+                FromHostd::Error {
+                    code: ErrorCode::NotFound,
+                    message: format!("no card {card} in the policy"),
+                },
+                false,
+            );
+        }
+        lock(&self.residence).insert(
+            card.clone(),
+            files::AwayCard {
+                reason: reason.clone(),
+                stranded,
+                since: now_ms(),
+            },
+        );
+        if let Err(e) = self.save_residence() {
+            eprintln!("hostd: {e}");
+        }
+        let (tx, rx) = oneshot::channel();
+        let _ = self.clocks.send(ClockMsg::Away {
+            card: card.clone(),
+            away: true,
+            reply: tx,
+        });
+        let _ = rx.await;
+        let data = serde_json::json!({"card": card, "reason": reason});
+        if stranded {
+            self.event(
+                "gpu.stranded",
+                Severity::Critical,
+                format!("card {card} is stranded (not on the host driver, not in a VM): {reason}"),
+                data,
+            );
+        } else {
+            self.event(
+                "gpu.away",
+                Severity::Info,
+                format!("card {card} left the host driver ({reason}): clock control paused"),
+                data,
+            );
+        }
+        (FromHostd::Ack, false)
+    }
+
+    async fn card_back(&self, card: String) -> (FromHostd, bool) {
+        if !self.known_card(&card) {
+            return (
+                FromHostd::Error {
+                    code: ErrorCode::NotFound,
+                    message: format!("no card {card} in the policy"),
+                },
+                false,
+            );
+        }
+        let was = lock(&self.residence).remove(&card);
+        if let Err(e) = self.save_residence() {
+            eprintln!("hostd: {e}");
+        }
+        let (tx, rx) = oneshot::channel();
+        let _ = self.clocks.send(ClockMsg::Away {
+            card: card.clone(),
+            away: false,
+            reply: tx,
+        });
+        let outcome = rx.await.ok().flatten();
+        self.event(
+            "gpu.back",
+            Severity::Info,
+            format!(
+                "card {card} is back on the host driver{}",
+                if was.is_none() { " (was not away)" } else { "" }
+            ),
+            serde_json::json!({"card": card}),
+        );
+        match outcome {
+            Some(o) => {
+                let mut actions: Vec<String> = o.applied.iter().map(|c| c.describe()).collect();
+                actions.extend(o.mismatches.iter().cloned());
+                (
+                    FromHostd::AssertResult(AssertReport {
+                        card: o.card,
+                        ok: o.ok,
+                        actions,
+                        summary: o.summary,
+                    }),
+                    false,
+                )
+            }
+            None => (FromHostd::Ack, false),
+        }
     }
 
     pub fn event(&self, kind: &str, severity: Severity, text: String, data: Value) {
@@ -295,6 +427,12 @@ impl Shared {
                 }
             }
             ToHostd::Status => (FromHostd::Status(self.status().await), false),
+            ToHostd::CardAway {
+                card,
+                reason,
+                stranded,
+            } => self.card_away(card, reason, stranded).await,
+            ToHostd::CardBack { card } => self.card_back(card).await,
         }
     }
 
@@ -377,7 +515,7 @@ impl Shared {
     /// Records collector health.
     fn note_health(&self, c: &Collector) {
         let mut h = lock(&self.health);
-        for src in ["gpu", "host", "hwmon", "bmc"] {
+        for src in ["gpu", "host", "hwmon", "bmc", "vm"] {
             let last_ok = c.last_ok.get(src).copied();
             let last_error = c.errors.get(src).cloned();
             if last_ok.is_none() && last_error.is_none() {

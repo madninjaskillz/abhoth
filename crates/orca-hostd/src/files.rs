@@ -37,6 +37,49 @@ impl Paths {
     pub fn policy(&self) -> PathBuf {
         self.state_dir.join("policy.json")
     }
+    /// Cards away from the host driver (`card.away`), kept across hostd restarts.
+    pub fn residence(&self) -> PathBuf {
+        self.state_dir.join("residence.json")
+    }
+    /// Where VMs' telemetry sockets live (`vmtele`).
+    pub fn vmtele_dir(&self) -> PathBuf {
+        self.run_dir.join("vmtele")
+    }
+}
+
+/// One away card in `residence.json`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AwayCard {
+    /// Where it went or why (`vm 900`, or the failure for a stranded card).
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub stranded: bool,
+    /// Epoch ms.
+    #[serde(default)]
+    pub since: i64,
+}
+
+/// Saves the away cards (card label -> entry).
+pub fn save_residence(
+    paths: &Paths,
+    away: &std::collections::BTreeMap<String, AwayCard>,
+) -> std::io::Result<()> {
+    let j = serde_json::to_vec_pretty(away).map_err(std::io::Error::other)?;
+    write_atomic(&paths.residence(), &j)
+}
+
+/// The away cards on disk. A missing file is "none"; a corrupt one is an error.
+pub fn load_residence(
+    paths: &Paths,
+) -> Result<std::collections::BTreeMap<String, AwayCard>, String> {
+    match std::fs::read(paths.residence()) {
+        Ok(b) => {
+            serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", paths.residence().display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("{}: {e}", paths.residence().display())),
+    }
 }
 
 /// Writes `bytes` to `path` atomically.
@@ -125,5 +168,19 @@ mod tests {
         assert_eq!(read_lowered(&p), vec!["GPU-a".to_string()]);
         std::fs::write(p.policy(), b"{bad").unwrap();
         assert!(load_policy(&p).is_err());
+        assert!(load_residence(&p).unwrap().is_empty());
+        let mut away = std::collections::BTreeMap::new();
+        away.insert(
+            "B".to_string(),
+            AwayCard {
+                reason: "vm 900".into(),
+                stranded: false,
+                since: 5,
+            },
+        );
+        save_residence(&p, &away).unwrap();
+        assert_eq!(load_residence(&p).unwrap(), away);
+        std::fs::write(p.residence(), b"[").unwrap();
+        assert!(load_residence(&p).is_err());
     }
 }

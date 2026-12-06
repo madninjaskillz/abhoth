@@ -7,7 +7,9 @@
 //!   2 minutes (a dead daemon never leaves a card at 135 MHz);
 //! - `collect`: read-only telemetry to stdout as JSON lines (no socket, no control; safe to
 //!   run as an unprivileged user for checks);
-//! - `limits-check`, `policy-show`.
+//! - `limits-check`, `policy-show`;
+//! - `gpu-residence status|to-vm|to-host --card X --vm N`: move a GPU between the host driver
+//!   and a VM ([`crate::residence`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +34,10 @@ commands:
   policy-show   print the last-known-good policy
   policy-put    --policy FILE: build a policy from TOML, validate it against the limits and
                 send it to the running hostd (or, if none runs, save it as last-known-good)
+  gpu-residence status|to-vm|to-host --card X [--vm N] [--stop-holders]
+                move a GPU between the host's nvidia driver and VM N (VFIO); tells hostd
+                (card.away / card.back). Re-runnable; never reboots. --vm defaults to the VM
+                the residence file names.
 
 options:
   --apps DIR          the apps pool root; defaults the paths below to DIR/abhoth/...
@@ -50,6 +56,9 @@ options:
   --readings          collect: print flat sensor readings instead of batches
   --policy FILE       policy-put: the policy TOML
   --dev               run: allow a non-root-owned limits file (development only)
+  --card X            gpu-residence: the card label (policy [cards.X])
+  --vm N              gpu-residence: the Proxmox VM id
+  --stop-holders      gpu-residence to-vm: stop containers that hold the card (left stopped)
 ";
 
 #[derive(Debug, Clone)]
@@ -63,6 +72,10 @@ struct Opts {
     readings: bool,
     dev: bool,
     policy: Option<PathBuf>,
+    action: Option<String>,
+    card: Option<String>,
+    vm: Option<String>,
+    stop_holders: bool,
 }
 
 fn split_cmd(s: &str) -> Vec<String> {
@@ -88,6 +101,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         readings: false,
         dev: false,
         policy: None,
+        action: None,
+        card: None,
+        vm: None,
+        stop_holders: false,
     };
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -117,7 +134,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--readings" => o.readings = true,
             "--dev" => o.dev = true,
             "--policy" => o.policy = Some(val()?.into()),
+            "--card" => o.card = Some(val()?),
+            "--vm" => o.vm = Some(val()?),
+            "--stop-holders" => o.stop_holders = true,
             "-h" | "--help" => return Err(String::new()),
+            x if o.cmd == "gpu-residence" && o.action.is_none() && !x.starts_with('-') => {
+                o.action = Some(x.to_string())
+            }
             x => return Err(format!("unknown option {x}")),
         }
     }
@@ -128,7 +151,13 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     };
     let needs_paths = matches!(
         o.cmd.as_str(),
-        "run" | "boot" | "failsafe" | "limits-check" | "policy-show" | "policy-put"
+        "run"
+            | "boot"
+            | "failsafe"
+            | "limits-check"
+            | "policy-show"
+            | "policy-put"
+            | "gpu-residence"
     );
     if needs_paths {
         o.paths.limits = need(limits, "etc/hostd-limits.toml", "limits")?;
@@ -163,6 +192,7 @@ pub async fn main(args: &[String]) -> i32 {
             None => println!("no policy on disk"),
         }),
         "policy-put" => policy_put(&o).await,
+        "gpu-residence" => gpu_residence(&o).await,
         c => Err(format!("unknown command {c}\n{USAGE}")),
     };
     match r {
@@ -224,6 +254,127 @@ async fn policy_put(o: &Opts) -> Result<(), String> {
         println!("note: {n}");
     }
     Ok(())
+}
+
+/// `gpu-residence status|to-vm|to-host`.
+async fn gpu_residence(o: &Opts) -> Result<(), String> {
+    let action = o
+        .action
+        .clone()
+        .ok_or("gpu-residence: status, to-vm or to-host")?;
+    let label = o.card.clone().ok_or("--card X is required")?;
+    let policy = files::load_policy(&o.paths)?
+        .ok_or("no policy on disk: the card's UUID and bus come from it")?;
+    let b = policy
+        .cards
+        .get(&label)
+        .ok_or(format!("no card {label} in the policy"))?;
+    let bus = b
+        .bus
+        .clone()
+        .ok_or(format!("card {label} has no bus in the policy"))?;
+    let card = crate::residence::Card::new(&label, &b.uuid, &bus);
+    let away = files::load_residence(&o.paths)?;
+    let vm = o.vm.clone().or_else(|| {
+        away.get(&label)
+            .and_then(|a| a.reason.strip_prefix("vm ").map(String::from))
+    });
+    #[cfg(unix)]
+    {
+        let _ = std::fs::create_dir_all(o.paths.vmtele_dir());
+        let o = o.clone();
+        let action2 = action.clone();
+        tokio::task::spawn_blocking(move || {
+            use crate::residence::{HostSys, Sys, to_host, to_vm};
+            let mut sys = HostSys::new(o.paths.socket(), o.sources.nvidia_smi.clone());
+            let t0 = std::time::Instant::now();
+            let r = match action2.as_str() {
+                "status" => {
+                    println!(
+                        "card {} {} at {}: driver {}",
+                        card.label,
+                        card.uuid,
+                        card.bdf,
+                        sys.driver(&card.bdf).as_deref().unwrap_or("none")
+                    );
+                    match away.get(&card.label) {
+                        Some(a) => println!(
+                            "hostd residence: away ({}){}",
+                            a.reason,
+                            if a.stranded { ", STRANDED" } else { "" }
+                        ),
+                        None => println!("hostd residence: on the host"),
+                    }
+                    if let Some(vm) = &vm {
+                        let s = sys.run(&["qm", "status", vm]).unwrap_or_else(|e| e);
+                        println!("VM {vm}: {}", s.trim());
+                    }
+                    return Ok(());
+                }
+                "to-vm" => {
+                    let vm = vm.ok_or("--vm N is required")?;
+                    println!("gpu-residence: card {} -> VM {vm}", card.label);
+                    to_vm(&mut sys, &card, &vm, o.stop_holders)
+                }
+                "to-host" => {
+                    let vm = vm.ok_or("--vm N is required (no VM in the residence file)")?;
+                    println!("gpu-residence: card {} <- VM {vm}", card.label);
+                    to_host(&mut sys, &card, &vm)
+                }
+                a => return Err(format!("gpu-residence: unknown action {a}")),
+            };
+            let r = r?;
+            println!(
+                "done in {:.1}s{}",
+                t0.elapsed().as_secs_f64(),
+                if r.already { " (nothing to do)" } else { "" }
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (action, card, away, vm);
+        Err("gpu-residence runs on Linux only".into())
+    }
+}
+
+/// The away cards to restore at start: those on disk whose device is not on the nvidia driver
+/// now (after a host reboot every card starts on the host, whatever the file says).
+fn residence_at_start(
+    paths: &Paths,
+    policy: Option<&crate::protocol::PolicyDoc>,
+) -> std::collections::BTreeMap<String, files::AwayCard> {
+    let mut away = match files::load_residence(paths) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("hostd: {e}; assuming every card is on the host");
+            return Default::default();
+        }
+    };
+    away.retain(|label, _| {
+        let Some(bus) = policy
+            .and_then(|p| p.cards.get(label))
+            .and_then(|b| b.bus.clone())
+        else {
+            return true;
+        };
+        let bdf = crate::residence::Card::new(label, "", &bus).bdf;
+        let on_host = std::fs::read_link(format!("/sys/bus/pci/devices/{bdf}/driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n == "nvidia"))
+            .unwrap_or(false);
+        if on_host {
+            eprintln!("hostd: card {label} was away but is on the nvidia driver: back");
+        }
+        !on_host
+    });
+    if let Err(e) = files::save_residence(paths, &away) {
+        eprintln!("hostd: saving the residence file: {e}");
+    }
+    away
 }
 
 fn root_required(dev: bool) -> bool {
@@ -348,8 +499,15 @@ async fn run(o: &Opts) -> Result<(), String> {
         ctx.clone(),
     );
     tokio::spawn(crate::daemon::clock_events(shared.clone(), erx));
+    // Cards in VMs stay away across restarts; told to the clocks loop before the policy, so
+    // its controller never asserts them.
+    let lkg = files::load_policy(&o.paths);
+    shared.restore_residence(residence_at_start(
+        &o.paths,
+        lkg.as_ref().ok().and_then(|p| p.as_ref()),
+    ));
     // Last-known-good: hostd restarts straight into the policy it had.
-    match files::load_policy(&o.paths) {
+    match lkg {
         Ok(Some(p)) => {
             if let Err(e) = shared.apply_policy(p, false).await {
                 eprintln!(
@@ -364,9 +522,23 @@ async fn run(o: &Opts) -> Result<(), String> {
         Err(e) => eprintln!("hostd: {e}; running without a policy"),
     }
     let sd = crate::daemon::SdNotify::from_env();
+    #[cfg(unix)]
+    let collector = {
+        let mut c = Collector::new(o.sources.clone());
+        let dir = o.paths.vmtele_dir();
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("hostd: {}: {e}", dir.display());
+        }
+        let vm = crate::vmtele::VmTele::new();
+        crate::vmtele::spawn(dir, vm.clone());
+        c.vm = Some(vm);
+        c
+    };
+    #[cfg(not(unix))]
+    let collector = Collector::new(o.sources.clone());
     tokio::spawn(crate::daemon::telemetry_loop(
         shared.clone(),
-        Collector::new(o.sources.clone()),
+        collector,
         crate::daemon::Intervals::default(),
         sd.clone(),
     ));

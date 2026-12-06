@@ -637,3 +637,88 @@ fn status_reports_savings_and_policy() {
     );
     serde_json::to_string(&s).unwrap();
 }
+
+/// A card passed through to a VM: while away nothing is sent, read, asserted or alerted for it
+/// (no "unreadable" asserts every 5 minutes), the others carry on; on return the whole policy is
+/// applied again, app clocks included (they came back as 877,1230 after the 2026-12-05 move).
+#[test]
+fn away_card_is_left_alone_and_reasserted_on_return() {
+    let (mut ctl, mut fake) = setup();
+    ctl.start(&mut fake, t(0));
+    run(&mut ctl, &mut fake, 1, 70, 1);
+    assert!(
+        ctl.card("B").unwrap().applied_low,
+        "B idled low before leaving"
+    );
+    let (o, ev) = ctl.set_away(&mut fake, "B", true, t(71));
+    assert!(o.is_none());
+    assert!(ev.is_empty(), "leaving sends nothing: {ev:?}");
+    assert!(ctl.is_away("B"));
+    assert!(!ctl.lowered_uuids().contains(&B.to_string()));
+    // The card is gone from the driver: reads of it fail from now on.
+    let saved = fake.cards.remove(B).unwrap();
+    fake.clear();
+    let ev = run(&mut ctl, &mut fake, 72, 1000, 1);
+    assert!(fake.sent(B).is_empty(), "nothing reaches an away card");
+    assert!(
+        !ev.iter().any(|e| match e {
+            ClockEvent::Asserted(o) => o.card == "B",
+            ClockEvent::Woke { card, .. } | ClockEvent::Lowered { card, .. } => card == "B",
+            ClockEvent::Alert(a) => a.card == "B",
+            _ => false,
+        }),
+        "no events for an away card"
+    );
+    // Card A still idles and wakes as before.
+    assert!(lowered(&ev, "A") || ctl.card("A").unwrap().applied_low);
+    assert!(
+        ctl.assert(&mut fake, "B", AssertReason::Admin, t(1001))
+            .0
+            .is_none()
+    );
+    assert!(ctl.engine_ready(&mut fake, "B", t(1001)).0.is_none());
+    assert!(
+        ctl.override_cap(&mut fake, "B", Some(1000), t(60), None, t(1001))
+            .is_err()
+    );
+    let st = ctl.status(t(1001));
+    assert!(st.iter().find(|c| c.card == "B").unwrap().away);
+    assert!(!st.iter().find(|c| c.card == "A").unwrap().away);
+    // Back: the driver sees it again, with the wrong app clocks.
+    fake.cards.insert(B.to_string(), saved);
+    fake.card(B).reading.app_sm_mhz = Some(1230);
+    fake.clear();
+    let (o, _) = ctl.set_away(&mut fake, "B", false, t(1002));
+    let o = o.expect("an assert on return");
+    assert_eq!(o.reason, AssertReason::DriverReload);
+    assert!(
+        fake.sent(B).contains(&GpuCommand::SetAppClocks {
+            mem_mhz: 877,
+            sm_mhz: 1380
+        }),
+        "app clocks fixed: {:?}",
+        fake.sent(B)
+    );
+    assert!(!ctl.is_away("B"));
+    // Already here: nothing to do.
+    assert!(ctl.set_away(&mut fake, "B", false, t(1003)).0.is_none());
+    // Unknown cards are ignored.
+    assert!(ctl.set_away(&mut fake, "Z", true, t(1003)).0.is_none());
+    assert!(!ctl.is_away("Z"));
+}
+
+/// hostd restarting while a card is in a VM: marked away before `start`, so start sends it
+/// nothing (no "unreadable" assert).
+#[test]
+fn mark_away_before_start_skips_the_card() {
+    let (mut ctl, mut fake) = setup();
+    fake.cards.remove(B);
+    ctl.mark_away("B");
+    let ev = ctl.start(&mut fake, t(0));
+    assert!(fake.sent(B).is_empty());
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, ClockEvent::Asserted(o) if o.card == "B"))
+    );
+    assert_eq!(ctl.away_cards(), vec!["B".to_string()]);
+}

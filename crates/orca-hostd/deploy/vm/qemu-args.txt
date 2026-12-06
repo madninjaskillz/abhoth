@@ -1,0 +1,19 @@
+# What a GPU VM (e.g. Proxmox VM 900) needs for hostd's VM telemetry (vmtele).
+#
+# 1. The card, passed through (hostd's policy names its bus):
+#      hostpci0: 0000:01:00.0,pcie=1
+#    `abhoth-hostd gpu-residence to-vm --card B --vm 900` binds it to vfio-pci and starts the VM;
+#    leave the VM's `onboot` off (the card must be moved first).
+#
+# 2. A virtio-serial port named org.abhoth.tele whose host end is a unix socket in hostd's
+#    vmtele directory (/run/abhoth/vmtele, created by hostd; one socket per VM, any name ending
+#    .sock). In /etc/pve/qemu-server/<vmid>.conf, append to `args:` (one line):
+#
+args: -chardev socket,id=abtele,path=/run/abhoth/vmtele/900.sock,server=on,wait=off -device virtio-serial-pci,id=abser -device virtserialport,bus=abser.0,chardev=abtele,name=org.abhoth.tele
+#
+#    QEMU is the socket's server; hostd connects as the client (and reconnects when the VM
+#    restarts). Data flows guest -> host only; hostd parses numbers and ignores anything else.
+#
+# 3. In the guest: deploy/vm/abhoth-vmtele.sh as /usr/local/bin/abhoth-vmtele and
+#    deploy/vm/abhoth-vmtele.service, enabled. The guest needs nvidia-smi (nvdriver's works:
+#    power.draw is N/A there, so the fan's load falls back to utilisation).

@@ -1,0 +1,12 @@
+[Unit]
+Description=abhoth VM GPU telemetry to the host (virtio-serial org.abhoth.tele)
+After=nvidia-persistenced.service
+Wants=dev-virtio\x2dports-org.abhoth.tele.device
+
+[Service]
+ExecStart=/usr/local/bin/abhoth-vmtele
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

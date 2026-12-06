@@ -7,7 +7,10 @@
 //! - [`clocks`]: the `orca_gpuctl` controller on its own thread, behind `LimitedControl`.
 //! - [`daemon`]: shared state, the message handler, the telemetry loop, the socket server.
 //! - [`files`]: last-known-good policy, heartbeat, lowered-cards file.
-//! - [`cli`]: `run`, `boot`, `failsafe`, `collect`, `limits-check`, `policy-show`.
+//! - [`vmtele`]: telemetry of GPUs passed through to VMs (virtio-serial), merged by UUID.
+//! - [`residence`]: `gpu-residence`: moving a GPU between the host driver and a VM.
+//! - [`cli`]: `run`, `boot`, `failsafe`, `collect`, `limits-check`, `policy-show`,
+//!   `gpu-residence`.
 //!
 //! Not wired into the `abhoth` CLI yet: the `abhoth-hostd` binary of this crate runs it
 //! standalone. The fan loop is orca-fans (esphome and fake backends wired).
@@ -20,5 +23,7 @@ pub mod files;
 pub mod limits;
 pub mod policy;
 pub mod protocol;
+pub mod residence;
 pub mod sample;
 pub mod sniff;
+pub mod vmtele;

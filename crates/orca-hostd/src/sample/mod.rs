@@ -69,6 +69,8 @@ pub struct Collector {
     pub labels: BTreeMap<String, String>,
     pub errors: BTreeMap<&'static str, String>,
     pub last_ok: BTreeMap<&'static str, TimestampMs>,
+    /// GPUs passed through to VMs ([`crate::vmtele`]): merged into the GPU part by UUID.
+    pub vm: Option<std::sync::Arc<crate::vmtele::VmTele>>,
 }
 
 impl Collector {
@@ -80,6 +82,7 @@ impl Collector {
             labels: BTreeMap::new(),
             errors: BTreeMap::new(),
             last_ok: BTreeMap::new(),
+            vm: None,
         }
     }
 
@@ -118,6 +121,18 @@ impl Collector {
                 }
             });
             self.note("gpu", r, ts);
+            if let Some(vm) = self.vm.clone() {
+                let labels = &self.labels;
+                crate::vmtele::merge(&mut b.gpus, vm.fresh(ts), |u| {
+                    labels.get(u).cloned().unwrap_or_else(|| u.to_string())
+                });
+                match vm.health(ts) {
+                    Some(r) => self.note("vm", r, ts),
+                    None => {
+                        self.errors.remove("vm");
+                    }
+                }
+            }
         }
         if want.host {
             let r = self.host.sample(ts).map(|h| b.host = Some(h));

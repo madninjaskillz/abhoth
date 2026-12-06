@@ -49,9 +49,9 @@ send = { temp_delta = 1.0, load_delta = 10, min_gap = "1s", heartbeat = "10s" }
 backend = "esp-gpu-fans"
 channel = 0
 temp = "sensor.ctrl_B"
-load = "gpu.B.power_pct"
+load = "first(gpu.B.power_pct, gpu.B.util)"  # util when power is N/A (nvdriver in a VM)
 [fans.duct1]
 backend = "esp-gpu-fans"
 channel = 1
 temp = "sensor.ctrl_A"
-load = "gpu.A.power_pct"
+load = "first(gpu.A.power_pct, gpu.A.util)"  # util when power is N/A (nvdriver in a VM)

@@ -7,7 +7,12 @@
 //! through `LimitedControl`, so nothing outside the limits file reaches the hardware.
 //!
 //! The lowered-cards file is rewritten whenever the set of cards hostd holds low changes.
+//!
+//! Cards that are **away** (passed through to a VM, `card.away`) are kept in a set here that
+//! outlives policy changes: a new controller marks them away before it starts, so it never
+//! asserts a card the host driver cannot see.
 
+use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -59,6 +64,13 @@ pub enum ClockMsg {
     },
     Status {
         reply: oneshot::Sender<Vec<CardStatus>>,
+    },
+    /// The card left the host driver (`away = true`) or came back (`false`). The reply carries
+    /// the assert run on return (`None` when leaving, or when nothing changed).
+    Away {
+        card: String,
+        away: bool,
+        reply: oneshot::Sender<Option<AssertOutcome>>,
     },
     /// Shutdown: every card back to serving (no card left low), then the thread ends.
     Shutdown {
@@ -115,6 +127,7 @@ fn run(
     let t0 = Instant::now();
     let mut ctl: Option<Controller> = None;
     let mut lowered: Vec<String> = Vec::new();
+    let mut away: BTreeSet<String> = BTreeSet::new();
     loop {
         let msg = rx.recv_timeout(Duration::from_secs(1));
         let now = t0.elapsed();
@@ -143,6 +156,9 @@ fn run(
                         out.extend(c.set_mode(&mut g, Mode::Off, now));
                     }
                     let mut c = Controller::new(cards, mode, now);
+                    for id in &away {
+                        c.mark_away(id);
+                    }
                     out.extend(c.start(&mut g, now));
                     ctl = Some(c);
                 }
@@ -207,6 +223,26 @@ fn run(
                     let r = match ctl.as_mut() {
                         Some(c) => {
                             let (o, e) = c.assert(&mut g, &card, reason, now);
+                            out.extend(e);
+                            o
+                        }
+                        None => None,
+                    };
+                    let _ = reply.send(r);
+                }
+                ClockMsg::Away {
+                    card,
+                    away: is_away,
+                    reply,
+                } => {
+                    if is_away {
+                        away.insert(card.clone());
+                    } else {
+                        away.remove(&card);
+                    }
+                    let r = match ctl.as_mut() {
+                        Some(c) => {
+                            let (o, e) = c.set_away(&mut g, &card, is_away, now);
                             out.extend(e);
                             o
                         }

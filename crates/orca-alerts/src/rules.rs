@@ -195,6 +195,13 @@ pub const BUILTINS: &[(&str, Severity, &str, i64, &str)] = &[
     ),
     ("nic_hot", Severity::Warning, "", 0, "10G NIC at {value}°C"),
     (
+        "gpu_stranded",
+        Severity::Critical,
+        "card",
+        0,
+        "GPU {card} stranded (neither on the host driver nor in a VM): {detail}",
+    ),
+    (
         "clock_mismatch",
         Severity::Warning,
         "card",
