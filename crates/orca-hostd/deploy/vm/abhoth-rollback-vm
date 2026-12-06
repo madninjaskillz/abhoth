@@ -154,6 +154,43 @@ restart_holders() { # the container ids that ran before the move
     done
 }
 
+# The VM's 1 GiB pages per host node (its numaN memory), reserved only while the VM needs
+# them: on the host the cards' engines need that memory (2 ninfer on the host do not fit
+# beside 128 GiB of reserved pages). Released when the VM stops for good, taken again
+# (compacting memory when it is fragmented) before it starts. A VM without `hugepages: 1024`
+# (dt-nvd since 2026-12-06: node 0 is too fragmented for 64 GiB of 1 GiB pages at runtime)
+# needs none: nothing is done.
+HP=/sys/devices/system/node/node%s/hugepages/hugepages-1048576kB/nr_hugepages
+hp_need() { # "NODE GIB" lines from the VM config (none without 1 GiB pages)
+    qm config "$VM" | grep -q '^hugepages: 1024' || return 0
+    qm config "$VM" | awk -F': ' '/^numa[0-9]+: /{ print $2 }' | tr ',' '\n' \
+        | awk -F= '$1 == "hostnodes" { n = $2 } $1 == "memory" { print n, $2 / 1024 }'
+}
+hp_release() {
+    qm status "$VM" | grep -q running && return 0
+    [ -n "$(hp_need)" ] || return 0
+    local n
+    for n in $(ls -d /sys/devices/system/node/node[0-9]* | sed 's/.*node//'); do
+        [ -w "$(printf "$HP" "$n")" ] && echo 0 >"$(printf "$HP" "$n")"
+    done
+    log "1 GiB pages released (VM $VM stopped)"
+}
+hp_reserve() {
+    local node gib i have short
+    while read -r node gib; do
+        for i in 1 2 3 4 5 6; do
+            echo "$gib" >"$(printf "$HP" "$node")" 2>/dev/null
+            have=$(cat "$(printf "$HP" "$node")")
+            [ "$have" -ge "$gib" ] && break
+            log "node $node: $have of $gib GiB pages; compacting memory (try $i)"
+            echo 1 >/proc/sys/vm/compact_memory; sleep 5
+        done
+        [ "$have" -ge "$gib" ] || short="$short node$node:$have/$gib"
+    done < <(hp_need)
+    [ -z "$short" ] || { log "1 GiB pages short:$short"; return 1; }
+    log "1 GiB pages reserved: $(hp_need | tr '\n' ' ')"
+}
+
 move() { # host|vm CARD...
     local to=$1; shift
     local list; list=$(echo "$*" | tr ' ' ',')
@@ -181,7 +218,7 @@ if [ "$MODE" = boot ]; then
             want="$want $c"
         fi
     done
-    [ -n "${want// /}" ] || exit 0
+    [ -n "${want// /}" ] || { hp_release; exit 0; }
     CARDS=$want
     MODE=vm
 fi
@@ -213,14 +250,21 @@ for c in $AFFECTED; do
     wait_engine "$c" off 900 || die "engine on card $c did not stop in 15 min (cards left offline)"
 done
 
+if [ "$MODE" = vm ] && ! hp_reserve; then
+    hp_release
+    for c in $AFFECTED; do set_card "$c" online; done
+    die "not enough 1 GiB pages for VM $VM (memory too fragmented): cards left on the host"
+fi
 before=$(docker ps -q)
 if ! move "$MODE" $CARDS; then
+    hp_release
     restart_holders "$before"
     log "move to $MODE failed; bringing the cards back online where they are"
     for c in $AFFECTED; do set_card "$c" online; done
     die "move to $MODE failed (see $LOG)"
 fi
 restart_holders "$before"
+hp_release
 # the router's next telemetry poll sees the cards where they are now
 sleep 20
 NOW=" $(vm_cards) "
