@@ -587,6 +587,11 @@ pub fn commands_for(c: &ControlConfig, server: &str) -> Result<Vec<Cmd>, String>
     for cmd in super::stage::commands_for(c, server) {
         add(cmd);
     }
+    // Where cards live (4.13): the VM's status, start and stop, and each card's move and pin
+    // (root, on the machine that runs the VM).
+    for cmd in super::residence::commands_for(c, server) {
+        add(cmd);
+    }
     if let Some(s) = c.servers.get(server) {
         for (name, text) in &s.templates {
             add(Cmd::shell(

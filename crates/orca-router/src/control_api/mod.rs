@@ -88,6 +88,36 @@ pub trait ControlBackend: Send + Sync {
     async fn switch(&self, server: &str, layout: &str, who: &str) -> ApiResult<Job>;
     async fn cancel_job(&self, id: &str, who: &str) -> ApiResult<Job>;
     async fn set_card(&self, card: &str, state: &str, reason: &str, who: &str) -> ApiResult<Job>;
+    /// Where a card lives (4.13): the setting, where it is, and where it can go.
+    async fn card_residence(&self, _card: &str) -> ApiResult<Value> {
+        Err(ApiError::new(501, "this backend does not move cards"))
+    }
+    /// Move a card (`to`: `host` or its VM's server). Without `confirm` nothing happens and
+    /// the answer is the plan (every card the move takes offline); with it, the job.
+    async fn set_card_residence(
+        &self,
+        _card: &str,
+        _to: &str,
+        _confirm: bool,
+        _reason: &str,
+        _who: &str,
+    ) -> ApiResult<Value> {
+        Err(ApiError::new(501, "this backend does not move cards"))
+    }
+    /// The VM behind a server (`[servers.X.vm]`): running, the cards in it, its lifecycle.
+    async fn vm_state(&self, _server: &str) -> ApiResult<Value> {
+        Err(ApiError::new(501, "this backend does not manage VMs"))
+    }
+    /// `start` or `stop` the VM; as with a move, without `confirm` the answer is the plan.
+    async fn vm_action(
+        &self,
+        _server: &str,
+        _action: &str,
+        _confirm: bool,
+        _who: &str,
+    ) -> ApiResult<Value> {
+        Err(ApiError::new(501, "this backend does not manage VMs"))
+    }
     async fn release_lease(&self, key: &str, who: &str) -> ApiResult<()>;
     async fn edit_route(&self, name: &str, edit: &RouteEdit, who: &str) -> ApiResult<RouteView>;
 
@@ -497,6 +527,31 @@ pub async fn handle(
             Ok(j) => json_resp(202, &serde_json::to_value(j).unwrap_or_default()),
             Err(e) => api_err(e),
         },
+        (Method::GET, ["cards", card, "residence"]) => match b.card_residence(card).await {
+            Ok(v) => ok(&v),
+            Err(e) => api_err(e),
+        },
+        (Method::POST, ["cards", card, "residence"]) => {
+            let confirm = body["confirm"].as_bool().unwrap_or(false);
+            match b
+                .set_card_residence(card, &s(&body, "to"), confirm, &s(&body, "reason"), &who)
+                .await
+            {
+                Ok(v) => json_resp(if confirm { 202 } else { 200 }, &v),
+                Err(e) => api_err(e),
+            }
+        }
+        (Method::GET, ["servers", server, "vm"]) => match b.vm_state(server).await {
+            Ok(v) => ok(&v),
+            Err(e) => api_err(e),
+        },
+        (Method::POST, ["servers", server, "vm", action @ ("start" | "stop")]) => {
+            let confirm = body["confirm"].as_bool().unwrap_or(false);
+            match b.vm_action(server, action, confirm, &who).await {
+                Ok(v) => json_resp(if confirm { 202 } else { 200 }, &v),
+                Err(e) => api_err(e),
+            }
+        }
         (Method::GET, ["audit"]) => {
             let limit = q(&qs, "limit")
                 .and_then(|l| l.parse().ok())

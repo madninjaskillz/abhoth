@@ -1285,6 +1285,106 @@ last used, in use; other files in the area as "not managed"), `POST /admin/api/s
 before a switch; audited). The Inference page shows the area under each server, with an evict
 button; the model page shows the `stage` setting.
 
+### 4.13 Where a card's engines run: host Docker or a VM (0.16.84)
+
+A card with a `satellite` can live in two places: on its host (engines in the host's Docker)
+or passed through to a VM (engines in the VM's Docker; the VM is the satellite server). Before
+0.16.84 the router only followed where the card was; the move was a script on the host
+(`abhoth-rollback-vm`) and a `residence-pin.<card>` file. Now it is a setting the router keeps
+and carries out.
+
+**Config.**
+
+```toml
+[servers.dt-nvd.vm]              # on the satellite server: the VM behind it
+id = 900                         # Proxmox VM id (backend = "proxmox", the only one)
+hostd = "/mnt/Apps/abhoth/bin/abhoth-hostd"   # on the machine that runs the VM
+apps = "/mnt/Apps"               # that machine's apps root (hostd state, the pin files)
+# host = "deepthought"           # the server whose machine runs it; default: the cards' server
+lifecycle = "manual"             # "manual" (default) | "auto"
+stop_after_seconds = 600         # auto: how long the VM stays up with no card living in it
+engine_stop_seconds = 300        # a move waits this long for each engine to stop
+engine_ready_seconds = 2400      # ... and this long for each engine to be ready afterwards
+
+[cards.A]
+satellite = { server = "dt-nvd", cpus = "0-23", keep_mems = "0" }
+residence = "host"               # optional: "host" or the satellite server's name
+```
+
+`residence` in the file is the starting value. A choice made at runtime (API, web UI) is kept
+in `router.db` (`card_residence`) and wins over the file, so it survives a router restart; the
+host keeps it across a reboot in `residence-pin.<card>` (below). With neither, the router does
+what it did before: it follows the card. Without `[servers.X.vm]` nothing changes at all.
+
+**Pins.** `<apps>/abhoth/state/residence-pin.<card>` (content `host`) remains the machine's own
+record: `abhoth-residence-boot.service` and `abhoth-rollback-vm` read it as before. Every move
+writes or removes it (`abhoth-hostd gpu-residence pin --cards A --to host|vm`), and the router
+reads the pins back every 60 s: a pin it did not write (one from before this setting, or one
+the watchdog's rollback made) sets the card's residence to `host` in `router.db`. So the live
+system migrates with no step by hand, and the router never undoes a rollback.
+
+**A move** (`POST /admin/api/cards/{card}/residence {"to": "host"|"<vm server>"}`). Proxmox
+changes a VM's passthrough devices only while it is stopped, so a move of one card restarts the
+VM and takes down every card in it. The request without `"confirm": true` changes nothing and
+answers the plan: `affected` (every card that goes offline), `interrupts` (those serving now),
+`restartsVm`, `stopsVmAfter`, and a `summary` in words. With `confirm` it answers 202 and a job
+(kind `residence`, steps in `GET /admin/api/jobs/{id}`), in the script's order:
+
+1. each affected card that is online is taken offline (its engine drains and stops);
+2. the router waits for each engine to be off (`engine_stop_seconds`);
+3. the host's `abhoth-hostd gpu-residence to-host|to-vm` runs as root (through hostctl): VM
+   stop, driver rebind, VM config, VM start with the cards that stay, wait for telemetry;
+4. the pin is written, the setting saved, telemetry polled again;
+5. the cards come back online and the router waits for their engines (`engine_ready_seconds`;
+   a slow one is reported in the job, it does not fail it).
+
+If step 3 fails, hostd has rolled the card back or forward to a consistent place; the router
+brings every card back to the state it had, keeps the old setting, and the job fails with the
+host's last lines.
+
+**A wedged card does not block its own rescue.** If an engine in the *running VM* will not
+stop (the offline change is refused, or the engine is still there after `engine_stop_seconds`),
+the move goes on: stopping the VM ends that engine, and the job's steps name the card as
+forced. An engine on the *host* that will not stop fails the move before anything moves (the
+driver cannot be unbound under a live process). After a successful move the moved card is
+brought online even if it was offline before: that is what it was moved for. The other
+affected cards return to the state they had.
+
+**The VM.** `GET /admin/api/servers/{server}/vm` (running, the cards in it, lifecycle, when
+auto will stop it); `POST …/vm/start` and `POST …/vm/stop` (same plan-then-`confirm` rule; a
+stop takes the cards in it offline first, marked `VM <id> stopped`, and the next start brings
+back exactly those). On the host these are `abhoth-hostd vm status|start|stop --vm N`; a stop
+moves no card: they stay assigned to the VM.
+
+**Lifecycle.** `manual` (default): the VM starts and stops only when asked; an upgrade changes
+no behaviour. `auto`: every 60 s, when no switch, move or start/stop is running,
+
+- the VM is started when it is stopped and a card that lives in it is online (retried at most
+  every 15 minutes);
+- the VM is stopped when no card lives in it and that has been so for `stop_after_seconds`.
+
+"Lives in it" means the card is in the VM's config. Idle engines, an empty layout or offline
+cards never stop it, and auto never moves a card.
+
+**The watchdog.** Stopping a VM on purpose looks like a lost VM to `abhoth-hostd vm-watchdog`
+(no telemetry for `lost_s`, then L2: rollback of every card to the host). So `to-host`,
+`to-vm`, `vm start` and `vm stop` write `<state>/vm-quiet.json`; while it holds, missing
+telemetry is not counted (a hot card is still handled). A move's quiet ends with the move; a
+stop's lasts until the next start. `abhoth-hostd vm-watchdog quiet --seconds N --reason …` and
+`… resume` do the same by hand for guest maintenance. The watchdog watches only cards that are
+in the VM, so a card the setting puts on the host is not reported as stranded. Its automatic
+rollback is unchanged, and it leaves host pins that the router adopts.
+
+**Hostctl.** The router container has no root. The commands above are fixed texts in the
+host's allowlist (`abhoth router hostctl export`): per VM `vm status|start|stop`, per card
+`gpu-residence to-host`, `to-vm --stop-holders --restart-vm` and `pin --to host|vm`. Adding
+`[servers.X.vm]` therefore needs the allowlist exported, reviewed and installed again; until
+then the calls fail with hostctl's "not in the allowlist" and nothing is moved.
+
+**Web UI.** Inference page: each card's menu has "Move to host Docker…" / "Move to VM ……", a
+line under the cards says where each runs, and each VM has a row with its state, cards,
+lifecycle and Start/Stop. Every action opens the plan first and names the cards it interrupts.
+
 ## 5. Engine lifecycle and layout switches
 
 ### 5.1 The state machine

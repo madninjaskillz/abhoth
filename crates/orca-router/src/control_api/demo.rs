@@ -172,6 +172,7 @@ fn card(id: &str, label: &str, engine: Option<EngineView>, t: Telemetry, lanes: 
         ram_gib: None,
         cores: None,
         drift: None,
+        residence: None,
     }
 }
 
@@ -264,6 +265,7 @@ impl DemoControl {
                 drift: false,
                 hostctl_ok: true,
                 cards: vec![a, b, c],
+                vm: None,
             }],
             guards: vec![
                 GuardView {

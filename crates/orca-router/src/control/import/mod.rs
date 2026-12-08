@@ -404,6 +404,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                 on_demand: true,
                 engines: None,
                 satellite: None,
+                residence: None,
             },
         );
     }
@@ -450,6 +451,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                     on_demand: false,
                     engines: None,
                     satellite: None,
+                    residence: None,
                 },
             );
             rep.add(

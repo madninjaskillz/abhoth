@@ -234,6 +234,71 @@ fn secret_ref(c: &ControlConfig, path: &str, r: &str, v: &mut Vec<Issue>) {
 
 fn servers(c: &ControlConfig, v: &mut Vec<Issue>) {
     for (id, s) in &c.servers {
+        if let Some(vm) = &s.vm {
+            let p = format!("servers.{}.vm", key(id));
+            let abs = |x: &str| x.starts_with('/') && !x.split('/').any(|y| y == "..");
+            if !c
+                .cards
+                .values()
+                .any(|x| x.satellite.as_ref().is_some_and(|sat| sat.server == *id))
+            {
+                v.push(Issue::err(
+                    p.clone(),
+                    "no card has this server as its satellite: there is nothing to move into this VM",
+                ));
+            }
+            if vm.id == 0 {
+                v.push(Issue::err(format!("{p}.id"), "the Proxmox VM id"));
+            }
+            if !abs(&vm.hostd) {
+                v.push(Issue::err(
+                    format!("{p}.hostd"),
+                    "the absolute path of abhoth-hostd on the machine that runs the VM",
+                ));
+            }
+            if !abs(&vm.apps) {
+                v.push(Issue::err(
+                    format!("{p}.apps"),
+                    "the absolute path of hostd's --apps folder",
+                ));
+            }
+            match &vm.host {
+                Some(h) if h == id => v.push(Issue::err(
+                    format!("{p}.host"),
+                    "the machine that runs the VM, not the VM itself",
+                )),
+                Some(h) if !c.servers.contains_key(h) => {
+                    v.push(Issue::err(format!("{p}.host"), format!("no server `{h}`")))
+                }
+                _ => {}
+            }
+            let homes: std::collections::BTreeSet<&str> = c
+                .cards
+                .values()
+                .filter(|x| x.satellite.as_ref().is_some_and(|sat| sat.server == *id))
+                .map(|x| x.server.as_str())
+                .collect();
+            if vm.host.is_none() && homes.len() > 1 {
+                v.push(Issue::err(
+                    format!("{p}.host"),
+                    "cards of several servers use this VM: name the server that runs it",
+                ));
+            }
+            if let Some(h) = &vm.host
+                && homes.iter().any(|x| x != h)
+            {
+                v.push(Issue::err(
+                    format!("{p}.host"),
+                    format!("a card of another server has this VM as its satellite; they must all be on `{h}`"),
+                ));
+            }
+            if vm.lifecycle == super::schema::VmLifecycle::Auto && vm.stop_after_seconds < 60 {
+                v.push(Issue::warn(
+                    format!("{p}.stop_after_seconds"),
+                    "under a minute: a card that is moved straight back finds the VM stopping",
+                ));
+            }
+        }
         if let Some(md) = &s.model_dir
             && (!(md.starts_with('/') || md.as_bytes().get(1) == Some(&b':'))
                 || md.split(['/', '\\']).any(|x| x == ".."))
@@ -549,6 +614,23 @@ fn cards(c: &ControlConfig, v: &mut Vec<Issue>) {
                     "the satellite must be another server than the card's",
                 )),
                 Some(_) => {}
+            }
+        }
+        if let Some(r) = &card.residence {
+            let sat = card.satellite.as_ref().map(|s| s.server.as_str());
+            if r != super::residence::HOST && *r != card.server && Some(r.as_str()) != sat {
+                v.push(Issue::err(
+                    format!("{p}.residence"),
+                    match sat {
+                        Some(s) => format!("\"host\" or the card's satellite \"{s}\""),
+                        None => "\"host\" (the card has no satellite to live in)".to_string(),
+                    },
+                ));
+            } else if Some(r.as_str()) == sat && c.servers.get(r).is_some_and(|s| s.vm.is_none()) {
+                v.push(Issue::err(
+                    format!("{p}.residence"),
+                    format!("server `{r}` has no [servers.{r}.vm] table: the router cannot move a card into it"),
+                ));
             }
         }
         if let Some(other) = uuids.insert(card.gpu_uuid.to_ascii_lowercase(), id) {

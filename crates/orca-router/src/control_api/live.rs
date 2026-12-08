@@ -32,6 +32,31 @@ pub trait Actions: Send + Sync {
     async fn switch(&self, server: &str, layout: &str, who: &str) -> ApiResult<Job>;
     async fn cancel_job(&self, id: &str, who: &str) -> ApiResult<Job>;
     async fn set_card(&self, card: &str, state: &str, reason: &str, who: &str) -> ApiResult<Job>;
+    async fn card_residence(&self, _card: &str) -> ApiResult<serde_json::Value> {
+        Err(not_built())
+    }
+    async fn set_card_residence(
+        &self,
+        _card: &str,
+        _to: &str,
+        _confirm: bool,
+        _reason: &str,
+        _who: &str,
+    ) -> ApiResult<serde_json::Value> {
+        Err(not_built())
+    }
+    async fn vm_state(&self, _server: &str) -> ApiResult<serde_json::Value> {
+        Err(not_built())
+    }
+    async fn vm_action(
+        &self,
+        _server: &str,
+        _action: &str,
+        _confirm: bool,
+        _who: &str,
+    ) -> ApiResult<serde_json::Value> {
+        Err(not_built())
+    }
     async fn release_lease(&self, key: &str, who: &str) -> ApiResult<()>;
     /// A reload (a hand edit or a save) loaded a valid config: the orchestrator, the host and
     /// its satellites use it from now on (4.9). Nothing is restarted.
@@ -373,6 +398,7 @@ impl ControlBackend for ConfigBackend {
                         ram_gib: card.ram_gib,
                         cores: card.cores,
                         drift: None,
+                        residence: None,
                     }
                 })
                 .collect();
@@ -389,6 +415,7 @@ impl ControlBackend for ConfigBackend {
                 drift: false,
                 hostctl_ok: true,
                 cards,
+                vm: None,
             });
             for (lid, l) in &c.layouts {
                 if l.hidden {
@@ -723,6 +750,47 @@ impl ControlBackend for ConfigBackend {
     async fn set_card(&self, card: &str, state: &str, reason: &str, who: &str) -> ApiResult<Job> {
         match &self.actions {
             Some(a) => a.set_card(card, state, reason, who).await,
+            None => Err(not_built()),
+        }
+    }
+
+    async fn card_residence(&self, card: &str) -> ApiResult<serde_json::Value> {
+        match &self.actions {
+            Some(a) => a.card_residence(card).await,
+            None => Err(not_built()),
+        }
+    }
+
+    async fn set_card_residence(
+        &self,
+        card: &str,
+        to: &str,
+        confirm: bool,
+        reason: &str,
+        who: &str,
+    ) -> ApiResult<serde_json::Value> {
+        match &self.actions {
+            Some(a) => a.set_card_residence(card, to, confirm, reason, who).await,
+            None => Err(not_built()),
+        }
+    }
+
+    async fn vm_state(&self, server: &str) -> ApiResult<serde_json::Value> {
+        match &self.actions {
+            Some(a) => a.vm_state(server).await,
+            None => Err(not_built()),
+        }
+    }
+
+    async fn vm_action(
+        &self,
+        server: &str,
+        action: &str,
+        confirm: bool,
+        who: &str,
+    ) -> ApiResult<serde_json::Value> {
+        match &self.actions {
+            Some(a) => a.vm_action(server, action, confirm, who).await,
             None => Err(not_built()),
         }
     }

@@ -337,10 +337,93 @@ pub struct Server {
     /// marked `stage` (keep in RAM) before it starts their engine. Older routers refuse it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ram_stage: Option<RamStage>,
+    /// This server is a VM the router may start, stop and move cards into (ROUTER-CONFIG.md
+    /// 4.13). Only on a server that is some card's `satellite`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<VmHost>,
     /// `bridge:<id>` for a server a bridge describes (the overlay sets it; never read from or
     /// written to `router.toml`).
     #[serde(skip)]
     pub origin: Option<String>,
+}
+
+/// `[servers.X.vm]`: the VM behind a satellite server and how the router manages it
+/// (ROUTER-CONFIG.md 4.13). The privileged steps are `abhoth-hostd`'s (`vm status|start|stop`,
+/// `gpu-residence to-vm|to-host|pin`), run as root on the machine that holds the VM through
+/// that server's hostctl allowlist.
+///
+/// ```toml
+/// [servers.dt-nvd.vm]
+/// id = 900
+/// hostd = "/mnt/Apps/abhoth/bin/abhoth-hostd"
+/// apps = "/mnt/Apps"
+/// lifecycle = "auto"
+/// stop_after_seconds = 600
+/// ```
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VmHost {
+    /// How the VM is run. `proxmox` (the default) is the only backend.
+    #[serde(default)]
+    pub backend: VmBackend,
+    /// The Proxmox VM id.
+    pub id: u32,
+    /// The server (a `[servers.*]` entry) whose machine runs the VM. Unset: the server of the
+    /// cards that have this server as their satellite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The `abhoth-hostd` program on that machine.
+    pub hostd: String,
+    /// Its `--apps` folder (the pool root holding `abhoth/etc` and `abhoth/state`).
+    pub apps: String,
+    /// `manual` (the default): the VM starts and stops only when asked. `auto`: the router
+    /// starts it when a card that lives in it needs it and stops it once no card lives in it.
+    #[serde(default)]
+    pub lifecycle: VmLifecycle,
+    /// `auto`: how long the VM stays up with no card in it before it is stopped.
+    #[serde(default = "d_vm_stop_after")]
+    pub stop_after_seconds: u64,
+    /// How long a move waits for the affected cards' engines to stop before it goes on (a
+    /// wedged engine in the VM ends with the VM; one on the host fails the move).
+    #[serde(default = "d_vm_engine_stop")]
+    pub engine_stop_seconds: u64,
+    /// How long a move waits for each card's engine to be ready again afterwards.
+    #[serde(default = "d_vm_engine_ready")]
+    pub engine_ready_seconds: u64,
+}
+
+fn d_vm_stop_after() -> u64 {
+    600
+}
+fn d_vm_engine_stop() -> u64 {
+    300
+}
+fn d_vm_engine_ready() -> u64 {
+    2400
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VmBackend {
+    #[default]
+    Proxmox,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VmLifecycle {
+    #[default]
+    Manual,
+    Auto,
+}
+
+impl VmLifecycle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VmLifecycle::Manual => "manual",
+            VmLifecycle::Auto => "auto",
+        }
+    }
 }
 
 /// `[servers.X.ram_stage]`: where files kept in RAM go (ROUTER-CONFIG.md 4.12).
@@ -493,10 +576,17 @@ pub struct Card {
     /// A VM on the same machine the card can be passed through to (VM engine hosts, phase
     /// 1b). The card stays on `server` for layouts and switches; while it is **observed** in
     /// the VM (its UUID is not in `server`'s nvidia-smi), its engine commands, hooks and
-    /// telemetry go to the satellite server instead. Moving the card is not the router's job
-    /// (`abhoth-hostd gpu-residence`).
+    /// telemetry go to the satellite server instead. The router moves the card when the
+    /// satellite server has a `[servers.X.vm]` table (see [`Card::residence`]); without one,
+    /// moving it stays a person's job (`abhoth-hostd gpu-residence`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub satellite: Option<Satellite>,
+    /// Where the card lives (ROUTER-CONFIG.md 4.13): `"host"` (its own server's driver and
+    /// Docker) or the name of its satellite server (the VM). This is the default; a choice
+    /// made at runtime (the admin API, the Inference page) is kept in `router.db` and wins.
+    /// Unset: the router follows where the card is and never states a preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residence: Option<String>,
 }
 
 /// Where a card goes when it is passed through to a VM (see [`Card::satellite`]).

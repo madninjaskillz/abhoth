@@ -671,3 +671,65 @@ mod sets {
         assert!(f.hostpci.is_empty(), "a later qm start cannot take them");
     }
 }
+
+// ── the VM itself: status, a stop and a start someone asked for ─────────────────────────────
+
+#[test]
+fn vm_status_names_the_cards_its_config_holds() {
+    let mut f = Fake::in_vm();
+    f.hostpci
+        .push(("hostpci1".into(), "0000:44:00.0,pcie=1".into()));
+    let s = vm_status(&mut f, "900", &[card()]).unwrap();
+    assert!(s.running);
+    assert_eq!(s.cards, vec!["B"]);
+    assert_eq!(s.other, vec!["0000:44:00.0"]);
+    let mut f = Fake::on_host();
+    let s = vm_status(&mut f, "900", &[card()]).unwrap();
+    assert!(!s.running && s.cards.is_empty());
+}
+
+#[test]
+fn a_requested_stop_leaves_the_cards_in_the_vm() {
+    let mut f = Fake::in_vm();
+    let r = vm_stop(&mut f, "900").unwrap();
+    assert!(!r.already && !f.vm);
+    assert_eq!(f.driver.as_deref(), Some(VFIO), "the card is not moved");
+    assert_eq!(f.hostpci.len(), 1, "nor taken out of the config");
+    assert!(f.told.is_empty(), "no card.back, no stranding");
+    assert!(vm_stop(&mut f, "900").unwrap().already);
+}
+
+/// A wedged guest ignores the shutdown: the stop still ends (qm stop).
+#[test]
+fn a_requested_stop_of_a_wedged_vm_is_forced() {
+    let mut f = Fake::in_vm();
+    f.shutdown_ignored = true;
+    vm_stop(&mut f, "900").unwrap();
+    assert!(!f.vm);
+    assert!(f.ran.iter().any(|c| c == "qm stop 900"), "{:?}", f.ran);
+}
+
+#[test]
+fn a_requested_start_waits_for_the_cards_and_moves_nothing_on_failure() {
+    let mut f = Fake::in_vm();
+    f.vm = false;
+    let r = vm_start(&mut f, "900", &[card()]).unwrap();
+    assert!(f.vm && !r.already);
+    assert!(vm_start(&mut f, "900", &[card()]).unwrap().already);
+    // no telemetry: an error, but the card stays in the VM (not a rollback)
+    let mut f = Fake::in_vm();
+    f.vm = false;
+    f.tele_ok = false;
+    let e = vm_start(&mut f, "900", &[card()]).unwrap_err();
+    assert!(e.contains("telemetry is missing"), "{e}");
+    assert!(f.vm, "left running for a person to look at");
+    assert_eq!(f.driver.as_deref(), Some(VFIO));
+    assert_eq!(f.hostpci.len(), 1);
+    assert!(!f.stranded());
+    // a card in the config but on the host driver: refused before anything starts
+    let mut f = Fake::on_host();
+    f.hostpci = vec![("hostpci0".into(), "0000:01:00.0,pcie=1".into())];
+    let e = vm_start(&mut f, "900", &[card()]).unwrap_err();
+    assert!(e.contains("not vfio-pci"), "{e}");
+    assert!(!f.vm && !f.ran.iter().any(|c| c.starts_with("qm start")));
+}

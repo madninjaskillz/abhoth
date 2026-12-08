@@ -381,6 +381,27 @@ impl ExecHost {
         Ok(out)
     }
 
+    /// A residence command (4.13) on this server, as root: its stdout, or what it printed
+    /// and why it failed. These run for minutes (a VM start pins all its RAM first).
+    pub async fn run_residence(&self, cmd: &Cmd) -> Result<String, String> {
+        match self
+            .exec
+            .run(cmd.request(&self.server), &Cancel::new())
+            .await
+        {
+            Ok(o) if o.ok() => Ok(o.stdout),
+            Ok(o) => Err(self.scrubber.scrub(&format!(
+                "{}
+{}
+{}",
+                o.summary(),
+                o.stdout.trim_end(),
+                o.stderr.trim_end()
+            ))),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     async fn builtin(
         &self,
         name: &str,
@@ -475,6 +496,11 @@ impl ExecHost {
             return Ok(s);
         }
         self.poll_now().await
+    }
+
+    /// A poll now, whatever the cache holds (after a card moved between the host and its VM).
+    pub async fn repoll(&self) -> HostResult<()> {
+        self.poll_now().await.map(|_| ())
     }
 
     /// One poll of this server, plus each satellite that holds one of its cards now (those

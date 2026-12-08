@@ -8,7 +8,7 @@ import { ConfirmDialog, Dialog, DialogContent, DialogDescription, DialogTitle } 
 import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
 import { cn } from "@/lib/utils";
 import { RouterApiError, keyRequestApi, routerApi, serviceKeyApi, useLiveState, type KeyRequest, type ServiceKey } from "./routerApi";
-import { accessLabel, ago, coldLabel, type Job, type LayoutView, type Plan, type RouteEdit, type RouteView } from "./routerModel";
+import { accessLabel, ago, coldLabel, placeLabel, type Job, type LayoutView, type Plan, type RouteEdit, type RouteView } from "./routerModel";
 import { GatewayForms } from "./forms/GatewayForms";
 import { RouterSignIn } from "./RouterSignIn";
 import { RouterSetupForms } from "./forms/SetupForms";
@@ -16,6 +16,7 @@ import { InventoryForms } from "./forms/InventoryForms";
 import { EngineStore } from "./forms/EngineStore";
 import { CardTile, GuardChips, JobStateBadge, JobSteps, LayoutList, PlanView, SwitchProgress } from "./widgets";
 import { RamStagePanel } from "./RamStagePanel";
+import { ResidenceDialog, ResidenceLine, VmBar, residenceTargets, type ResidenceAsk } from "./ResidencePanel";
 
 const ConfigEditor = lazy(() => import("./ConfigEditor"));
 
@@ -47,6 +48,7 @@ export function RouterOverviewPane() {
   const [planFor, setPlanFor] = useState<LayoutView | null>(null);
   const [cardAct, setCardAct] = useState<{ card: string; action: "offline" | "online" } | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
+  const [resAsk, setResAsk] = useState<ResidenceAsk | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [, tick] = useState(0);
   useEffect(() => {
@@ -104,10 +106,15 @@ export function RouterOverviewPane() {
                     <div className="relative">
                       <Button size="icon-sm" variant="ghost" aria-label={`Card ${c.id} actions`} onClick={() => setMenu(menu === c.id ? null : c.id)}><MoreHorizontal /></Button>
                       {menu === c.id && (
-                        <div className="absolute right-0 top-full z-20 mt-1 w-40 rounded-md border bg-panel p-1 text-xs shadow-lg" role="menu">
+                        <div className="absolute right-0 top-full z-20 mt-1 w-48 rounded-md border bg-panel p-1 text-xs shadow-lg" role="menu">
                           <button role="menuitem" className="w-full rounded px-2 py-1.5 text-left hover:bg-accent" onClick={() => { setMenu(null); setCardAct({ card: c.id, action: c.adminState === "offline" ? "online" : "offline" }); }}>
                             {c.adminState === "offline" ? "Bring online" : "Take offline"}
                           </button>
+                          {residenceTargets(c).map((to) => (
+                            <button key={to} role="menuitem" className="w-full rounded px-2 py-1.5 text-left hover:bg-accent" data-testid="card-move" onClick={() => { setMenu(null); setResAsk({ kind: "move", card: c.id, to }); }}>
+                              Move to {placeLabel(to)}…
+                            </button>
+                          ))}
                         </div>
                       )}
                     </div>
@@ -115,6 +122,12 @@ export function RouterOverviewPane() {
                 />
               ))}
             </div>
+            {srv.cards.some((c) => c.residence) && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1">
+                {srv.cards.filter((c) => c.residence).map((c) => <span key={c.id} className="text-[11px]"><span className="font-semibold">{c.id}</span> <ResidenceLine card={c} /></span>)}
+              </div>
+            )}
+            <VmBar server={srv} all={state.servers} busy={!!state.job} onAsk={setResAsk} />
             <RamStagePanel server={srv.id} busy={!!state.job} />
             <h4 className="pt-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Layouts</h4>
             <LayoutList layouts={state.layouts.filter((l) => l.server === srv.id)} onPick={setPlanFor} disabled={!!state.job} />
@@ -122,6 +135,7 @@ export function RouterOverviewPane() {
         ))}
       </div>
       {planFor && <PlanDialog layout={planFor} onClose={() => setPlanFor(null)} />}
+      {resAsk && <ResidenceDialog ask={resAsk} onClose={() => setResAsk(null)} />}
       <ConfirmDialog
         open={!!cardAct}
         title={cardAct?.action === "offline" ? `Take card ${cardAct?.card} offline?` : `Bring card ${cardAct?.card} online?`}
