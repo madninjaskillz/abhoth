@@ -43,6 +43,16 @@ pub struct RouterConfig {
     /// The Claude engine's virtual card (crate::claude); off by default.
     #[serde(default, skip_serializing_if = "claude_off")]
     pub claude: crate::claude::ClaudeConfig,
+    /// A model name is only answered by its own model (`[router] strict_models`): a name the
+    /// router does not offer is refused (404, naming `auto`) instead of going to the first
+    /// live model, and a known model that runs nowhere and cannot be loaded is a 503. `auto`
+    /// and a request without a model still get the router's pick.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict_models: bool,
+    /// Every route name of `router.toml` (set by the control plane): what tells a model that
+    /// is known but not loaded from a name nobody offers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_names: Vec<String>,
 }
 
 fn claude_off(c: &crate::claude::ClaudeConfig) -> bool {
@@ -366,6 +376,13 @@ pub struct OnDemandConfig {
     pub max_switches_per_principal_per_hour: u32,
     /// Cards an on-demand switch never picks (dense-pi's card, a card on `on_demand = false`).
     pub exclude_cards: Vec<String>,
+    /// On-demand loading is turned off (`[on_demand] enabled = false`): a model that is not
+    /// live is refused, never loaded. Live models are served as usual.
+    pub load_off: bool,
+    /// What a request for a model that is not loaded gets when no card can switch now:
+    /// `"fail"` (a 503 `model_busy` at once, unless the request opts in to waiting with the
+    /// `x-abhoth-wait` header) or `"wait"` (queue up to `queue_seconds`, as before 0.16.85).
+    pub when_busy: String,
     /// The 06:45-07:30 UK quiet window (no on-demand switches, no return to the home layout,
     /// no canary). Always on in a real router: not read from or written to router.json. Tests
     /// that are not about the window turn it off, so they pass at any time of day (CI runs at
@@ -414,6 +431,8 @@ impl Default for OnDemandConfig {
             max_switches_per_hour: 4,
             max_switches_per_principal_per_hour: 2,
             exclude_cards: Vec::new(),
+            load_off: false,
+            when_busy: "wait".into(),
             quiet_window: true,
         }
     }

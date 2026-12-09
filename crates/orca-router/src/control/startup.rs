@@ -356,6 +356,8 @@ fn split_engine(c: &ControlConfig, s: &CardSpec) -> CardSpec {
 pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterConfig) {
     // Cloud providers are cards of their own (D156), whatever runs on the GPUs.
     super::cloud::expand(c, rc);
+    rc.strict_models = c.router.strict_models;
+    rc.route_names = c.routes.keys().cloned().collect();
     let od = &mut rc.on_demand;
     wiring::apply_on_demand(c, server, od);
     let models = on_demand_models(c);
@@ -453,6 +455,10 @@ pub fn overlay(c: &ControlConfig, server: &str, run: &Running, rc: &mut RouterCo
     // rules). Without one, `qwen4-35b-a3b` (a reject-when-cold route) was "not offered here"
     // and went to `auto`, which picked the file's ninfer live-pool name for the same cards.
     let fresh = running_route_deployments(c, run, rc);
+    // An on-demand name that runs now is served like any other route (the profile's window,
+    // sampling and effort rules; listed as live): its relay entry is for when it runs nowhere.
+    rc.deployments
+        .retain(|d| !(d.relay && fresh.iter().any(|f| f.name == d.name)));
     rc.deployments.extend(fresh);
     // Card names follow LiteLLM's: every alias goes to the cards that serve now.
     let serving: Vec<String> = rc
@@ -553,7 +559,7 @@ fn running_route_deployments(
 ) -> Vec<Deployment> {
     let mut out: Vec<Deployment> = Vec::new();
     for (name, r) in &c.routes {
-        if rc.deployments.iter().any(|d| &d.name == name) {
+        if rc.deployments.iter().any(|d| &d.name == name && !d.relay) {
             continue;
         }
         let targets = r
@@ -1700,6 +1706,15 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         drift: Arc::new(Mutex::new(Vec::new())),
         res: Arc::default(),
     });
+    // No on-demand switch while a card moves or its VM starts or stops.
+    {
+        let res = actions.res.clone();
+        st.ext
+            .ondemand
+            .hold
+            .set(Arc::new(move || res.holding()))
+            .ok();
+    }
     // Where cards live (4.13): the VMs' status and pins, and `lifecycle = "auto"`.
     {
         let a = actions.clone();
@@ -2191,6 +2206,69 @@ mod tests {
             .collect();
         assert_eq!(n.len(), 1);
         assert_eq!(n[0].cards, ["B"]);
+    }
+
+    #[test]
+    fn an_on_demand_name_that_runs_is_a_deployment_of_its_own_and_strict_names_are_copied() {
+        // 0.16.85: an on-demand route is the relay's name only while its model runs nowhere;
+        // once a card runs it, the name is served like any other (window, effort rules, live).
+        let mut c = crate::control::validate::tests::sample();
+        let server = c.servers.keys().next().unwrap().clone();
+        c.router.strict_models = true;
+        let model = c.routes["small-model"]
+            .targets
+            .iter()
+            .find_map(|t| t.model.clone())
+            .unwrap();
+        let mut rc = RouterConfig::default();
+        for (card, port) in [("A", 8094), ("B", 8096)] {
+            rc.upstreams.insert(
+                card.into(),
+                serde_json::from_value(serde_json::json!({
+                    "url": format!("http://h:{port}"), "engine": "ninfer", "lanes": 4,
+                    "servedId": "x"
+                }))
+                .unwrap(),
+            );
+        }
+        let pick = on_demand_models(&c)["small-model"].clone();
+        let mut spec = Spec::new();
+        spec.insert("A".into(), CardSpec::new("ninfer", "4lane", "dense", 4));
+        spec.insert(
+            "B".into(),
+            CardSpec::new(&pick.engine, &pick.engine_profile, &model, 2),
+        );
+        let mut run = Running {
+            layout: Some("L".into()),
+            spec,
+            ready: vec!["A".into()],
+            known: true,
+        };
+        // B is not ready yet: still the relay's name
+        let mut rc1 = rc.clone();
+        overlay(&c, &server, &run, &mut rc1);
+        assert!(rc1.strict_models);
+        assert!(rc1.route_names.iter().any(|n| n == "small-model"));
+        let n: Vec<_> = rc1
+            .deployments
+            .iter()
+            .filter(|d| d.name == "small-model")
+            .collect();
+        assert_eq!(n.len(), 1);
+        assert!(n[0].relay);
+        // B serves it: one deployment, on B, not the relay's
+        run.ready.push("B".into());
+        let mut rc2 = rc.clone();
+        overlay(&c, &server, &run, &mut rc2);
+        let n: Vec<_> = rc2
+            .deployments
+            .iter()
+            .filter(|d| d.name == "small-model")
+            .collect();
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(!n[0].relay);
+        assert_eq!(n[0].cards, ["B"]);
+        assert_eq!(n[0].served_id, rc2.upstreams["B"].served_id);
     }
 
     #[test]

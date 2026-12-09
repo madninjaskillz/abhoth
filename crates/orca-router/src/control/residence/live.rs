@@ -40,6 +40,20 @@ pub struct State {
     moving: Mutex<Option<String>>,
 }
 
+impl State {
+    /// Why no engine switch may start now: a card move or a VM start/stop is running (the
+    /// on-demand loader asks before it takes a card). `None`: nothing is.
+    pub fn holding(&self) -> Option<String> {
+        if self.busy.try_lock().is_ok() {
+            return None;
+        }
+        Some(match lock(&self.moving).as_deref() {
+            Some(card) => format!("card {card} is being moved"),
+            None => "a VM start or stop".to_string(),
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Seen {
     status: Result<VmStatus, String>,

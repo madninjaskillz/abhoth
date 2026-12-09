@@ -6,6 +6,7 @@ pub mod context_overflow;
 pub mod context_window_detector;
 pub mod demo;
 pub mod max_tokens_negotiator;
+pub mod model_busy;
 pub mod ollama;
 pub mod openai;
 pub mod reconnect;
