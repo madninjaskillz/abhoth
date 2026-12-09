@@ -573,6 +573,9 @@ impl Tool for AskUserTool {
         })
     }
 
+    /// `questions` is not listed as required: the session refuses a call that lacks a
+    /// required argument before the tool runs, and the older {question, options} form must
+    /// still get through. The tool reports a missing `questions` itself.
     fn parameter_schema(&self) -> Value {
         schema(
             r#"{
@@ -618,8 +621,7 @@ impl Tool for AskUserTool {
                     "required": ["question", "options"]
                 }
             }
-        },
-        "required": ["questions"]
+        }
     }"#,
         )
     }
@@ -628,6 +630,9 @@ impl Tool for AskUserTool {
         // The older form, {question, options: [strings]}, still works (bridge engines and
         // saved sessions send it); its answer is the bare choice.
         let legacy = args.get("questions").is_none();
+        if legacy && args.get("question").is_none() && args.get("options").is_none() {
+            return ToolResult::error("Missing required argument: questions");
+        }
         let questions = if legacy {
             let question = match required_str(args, "question") {
                 Ok(q) => q,

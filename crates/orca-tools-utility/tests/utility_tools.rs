@@ -395,7 +395,12 @@ async fn ask_user_questions_fall_back_to_one_prompt_each() {
 #[test]
 fn ask_user_schema_offers_questions_with_labelled_options() {
     let schema = AskUserTool::new(None).parameter_schema();
-    assert_eq!(schema["required"], json!(["questions"]));
+    // Not "required": the session would refuse the older {question, options} form.
+    assert!(schema.get("required").is_none());
+    let r = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run(&AskUserTool::new(None), json!({})));
+    assert_eq!(r.content, "Missing required argument: questions");
     let q = &schema["properties"]["questions"]["items"]["properties"];
     for key in ["question", "header", "options", "multiSelect"] {
         assert!(q.get(key).is_some(), "{key}");
