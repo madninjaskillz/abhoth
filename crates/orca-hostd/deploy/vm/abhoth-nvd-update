@@ -11,6 +11,10 @@
 #     requirement is the build itself: when the new driver does not build for the pinned kernel,
 #     newer Debian kernels (the apt candidate, then installed ones) are tried, and the first that
 #     builds becomes the new pin, switched together with the driver. Otherwise the kernel stays.
+#   * No run takes the last serving card away: before anything is built, and again before the
+#     cards go offline, a card outside the VM (host Docker, another server) must be online and
+#     ready in the router. If none is, the run is skipped with an alert and tried again the next
+#     day (the commit is not marked failed). --allow-outage goes on anyway, for a run by hand.
 #   * Only then the outage: the VM's cards go offline in the router, the VM watchdog is told
 #     (hostd vm-watchdog quiet; the router has no call for that alone), ./install.sh runs in the
 #     guest as upstream wrote it, the VM restarts through the router (POST .../vm/stop, start),
@@ -32,15 +36,20 @@
 #   abhoth-nvd-update --retry-failed  try again a commit that failed before (default: skipped
 #                                     until upstream moves, so a bad commit is not a daily outage)
 #   abhoth-nvd-update --reinstall     go through the whole run although nothing is new
+#   abhoth-nvd-update --allow-outage  update although no card outside the VM is serving (all
+#                                     LLM traffic stops for the length of the install)
 #   abhoth-nvd-update --inject-fault verify
 #                                     TEST: the verification after the install is made to fail,
 #                                     so the automatic rollback runs for real
 #   options: --vm 900 --server dt-nvd --guest root@10.77.0.11 --keep 3
+#   TEST: ABHOTH_NVD_TEST_NO_OTHER_CARD=1 in the environment makes the check above find no card
+#   outside the VM, so the skip can be tried without taking a card offline (=late: only the
+#   second check, after the build).
 #
 # Log: $ABHOTH/log/nvd-update.log (build and install logs: guest /var/log/abhoth-nvd/).
 # State: $ABHOTH/state/nvd-update/ (failed = the commit that failed last, last = last result).
 # Disable: systemctl disable --now abhoth-nvd-update.timer
-# Exit 0 = up to date or updated; 1 = failed (nothing changed, or rolled back); 2 = usage.
+# Exit 0 = up to date or updated; 1 = failed or skipped (nothing changed, or rolled back); 2 = usage.
 set -uo pipefail
 
 VM=900
@@ -64,19 +73,20 @@ HA_SERVICE=${ABHOTH_HA_SERVICE:-mobile_app_honor_magic_v5}
 NVIDIA_VERSION=580.178.04
 QUIET_SECONDS=7200
 
-DRY=0 SETUP=0 RETRY=0 REINSTALL=0 FAULT=
+DRY=0 SETUP=0 RETRY=0 REINSTALL=0 ALLOW_OUTAGE=0 FAULT=
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run) DRY=1 ;;
         --setup) SETUP=1 ;;
         --retry-failed) RETRY=1 ;;
         --reinstall) REINSTALL=1 ;;
+        --allow-outage) ALLOW_OUTAGE=1 ;;
         --inject-fault) FAULT=$2; shift ;;
         --vm) VM=$2; shift ;;
         --server) SERVER=$2; shift ;;
         --guest) GUEST=$2; shift ;;
         --keep) KEEP=$2; shift ;;
-        -h|--help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,52p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -355,6 +365,50 @@ vm_status() { vm_view | jget vm.status; }
 vm_cards() { vm_view | jget vm.cards; }
 card_field() { shim GET /cards | sed '$d' | jget "cards.$1.$2"; }
 card_uuid() { jget "cards.$1.uuid" < "$POLICY"; }
+
+# The cards of this VM a run would take out of service, and the cards outside it that would keep
+# answering meanwhile: online, engine running, healthy and ready in the router.
+vm_serving() { # CARDS...: those of them that are not offline now
+    local c out=
+    for c in "$@"; do [ "$(card_field "$c" offline)" = True ] || out="$out $c"; done
+    echo "${out# }"
+}
+others_serving() { # CARDS...: serving cards that are none of these; fails when the router does not answer
+    case "${ABHOTH_NVD_TEST_NO_OTHER_CARD:-}" in
+        "") ;;
+        late) [ "$OUTAGE_CHECKS" -lt 2 ] || return 0 ;;
+        *) return 0 ;;
+    esac
+    shim GET /cards | sed '$d' | python3 -c 'import json, sys
+mine = set(sys.argv[1:])
+cards = json.load(sys.stdin)["cards"]
+print(" ".join(sorted(
+    name for name, c in cards.items()
+    if name not in mine and c.get("offline") is False and c.get("healthy") is True
+    and c.get("detail") == "ready" and c.get("engine") not in (None, "", "off") and c.get("model"))))' "$@" 2>/dev/null
+}
+OUTAGE_CHECKS=0
+outage_check() { # WHEN: 0 = go on; 1 = this run would stop all LLM traffic (said in $OUTAGE_WHY)
+    local mine others
+    OUTAGE_CHECKS=$((OUTAGE_CHECKS + 1))
+    # shellcheck disable=SC2086
+    mine=$(vm_serving $CARDS)
+    [ -n "$mine" ] || return 0      # nothing of this VM serves: the run takes nothing away
+    # shellcheck disable=SC2086
+    if ! others=$(others_serving $CARDS); then
+        OUTAGE_WHY="the router did not say which cards serve"
+    elif [ -n "$others" ]; then
+        log "$1: card(s) $others outside VM $VM keep serving while $mine is out"
+        return 0
+    else
+        OUTAGE_WHY="no card outside VM $VM is online and ready"
+    fi
+    if [ "$ALLOW_OUTAGE" = 1 ]; then
+        log "$1: $OUTAGE_WHY; --allow-outage: going on, ALL LLM traffic stops while $mine is out"
+        return 0
+    fi
+    return 1
+}
 container_of() { awk -v c="$1" '!/^#/ && $1 == c { print $2 }' "$TABLE" 2>/dev/null; }
 
 set_card() { # CARD offline|online: retried while a switch runs
@@ -515,6 +569,13 @@ fi
 CARDS=$(vm_cards)
 log "update: nvdriver ${OLD:0:8} -> ${NEW:0:8} (${BEHIND:-?} commits, upstream $(echo "$F" | kv upstream_date)); kernel $KERNEL; VM $VM holds: ${CARDS:-no cards}"
 
+# Never the last serving card: checked before anything is built.
+if ! outage_check "before the build"; then
+    [ "$DRY" = 1 ] || echo "$(date -Is) skipped-no-other-card ${NEW:0:8}" > "$STATE/last"
+    alert "nvdriver update skipped" "${OLD:0:8} -> ${NEW:0:8} not installed: $OUTAGE_WHY, so the update would stop all LLM traffic. Nothing was changed; tried again at the next run. By hand: abhoth-nvd-update --allow-outage."
+    exit 1
+fi
+
 if [ "$DRY" = 1 ]; then
     log "dry run: would snapshot VM $VM, build ${NEW:0:8} for $KERNEL in the guest while it serves;"
     log "dry run: if that build fails, would try newer kernels: $(g candidates "$KERNEL" | sed -n 's/^candidate=//p' | tr '\n' ' ')(none tried when it builds)"
@@ -560,7 +621,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------------------------
-# From here the VM is touched.
+# From here the VM is touched. The build took minutes: the other card is asked for again.
+if ! outage_check "before the cards go offline"; then
+    g restore "$OLD" >/dev/null
+    qm delsnapshot "$VM" "$SNAP" >>"$LOG" 2>&1
+    echo "$(date -Is) skipped-no-other-card ${NEW:0:8}" > "$STATE/last"
+    alert "nvdriver update skipped" "${OLD:0:8} -> ${NEW:0:8} built but not installed: $OUTAGE_WHY, so the install would stop all LLM traffic. Nothing was changed; tried again at the next run. By hand: abhoth-nvd-update --allow-outage."
+    exit 1
+fi
 OFFLINED=
 for c in $CARDS; do
     [ "$(card_field "$c" offline)" = True ] && { log "card $c is already offline: left so afterwards"; continue; }
