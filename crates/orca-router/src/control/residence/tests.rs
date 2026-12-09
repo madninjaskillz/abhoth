@@ -53,6 +53,15 @@ struct Fake {
     refuses: Vec<String>,
     /// The move command fails.
     move_fails: bool,
+    /// What the failed move's error is (default: a stranded card).
+    move_error: Option<String>,
+    /// The cards in the VM's config when the host is asked after the move (`vm status`).
+    after: Vec<String>,
+    /// `vm status` fails.
+    status_fails: bool,
+    /// `vm stop` fails with this.
+    stop_error: Option<String>,
+    steps: Mutex<Vec<(String, bool, String)>>,
     not_ready: Vec<String>,
 }
 
@@ -80,7 +89,25 @@ impl Ops for Fake {
             .unwrap()
             .push(format!("host {server}: {}", cmd.text()));
         if self.move_fails && cmd.text().contains(" gpu-residence to-") {
-            return Err("card A is STRANDED: nvidia bind failed".into());
+            return Err(self
+                .move_error
+                .clone()
+                .unwrap_or_else(|| "card A is STRANDED: nvidia bind failed".into()));
+        }
+        if cmd.text().contains(" vm status ") {
+            if self.status_fails {
+                return Err("exit 255: ssh: connect to host deepthought: timed out".into());
+            }
+            return Ok(
+                serde_json::json!({"vm": "900", "running": true, "cards": self.after,
+                "pins": {}})
+                .to_string(),
+            );
+        }
+        if let Some(e) = &self.stop_error
+            && cmd.text().contains(" vm stop ")
+        {
+            return Err(e.clone());
         }
         Ok("done in 1.0s".into())
     }
@@ -119,8 +146,30 @@ impl Ops for Fake {
             .unwrap()
             .insert(card.into(), residence.into());
     }
-    fn step(&self, _title: &str, _ok: bool, _detail: &str) {}
+    fn step(&self, title: &str, ok: bool, detail: &str) {
+        self.steps
+            .lock()
+            .unwrap()
+            .push((title.into(), ok, detail.into()));
+    }
 }
+
+/// What the executor returned for the move of 2026-12-09 (card A to the host; the VM then
+/// did not come back with card B): its summary, then stdout, then stderr.
+const LIVE_FAILURE: &str = "exit 1: abhoth hostd gpu-residence: VM 900 never reported card B's telemetry; the card is back on the host
+gpu-residence: cards A <- VM 900
+  [  18.5s] VM 900 stopped (18.5s)
+  [  75.0s] bound to nvidia after the bus reset (1.1s)
+  [  79.2s] VM 900: hostpci0 (card A) removed (0.8s)
+  [ 111.1s] VM 900 started (31.9s)
+  no telemetry for card B from the VM (180 s: no fresh sample): stopping it, every card in it goes home
+  [ 420.8s] VM 900 stopped (128.2s)
+  nvidia bind: /sys/bus/pci/drivers/nvidia/bind: Device or resource busy (os error 16)
+  nvidia bind try 2 did not bring the card up
+  [ 439.1s] bound to nvidia (try 3) (17.6s)
+  [ 445.7s] hostd: card.back, assert ok: B unlocked (boost to 1380), PL 250 W (6.6s)
+  [ 447.4s] VM 900: hostpci1 (card B) removed (1.6s)
+abhoth hostd gpu-residence: VM 900 never reported card B's telemetry; the card is back on the host";
 
 // ── the setting ──────────────────────────────────────────────────────────────────────────────
 
@@ -406,11 +455,13 @@ async fn an_engine_on_the_host_that_will_not_stop_fails_the_move_before_anything
 }
 
 #[tokio::test]
-async fn a_failed_move_brings_the_cards_back_and_keeps_the_old_setting() {
+async fn a_failed_move_that_moved_nothing_puts_the_pin_and_the_setting_back() {
     let c = cfg(VmLifecycle::Manual);
     let st = status(true, &["A", "B"]);
     let f = Fake {
         move_fails: true,
+        // the host says both cards are still in the VM
+        after: vec!["A".into(), "B".into()],
         ..Default::default()
     };
     // A was offline before the move: a failed move leaves it offline, B comes back
@@ -419,15 +470,215 @@ async fn a_failed_move_brings_the_cards_back_and_keeps_the_old_setting() {
     let e = run_move(&f, &c, &plan, &st, "james").await.unwrap_err();
     assert!(e.contains("STRANDED"), "{e}");
     assert!(
-        f.remembered.lock().unwrap().is_empty(),
-        "the setting is unchanged"
+        e.contains("card A is on the VM (nvd)") && e.contains("card B is on the VM (nvd)"),
+        "{e}"
+    );
+    assert_eq!(
+        *f.remembered.lock().unwrap(),
+        BTreeMap::from([("A".to_string(), "nvd".to_string())]),
+        "A's setting says where it is; B, which did not move, is not written"
     );
     assert!(
-        f.pos("pin --cards A --to host") < f.pos("pin --cards A --to vm"),
-        "the pin is put back"
+        f.pos("pin --cards A --to host") < f.pos("gpu-residence to-host")
+            && f.pos("gpu-residence to-host") < f.pos("vm status")
+            && f.pos("vm status") < f.pos("pin --cards A --to vm"),
+        "the host is asked, then the pin is put back: {:#?}",
+        f.log()
     );
+    assert!(!f.has("pin --cards B"), "{:#?}", f.log());
     assert!(!f.online("A") && f.online("B"));
     assert!(f.has("wait ready B") && !f.has("wait ready A"));
+}
+
+/// 2026-12-09, the first move through the setting: card A reached the host, the VM did not
+/// come back with card B, hostd sent B home, and the command failed. The router then removed
+/// A's pin and kept its setting "VM": the next boot would have taken A back into the VM.
+#[tokio::test]
+async fn a_failed_move_leaves_pin_and_setting_where_the_cards_are() {
+    let c = cfg(VmLifecycle::Manual);
+    let st = status(true, &["A", "B"]);
+    let f = Fake {
+        move_fails: true,
+        move_error: Some(LIVE_FAILURE.into()),
+        after: vec![], // both cards are out of the VM's config
+        ..Default::default()
+    };
+    f.offline.lock().unwrap().push("A".into());
+    let plan = plan_move(&c, "A", "host", &st, &["A".into()]).unwrap();
+    let e = run_move(&f, &c, &plan, &st, "james").await.unwrap_err();
+    assert_eq!(
+        *f.remembered.lock().unwrap(),
+        BTreeMap::from([
+            ("A".to_string(), "host".to_string()),
+            ("B".to_string(), "host".to_string())
+        ]),
+        "both settings say host"
+    );
+    assert!(
+        !f.has("--to vm"),
+        "no pin is taken away from a card that is on the host: {:#?}",
+        f.log()
+    );
+    assert!(
+        f.pos("vm status") < f.pos("pin --cards B --to host"),
+        "B, sent home by the failure, is pinned there: {:#?}",
+        f.log()
+    );
+    let last_a = f
+        .log()
+        .iter()
+        .rposition(|l| l.contains("pin --cards A --to host"))
+        .unwrap();
+    assert!(
+        last_a > f.pos("vm status"),
+        "A's pin is written again after the failure"
+    );
+    // the job's error is the reason, not the tail of what hostd printed while cleaning up
+    assert!(
+        e.starts_with(
+            "the move of card A to the host failed: VM 900 never reported card B's telemetry; \
+             the card is back on the host. Now card A is on the host, card B is on the host"
+        ),
+        "{e}"
+    );
+    assert!(
+        !e.contains("nvidia bind") && !e.contains("hostpci1") && !e.contains("exit 1"),
+        "{e}"
+    );
+    // the failed step keeps all of hostd's output, and where the cards are is a step
+    let steps = f.steps.lock().unwrap().clone();
+    let failed = steps
+        .iter()
+        .find(|(t, ..)| t == "card A move to the host")
+        .unwrap();
+    assert!(!failed.1 && failed.2.contains("nvidia bind try 2"));
+    let now = steps
+        .iter()
+        .find(|(t, ..)| t == "where the cards are now")
+        .unwrap();
+    assert!(now.1 && now.2.contains("card B is on the host"), "{now:?}");
+    // B was online: it comes back online on the host; A stays as it was
+    assert!(!f.online("A") && f.online("B"));
+}
+
+#[tokio::test]
+async fn a_failed_move_to_the_vm_that_left_the_card_on_the_host_keeps_it_pinned_there() {
+    let c = cfg(VmLifecycle::Manual);
+    let st = status(true, &["B"]);
+    let f = Fake {
+        move_fails: true,
+        move_error: Some(
+            "exit 1: abhoth hostd gpu-residence: VM 900 did not start: timeout waiting on systemd"
+                .into(),
+        ),
+        after: vec![], // the VM did not start: hostd sent A and B home
+        ..Default::default()
+    };
+    let plan = plan_move(&c, "A", "nvd", &st, &[]).unwrap();
+    let e = run_move(&f, &c, &plan, &st, "james").await.unwrap_err();
+    assert_eq!(f.remembered.lock().unwrap()["A"], "host");
+    assert_eq!(f.remembered.lock().unwrap()["B"], "host");
+    assert!(
+        f.pos("pin --cards A --to vm") < f.pos("gpu-residence to-vm")
+            && f.pos("gpu-residence to-vm") < f.pos("pin --cards A --to host"),
+        "{:#?}",
+        f.log()
+    );
+    assert!(f.has("pin --cards B --to host"));
+    assert!(
+        e.contains("failed: VM 900 did not start: timeout waiting on systemd."),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_move_with_a_silent_host_puts_the_pin_back_and_says_so() {
+    let c = cfg(VmLifecycle::Manual);
+    let st = status(true, &["A", "B"]);
+    let f = Fake {
+        move_fails: true,
+        status_fails: true,
+        ..Default::default()
+    };
+    let plan = plan_move(&c, "A", "host", &st, &[]).unwrap();
+    let e = run_move(&f, &c, &plan, &st, "james").await.unwrap_err();
+    assert!(f.remembered.lock().unwrap().is_empty());
+    assert!(f.pos("vm status") < f.pos("pin --cards A --to vm"));
+    assert!(
+        e.contains("did not say where the cards are now")
+            && e.contains("ssh: connect to host deepthought: timed out"),
+        "{e}"
+    );
+}
+
+#[test]
+fn the_cause_of_a_failed_host_command_is_hostds_last_word() {
+    assert_eq!(
+        cause(LIVE_FAILURE),
+        "VM 900 never reported card B's telemetry; the card is back on the host"
+    );
+    // stderr's last three lines, joined: hostd's own line wins
+    assert_eq!(
+        cause("exit 1: warning: x | abhoth hostd vm: VM 900 did not stop: qm stop timed out\nout"),
+        "VM 900 did not stop: qm stop timed out"
+    );
+    // not hostd (ssh, the allowlist): all of the summary's text
+    assert_eq!(
+        cause("exit 255: ssh: connect to host deepthought: timed out"),
+        "ssh: connect to host deepthought: timed out"
+    );
+    // a time-out is said
+    assert_eq!(
+        cause("timed out: abhoth hostd gpu-residence: still waiting\n  [ 3600.0s] x"),
+        "still waiting (timed out)"
+    );
+    // nothing on stderr: the last of what it printed
+    assert_eq!(cause("exit 3\n  one\n  two\n"), "one | two");
+    assert_eq!(
+        cause("exit 3"),
+        "the host command failed (exit 3) without a message"
+    );
+    // an error that is not the executor's (the fake's, a refused request)
+    assert_eq!(
+        cause("the VM runs on server x, which this router does not switch"),
+        "the VM runs on server x, which this router does not switch"
+    );
+    assert_eq!(cause(""), "the host command failed without a message");
+}
+
+#[tokio::test]
+async fn a_vm_that_does_not_stop_says_why() {
+    let c = cfg(VmLifecycle::Manual);
+    let vm = vm_ref(&c, "nvd").unwrap();
+    let st = status(true, &["B"]);
+    let plan = plan_vm(&c, &vm, false, &st, &[]);
+    let f = Fake {
+        stop_error: Some(
+            "exit 1: abhoth hostd vm: VM 900 did not stop: qm shutdown timed out\n  [  1.0s] asked\n  noise\n  more noise"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    let e = run_vm_stop(&f, &vm, &plan, "james").await.unwrap_err();
+    assert_eq!(e, "VM 900 did not stop: qm shutdown timed out");
+    let f = Fake {
+        stop_error: Some("exit 1: abhoth hostd vm: qm: VM is locked (backup)".into()),
+        ..Default::default()
+    };
+    let e = run_vm_stop(&f, &vm, &plan, "james").await.unwrap_err();
+    assert_eq!(e, "VM 900 did not stop: qm: VM is locked (backup)");
+}
+
+#[test]
+fn a_step_lasts_from_the_end_of_the_one_before() {
+    let clock = StepClock::new(1_000);
+    // the first step: from the job's start
+    assert_eq!(clock.span(1_004), (1_000, 1_004));
+    assert_eq!(clock.span(1_004), (1_004, 1_004), "nothing in between");
+    assert_eq!(clock.span(1_451), (1_004, 1_451), "the move itself: 447 s");
+    // a clock set back never gives a negative length
+    assert_eq!(clock.span(1_400), (1_400, 1_400));
+    assert_eq!(clock.span(1_420), (1_400, 1_420));
 }
 
 #[tokio::test]

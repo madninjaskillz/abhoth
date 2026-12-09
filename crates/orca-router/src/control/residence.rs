@@ -433,6 +433,32 @@ pub trait Ops: Send + Sync {
     fn step(&self, title: &str, ok: bool, detail: &str);
 }
 
+/// When a job's steps began and ended. [`Ops::step`] is called when a step is over, so a
+/// step began when the one before it ended (the first: when the job started); writing "now"
+/// for both made every step 0.0 s long.
+#[derive(Debug)]
+pub struct StepClock {
+    last: std::sync::Mutex<i64>,
+}
+
+impl StepClock {
+    /// `started`: when the job started (the unit `now` will have: seconds in `router.db`).
+    pub fn new(started: i64) -> StepClock {
+        StepClock {
+            last: std::sync::Mutex::new(started),
+        }
+    }
+
+    /// The step that ends at `now`: `(began, ended)`. Never ends before it began (a clock
+    /// set back mid-job).
+    pub fn span(&self, now: i64) -> (i64, i64) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let began = (*last).min(now);
+        *last = now;
+        (began, now)
+    }
+}
+
 /// The result of a move that ran.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MoveReport {
@@ -445,7 +471,9 @@ pub struct MoveReport {
 /// Carry out `plan`. The order is `abhoth-rollback-vm`'s: affected cards offline, engines
 /// stopped, the pin, the move, cards back, engines ready. On a failed move the cards come
 /// back online wherever hostd left them (it puts a card it could not move back where it
-/// was, or marks it stranded), and the setting and pin go back to what they were.
+/// was, or marks it stranded; a VM that does not come back sends every card in it home), and
+/// the host is asked where each card is now: the settings and pins follow that (see
+/// [`after_failed_move`]), so a reboot leaves every card where it is.
 pub async fn run_move(
     ops: &dyn Ops,
     c: &ControlConfig,
@@ -515,7 +543,7 @@ pub async fn run_move(
     // The pin first (as the script does): a reboot in the middle then leaves the card where
     // it was asked to be.
     if let Err(e) = ops.host(&vm.host, &pin_cmd(&vm, &plan.card, to_vm)).await {
-        ops.step("pin", false, &e);
+        ops.step("pin", false, &cause(&e));
     }
     let moved = ops.host(&vm.host, &move_cmd(&vm, &plan.card, to_vm)).await;
     match &moved {
@@ -533,12 +561,15 @@ pub async fn run_move(
                 false,
                 e,
             );
-            // back to the pin it had
-            let _ = ops.host(&vm.host, &pin_cmd(&vm, &plan.card, !to_vm)).await;
         }
     }
     let ok = moved.is_ok();
+    let left = match &moved {
+        Ok(_) => String::new(),
+        Err(_) => after_failed_move(ops, &vm, plan, status, who).await,
+    };
     ops.settle().await;
+    ops.step("the router sees the cards where they are", true, "");
     restore(ops, &was_online, &plan.card, ok, &why).await;
     let ready = Duration::from_secs(vm.vm.engine_ready_seconds);
     for card in &plan.affected {
@@ -556,10 +587,127 @@ pub async fn run_move(
     match moved {
         Ok(_) => Ok(report),
         Err(e) => Err(format!(
-            "the move failed: {}; the cards are back online where they are",
-            last_lines(&e, 6)
+            "the move of card {} to {} failed: {}. {left}; the cards that were online are \
+             back online where they are",
+            plan.card,
+            place(&plan.to),
+            cause(&e)
         )),
     }
+}
+
+/// After a failed move: the host says where each affected card is now (in the VM's config,
+/// or on the host), and the settings and pins are made to say the same. A move can fail
+/// with the card moved (2026-12-09: card A reached the host, then the VM did not come back
+/// with card B and hostd sent B home too); a pin or setting that still said "VM" would take
+/// such a card back into the VM at the next boot. The moved card's setting is always
+/// written; another card's only when the failure moved it. Returns the sentence for the
+/// job's error.
+async fn after_failed_move(
+    ops: &dyn Ops,
+    vm: &VmRef,
+    plan: &MovePlan,
+    before: &VmStatus,
+    who: &str,
+) -> String {
+    let to_vm = plan.to != HOST;
+    let now = match ops.host(&vm.host, &status_cmd(vm)).await {
+        Ok(out) => VmStatus::parse(&out),
+        Err(e) => Err(cause(&e)),
+    };
+    let now = match now {
+        Ok(now) => now,
+        Err(e) => {
+            // Not known where the cards are: the pin goes back to what the plan started from
+            // and the setting stays; the next status (every minute) reads the pins again.
+            ops.step("where the cards are now", false, &e);
+            let _ = ops.host(&vm.host, &pin_cmd(vm, &plan.card, !to_vm)).await;
+            return format!(
+                "The host did not say where the cards are now ({e}): the setting of card {} \
+                 is unchanged",
+                plan.card
+            );
+        }
+    };
+    let mut said = Vec::new();
+    for card in &plan.affected {
+        let in_vm = now.cards.contains(card);
+        let here = if in_vm { vm.server.as_str() } else { HOST };
+        said.push(format!("card {card} is on {}", place_at(here)));
+        if *card != plan.card && in_vm == before.cards.contains(card) {
+            continue;
+        }
+        ops.remember(
+            card,
+            here,
+            who,
+            &format!(
+                "the move of card {} to {} failed; card {card} is on {}",
+                plan.card,
+                place(&plan.to),
+                place_at(here)
+            ),
+        );
+        if let Err(e) = ops.host(&vm.host, &pin_cmd(vm, card, in_vm)).await {
+            ops.step(&format!("card {card}: pin"), false, &cause(&e));
+        }
+    }
+    let said = format!("Now {}: the settings and pins say so", said.join(", "));
+    ops.step("where the cards are now", true, &said);
+    said
+}
+
+fn place_at(r: &str) -> String {
+    if r == HOST {
+        "the host".into()
+    } else {
+        format!("the VM ({r})")
+    }
+}
+
+/// Why a host command failed, in one line. The executor's error starts with its summary,
+/// `exit 1: <the last lines of stderr>`, and hostd's last word on stderr is the reason
+/// (`abhoth hostd gpu-residence: VM 900 never reported card B's telemetry; ...`). The
+/// lines before it are what it did meanwhile, clean-up included: the tail of those is not
+/// the reason (2026-12-09: the job's error was `nvidia bind ... busy`, a retry that worked).
+pub fn cause(e: &str) -> String {
+    let first = e
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let (status, text) = match first.split_once(": ") {
+        Some((s, t)) if is_exit_status(s) => (s, t),
+        _ if is_exit_status(first) => (first, ""),
+        _ => ("", first),
+    };
+    // stderr's last lines are joined with " | ": hostd's own word is the last of them
+    let own = text
+        .rsplit(" | ")
+        .find(|p| p.starts_with("abhoth hostd "))
+        .and_then(|p| p.split_once(": ").map(|x| x.1.trim()));
+    let reason = match own {
+        Some(r) if !r.is_empty() => r.to_string(),
+        _ if !text.is_empty() => text.to_string(),
+        // nothing on stderr: what it printed last is all there is
+        _ => last_lines(e.split_once('\n').map(|x| x.1).unwrap_or(""), 3)
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" | "),
+    };
+    match (reason.is_empty(), status) {
+        (true, "") => "the host command failed without a message".into(),
+        (true, s) => format!("the host command failed ({s}) without a message"),
+        (false, s) if s.is_empty() || s.starts_with("exit ") => reason,
+        (false, s) => format!("{reason} ({s})"),
+    }
+}
+
+fn is_exit_status(s: &str) -> bool {
+    matches!(s, "timed out" | "cancelled" | "killed")
+        || s.strip_prefix("exit ")
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit() || c == '-'))
 }
 
 /// Bring the affected cards back: each to what it was, and the moved card online when the
@@ -653,6 +801,17 @@ pub fn plan_vm(
     }
 }
 
+/// "VM 900 did not stop: <why>", without saying it twice when hostd's reason starts so.
+fn vm_failure(vm: &VmRef, what: &str, e: &str) -> String {
+    let head = format!("VM {} {what}", vm.vm.id);
+    let why = cause(e);
+    if why.starts_with(&head) {
+        why
+    } else {
+        format!("{head}: {why}")
+    }
+}
+
 /// Stop the VM: the cards in it go offline first (their engines stop cleanly when they can),
 /// then hostd stops it (and keeps the watchdog quiet about it).
 pub async fn run_vm_stop(
@@ -689,11 +848,7 @@ pub async fn run_vm_stop(
         }
         Err(e) => {
             ops.step(&format!("VM {} stop", vm.vm.id), false, &e);
-            Err(format!(
-                "VM {} did not stop: {}",
-                vm.vm.id,
-                last_lines(&e, 6)
-            ))
+            Err(vm_failure(vm, "did not stop", &e))
         }
     }
 }
@@ -714,11 +869,7 @@ pub async fn run_vm_start(
         ),
         Err(e) => {
             ops.step(&format!("VM {} start", vm.vm.id), false, &e);
-            return Err(format!(
-                "VM {} did not start: {}",
-                vm.vm.id,
-                last_lines(&e, 6)
-            ));
+            return Err(vm_failure(vm, "did not start", &e));
         }
     }
     ops.settle().await;

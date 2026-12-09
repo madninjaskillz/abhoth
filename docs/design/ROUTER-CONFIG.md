@@ -1338,9 +1338,20 @@ answers the plan: `affected` (every card that goes offline), `interrupts` (those
 5. the cards come back online and the router waits for their engines (`engine_ready_seconds`;
    a slow one is reported in the job, it does not fail it).
 
-If step 3 fails, hostd has rolled the card back or forward to a consistent place; the router
-brings every card back to the state it had, keeps the old setting, and the job fails with the
-host's last lines.
+If step 3 fails, hostd has rolled the card back or forward to a consistent place, which may be
+the place that was asked for, and may have sent other cards home (a VM that does not come back
+loses every card in it). The router therefore asks the host where each affected card is now
+(`vm status`) and makes the settings and pins say the same: always for the card that was
+moved, and for any other card the failure moved. A reboot then leaves every card where it is.
+If the host does not answer, the pin goes back to what the move started from and the setting
+is unchanged. Every card returns to the online or offline state it had, and the job fails with
+the reason and where the cards are: `the move of card A to the host failed: VM 900 never
+reported card B's telemetry; the card is back on the host. Now card A is on the host, card B
+is on the host: the settings and pins say so; ...`. The reason is hostd's last word on stderr,
+not the tail of its output; the failed step keeps the whole output.
+
+A step's `seconds` run from the end of the step before it (the first: from the job's start),
+in whole seconds.
 
 **A wedged card does not block its own rescue.** If an engine in the *running VM* will not
 stop (the offline change is refused, or the engine is still there after `engine_stop_seconds`),
