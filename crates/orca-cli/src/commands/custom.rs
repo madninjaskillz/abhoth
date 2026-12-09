@@ -28,7 +28,7 @@ impl Command for CustomCommand {
             Some(template) => {
                 let rendered = render_template(&template, &args[1..]);
                 ctx.console.markup_line(&format!(
-                    "[cyan]Running custom command: /{}[/]",
+                    "[accent]Running custom command: /{}[/]",
                     escape(name)
                 ));
                 CommandResult::RunAgent(rendered)

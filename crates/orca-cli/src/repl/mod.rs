@@ -203,7 +203,7 @@ impl Repl {
         }
         if let Some(p) = &self.active_profile {
             self.console.markup_line(&format!(
-                "[grey]Profile:[/] [cyan]{}[/] [dim]— /profile to list or switch[/]",
+                "[grey]Profile:[/] [accent]{}[/] [dim]— /profile to list or switch[/]",
                 escape(p)
             ));
         }
@@ -341,7 +341,7 @@ impl Repl {
                             escape(name)
                         ),
                         Some(s) => format!(
-                            "[yellow]Unknown command {}[/] [dim]— did you mean[/] [cyan]/{}[/][dim]?[/]",
+                            "[yellow]Unknown command {}[/] [dim]— did you mean[/] [accent]/{}[/][dim]?[/]",
                             escape(name),
                             escape(&s)
                         ),
@@ -577,7 +577,7 @@ impl Repl {
         if built.images_as_paths > 0 && !vision && !self.images_as_paths_notice_shown {
             self.images_as_paths_notice_shown = true;
             self.console.markup_line(
-                "[dim]  (This model doesn't take images, so attached images go as file paths for its tools. If it does, set [cyan]lmStudio.vision[/] to true.)[/]",
+                "[dim]  (This model doesn't take images, so attached images go as file paths for its tools. If it does, set [accent]lmStudio.vision[/] to true.)[/]",
             );
             self.console.blank();
         }
@@ -769,7 +769,7 @@ impl Repl {
                 let next = self.retry_index + 1;
                 let Some(model) = self.session.config.lm_studio.models.get(next).cloned() else {
                     self.console.markup_line(
-                        "[red]No backup model configured. Set one in [cyan]/config[/] → LLM Server Settings.[/]",
+                        "[red]No backup model configured. Set one in [accent]/config[/] → LLM Server Settings.[/]",
                     );
                     return Handled::Continue;
                 };
@@ -1014,12 +1014,12 @@ pub(crate) fn render_loop_error(
     }
 }
 
-/// `FormatUserEcho`: the submitted prompt, bold after a blue chevron.
+/// `FormatUserEcho`: the submitted prompt, bold after an accent chevron.
 pub fn format_user_echo(input: &str) -> String {
     let normalized = input.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = normalized.split('\n');
     let mut out = format!(
-        "[blue bold]❯[/] [bold]{}[/]",
+        "[accent bold]❯[/] [bold]{}[/]",
         escape(lines.next().unwrap_or(""))
     );
     for l in lines {

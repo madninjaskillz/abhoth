@@ -109,7 +109,7 @@ impl ToolCallRenderer {
         let summary = format_call_summary(tool_name, tool, arguments);
         let reason = extract_reason(arguments);
         let mut budget = self.width() as i64 - 6 - cell_width(tool_name) as i64;
-        let mut line = format!("  [cyan]●[/] [bold]{}[/]", escape(tool_name));
+        let mut line = format!("  [accent]●[/] [bold]{}[/]", escape(tool_name));
         if !summary.is_empty() {
             let shown = ellipsize(&summary, budget.max(10) as usize);
             let path = if links::enabled() {

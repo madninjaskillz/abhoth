@@ -230,3 +230,184 @@ async fn ask_user_without_prompter_and_with_failure() {
     assert!(r.is_error);
     assert_eq!(r.content, "Failed to get user input: no terminal");
 }
+
+// ── ask_user: the questions form (no C# counterpart) ──
+
+/// Answers every question from a script and records what it was asked.
+struct Scripted(
+    Result<Vec<String>, AskError>,
+    std::sync::Mutex<Vec<AskQuestion>>,
+);
+
+impl Scripted {
+    fn new(outcome: Result<Vec<&str>, AskError>) -> Arc<Self> {
+        Arc::new(Self(
+            outcome.map(|a| a.into_iter().map(str::to_string).collect()),
+            Default::default(),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl UserPrompter for Scripted {
+    async fn ask(&self, _q: &str, _o: &[String]) -> Result<String, String> {
+        unreachable!("the questions form is answered in one go")
+    }
+
+    async fn ask_questions(&self, questions: &[AskQuestion]) -> Result<Vec<String>, AskError> {
+        self.1.lock().unwrap().extend_from_slice(questions);
+        self.0.clone()
+    }
+}
+
+fn two_questions() -> serde_json::Value {
+    json!({"questions": [
+        {"question": "Which colour?", "header": "Colour", "multiSelect": true, "options": [
+            {"label": "Red", "description": "warm"}, {"label": "Blue", "description": "calm"}]},
+        {"question": "Which size?", "options": ["Small", "Large"]}
+    ]})
+}
+
+#[tokio::test]
+async fn ask_user_questions_are_parsed_and_answers_are_keyed_by_question() {
+    let prompter = Scripted::new(Ok(vec!["Red, Blue", "my own size"]));
+    let tool = AskUserTool::new(Some(prompter.clone()));
+    let r = run(&tool, two_questions()).await;
+    assert!(!r.is_error, "{}", r.content);
+    assert_eq!(
+        r.content,
+        "The user answered your questions: \"Which colour?\"=\"Red, Blue\", \"Which size?\"=\"my own size\". Continue with these answers in mind."
+    );
+    let asked = prompter.1.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].header, "Colour");
+    assert!(asked[0].multi_select);
+    assert_eq!(asked[0].options[0].label, "Red");
+    assert_eq!(asked[0].options[0].description, "warm");
+    assert!(!asked[1].multi_select);
+    assert_eq!(asked[1].labels(), ["Small", "Large"]);
+}
+
+#[tokio::test]
+async fn ask_user_questions_as_a_json_string_and_one_question() {
+    let prompter = Scripted::new(Ok(vec!["A"]));
+    let tool = AskUserTool::new(Some(prompter));
+    let r = run(
+        &tool,
+        json!({"questions": "[{\"question\": \"Q?\", \"options\": [{\"label\": \"A\"}, {\"label\": \"B\"}]}]"}),
+    )
+    .await;
+    assert_eq!(
+        r.content,
+        "The user answered your questions: \"Q?\"=\"A\". Continue with these answers in mind."
+    );
+}
+
+#[tokio::test]
+async fn ask_user_declined_and_no_user_are_results_not_failures() {
+    for (outcome, text) in [
+        (AskError::Declined, DECLINED_RESULT),
+        (AskError::NoUser, NO_USER_RESULT),
+    ] {
+        let tool = AskUserTool::new(Some(Scripted::new(Err(outcome))));
+        for args in [
+            two_questions(),
+            json!({"question": "Q", "options": ["A", "B"]}),
+        ] {
+            let r = run(&tool, args).await;
+            assert!(!r.is_error);
+            assert_eq!(r.content, text);
+        }
+    }
+    let tool = AskUserTool::new(Some(Scripted::new(Err(AskError::Failed("boom".into())))));
+    let r = run(&tool, two_questions()).await;
+    assert!(r.is_error);
+    assert_eq!(r.content, "Failed to get user input: boom");
+}
+
+#[tokio::test]
+async fn ask_user_questions_are_validated() {
+    let tool = AskUserTool::new(Some(Scripted::new(Ok(vec![]))));
+    let option = json!({"label": "A"});
+    let cases = [
+        (json!({"questions": []}), "At least 1 question"),
+        (
+            json!({"questions": "nope"}),
+            "questions must be a JSON array",
+        ),
+        (
+            json!({"questions": [{"options": ["A", "B"]}]}),
+            "Question 1: missing required field: question",
+        ),
+        (
+            json!({"questions": [{"question": "Q?"}]}),
+            "Question 1: missing required field: options",
+        ),
+        (
+            json!({"questions": [{"question": "Q?", "options": [option]}]}),
+            "Question 1: At least 2 options",
+        ),
+        (
+            json!({"questions": [
+                {"question": "Q?", "options": ["A", "B"]},
+                {"question": "Q?", "options": ["A", "B"]}]}),
+            "Question 2: the same question appears twice",
+        ),
+        (
+            json!({"questions": (0..5).map(|i| json!({"question": format!("Q{i}?"), "options": ["A", "B"]})).collect::<Vec<_>>()}),
+            "A maximum of 4 questions",
+        ),
+    ];
+    for (args, expected) in cases {
+        let r = run(&tool, args).await;
+        assert!(r.is_error);
+        assert!(r.content.contains(expected), "{} / {expected}", r.content);
+    }
+}
+
+#[tokio::test]
+async fn ask_user_questions_fall_back_to_one_prompt_each() {
+    // A host with only the single-question prompt (the web UI) is asked once per question;
+    // it shows "label — description" and the answer is the label.
+    struct Shown(std::sync::Mutex<Vec<Vec<String>>>);
+    #[async_trait::async_trait]
+    impl UserPrompter for Shown {
+        async fn ask(&self, _q: &str, options: &[String]) -> Result<String, String> {
+            self.0.lock().unwrap().push(options.to_vec());
+            Ok(options[0].clone())
+        }
+    }
+    let shown = Arc::new(Shown(Default::default()));
+    let tool = AskUserTool::new(Some(shown.clone()));
+    run(&tool, two_questions()).await;
+    assert_eq!(
+        *shown.0.lock().unwrap(),
+        [vec!["Red — warm", "Blue — calm"], vec!["Small", "Large"]]
+    );
+    let tool = ask_tool();
+    let r = run(&tool, two_questions()).await;
+    assert_eq!(
+        r.content,
+        "The user answered your questions: \"Which colour?\"=\"Red\", \"Which size?\"=\"Small\". Continue with these answers in mind."
+    );
+}
+
+#[test]
+fn ask_user_schema_offers_questions_with_labelled_options() {
+    let schema = AskUserTool::new(None).parameter_schema();
+    // Not "required": the session would refuse the older {question, options} form.
+    assert!(schema.get("required").is_none());
+    let r = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run(&AskUserTool::new(None), json!({})));
+    assert_eq!(r.content, "Missing required argument: questions");
+    let q = &schema["properties"]["questions"]["items"]["properties"];
+    for key in ["question", "header", "options", "multiSelect"] {
+        assert!(q.get(key).is_some(), "{key}");
+    }
+    assert!(
+        q["options"]["items"]["properties"]
+            .get("description")
+            .is_some()
+    );
+}

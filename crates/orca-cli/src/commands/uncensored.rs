@@ -83,17 +83,17 @@ pub fn apply(
         lines.push(if !now {
             "[grey]Uncensored is off[/] — requests are sent as normal.".to_string()
         } else if no_server {
-            format!("[red]Uncensored is on[/] — but no chat server here takes [cyan]{f}[/], so chat requests are sent as normal.")
+            format!("[red]Uncensored is on[/] — but no chat server here takes [accent]{f}[/], so chat requests are sent as normal.")
         } else {
-            format!("[red]Uncensored is on[/] — requests to the local server carry [cyan]{f}[/].")
+            format!("[red]Uncensored is on[/] — requests to the local server carry [accent]{f}[/].")
         });
     } else {
         lines.push(if !now {
             "[grey]Uncensored off[/] — requests are sent as normal again.".to_string()
         } else if no_server {
-            format!("[red]Uncensored on[/] — but no chat server here takes [cyan]{f}[/], so chat requests stay normal (this session only).")
+            format!("[red]Uncensored on[/] — but no chat server here takes [accent]{f}[/], so chat requests stay normal (this session only).")
         } else {
-            format!("[red]Uncensored on[/] — requests to the local server now carry [cyan]{f}[/] (this session only).")
+            format!("[red]Uncensored on[/] — requests to the local server now carry [accent]{f}[/] (this session only).")
         });
         if mid_conversation && !no_server {
             lines.push("[dim]Note: the server keeps its prompt cache per setting, so the next request re-reads the whole conversation once.[/]".into());
@@ -143,7 +143,7 @@ fn image_line(
     changed: bool,
 ) -> String {
     let normal = match &ig.model {
-        Some(m) => format!("[cyan]{}[/]", esc(m)),
+        Some(m) => format!("[accent]{}[/]", esc(m)),
         None => "the server's default model".into(),
     };
     let Some(im) = u.image_model.as_deref().filter(|m| !m.trim().is_empty()) else {
@@ -151,7 +151,7 @@ fn image_line(
             "[dim]Images are not covered (agent.uncensored.imageModel is blank): generate_image stays on[/] {normal}[dim].[/]"
         );
     };
-    let model = format!("[cyan]{}[/]", esc(im.trim()));
+    let model = format!("[accent]{}[/]", esc(im.trim()));
     if on {
         format!(
             "[red]Images:[/] generate_image {} {model} in place of {normal}.",

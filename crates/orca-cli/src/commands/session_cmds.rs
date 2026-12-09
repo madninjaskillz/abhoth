@@ -343,7 +343,7 @@ impl Command for SessionCommand {
                             )
                         } else {
                             format!(
-                                "[cyan]{}[/] {} [grey]({} msgs)[/]",
+                                "[accent]{}[/] {} [grey]({} msgs)[/]",
                                 escape(&s.id),
                                 escape(&s.title),
                                 s.messages.len()

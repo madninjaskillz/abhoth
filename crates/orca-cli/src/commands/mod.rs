@@ -226,7 +226,7 @@ pub(crate) fn diff_markup(diff: &str) -> String {
             } else if line.starts_with('-') && !line.starts_with("---") {
                 format!("[red]{esc}[/]")
             } else if line.starts_with("@@") {
-                format!("[cyan]{esc}[/]")
+                format!("[accent]{esc}[/]")
             } else {
                 esc
             }

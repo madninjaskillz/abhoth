@@ -115,7 +115,7 @@ pub fn select(console: &Console, title: &str, choices: &[String]) -> Option<usiz
             s.push_str("\r\n");
             if i == current {
                 s.push_str(&markup::render(
-                    &format!("[blue]> {c}[/]"),
+                    &format!("[accent]> {c}[/]"),
                     console.is_ansi(),
                 ));
             } else {
@@ -205,7 +205,7 @@ pub fn confirm(console: &Console, prompt: &str, default: bool) -> bool {
     let hint = if default { "[y/n] (y)" } else { "[y/n] (n)" };
     let answer = text(
         console,
-        &format!("{prompt} [blue]{}[/]", markup::escape(hint)),
+        &format!("{prompt} [accent]{}[/]", markup::escape(hint)),
     );
     match answer.map(|a| a.trim().to_ascii_lowercase()) {
         Some(a) if a == "y" || a == "yes" => true,
