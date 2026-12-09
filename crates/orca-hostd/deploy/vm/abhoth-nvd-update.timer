@@ -1,0 +1,12 @@
+# 04:00 host time every day (deepthought is Europe/London). Not persistent: a run missed while the
+# host was down is not made up for in the daytime. Disable: systemctl disable --now abhoth-nvd-update.timer
+[Unit]
+Description=Abhoth: daily nvdriver update of the shared VM at 04:00
+
+[Timer]
+OnCalendar=*-*-* 04:00:00
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

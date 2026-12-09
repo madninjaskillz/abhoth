@@ -181,6 +181,13 @@ pub async fn chat(st: Arc<AppState>, ctx: RequestCtx, headers: HeaderMap, raw: B
     // `auto`, a model this router does not offer (a stale name) or none: the first live one
     // answers instead of a refusal, and `x-abhoth-model` says which.
     let mut auto = false;
+    let wants_auto = model.is_empty() || model == AUTO;
+    if snap.config.strict_models && !wants_auto && snap.deployments_named(&model).is_empty() {
+        // Strict names: a real model name is only ever answered by that model.
+        rec.set("model", model.clone());
+        let resp = strict_refusal(&snap, &model);
+        return finish_resp(&st, rec, started, &model, resp);
+    }
     if snap.deployments_named(&model).is_empty()
         && let Some(pick) = auto_model(&snap)
     {
@@ -212,22 +219,79 @@ pub async fn chat(st: Arc<AppState>, ctx: RequestCtx, headers: HeaderMap, raw: B
 /// The model name that asks the router to choose (listed in `/v1/models`).
 pub const AUTO: &str = "auto";
 
+/// The answer to a name no deployment has, with `strict_models`: 503 `model_not_loaded` for a
+/// route of this router whose model runs nowhere and is not loaded on demand, else 404
+/// `model_not_found`. Both say what is loaded and point at `auto`.
+fn strict_refusal(snap: &Snapshot, model: &str) -> Response {
+    let loaded = crate::ondemand::loaded_models(snap);
+    let names: Vec<String> = loaded
+        .iter()
+        .filter_map(|l| l["name"].as_str().map(str::to_string))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let now = if names.is_empty() {
+        "nothing is loaded now".to_string()
+    } else {
+        format!("loaded now: {}", names.join(", "))
+    };
+    let known = snap.config.route_names.iter().any(|n| n == model);
+    let (status, etype, message) = if known {
+        (
+            503,
+            "model_not_loaded",
+            format!(
+                "model={model} is not loaded, and this router does not load it on demand \
+                 (its route is not `cold = \"on_demand\"`); {now}. Ask for `auto` to get \
+                 whichever model is loaded."
+            ),
+        )
+    } else {
+        (
+            404,
+            "model_not_found",
+            format!(
+                "unknown model: model={model}. This router answers a model name only with \
+                 that model; {now}. Ask for `auto` to get whichever model is loaded, or call \
+                 `/v1/models` for the names."
+            ),
+        )
+    };
+    json_response(
+        status,
+        &json!({"error": {"message": message, "type": etype, "code": status, "param": "model",
+            "model": model, "loaded": loaded}}),
+    )
+}
+
 /// The model `auto` (and a name the router does not offer) gets: the first route, in the
 /// config's order, with a local card that serves now (not a Cloud provider's or the Claude
 /// engine's: those are paid or limited). Placement then picks among its cards as usual.
 pub fn auto_model(snap: &Snapshot) -> Option<String> {
+    let serves = |c: &String| {
+        snap.config.upstreams.get(c).is_some_and(|u| {
+            u.online && !u.held && !u.cloud && !crate::claude::is_claude_card(snap, c)
+        })
+    };
     snap.config
         .deployments
         .iter()
         .filter(|d| !d.relay && d.name != AUTO)
-        .find(|d| {
-            d.cards.iter().any(|c| {
-                snap.config.upstreams.get(c).is_some_and(|u| {
-                    u.online && !u.held && !u.cloud && !crate::claude::is_claude_card(snap, c)
-                })
-            })
-        })
+        .find(|d| d.cards.iter().any(serves))
         .map(|d| d.name.clone())
+        .or_else(|| {
+            // An on-demand name whose model a local card runs now (its deployment is the
+            // relay's until the overlay gives the route one of its own).
+            let od = &snap.config.on_demand;
+            od.models
+                .iter()
+                .find(|(_, m)| {
+                    snap.config.upstreams.iter().any(|(c, u)| {
+                        serves(c) && u.catalog_model.as_deref() == Some(m.model.as_str())
+                    })
+                })
+                .map(|(n, _)| n.clone())
+        })
 }
 
 /// [`chat`] for a model name it resolved.

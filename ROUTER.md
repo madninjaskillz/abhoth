@@ -1253,3 +1253,22 @@ and the hostctl commands: `docs/design/ROUTER-CONFIG.md` 4.13.
 All four need an admin; a `switch` service key cannot move cards. `GET /admin/api/state` shows
 `residence` on each such card and `vm` on the VM's server.
 
+## 20. Strict model names and loading on demand (0.16.85)
+
+A model name is answered only by its own model when `[router] strict_models = true`; a model
+that is not loaded is loaded on demand when its route says `cold = "on_demand"`; and when no
+card is free the request fails with a typed error instead of queueing. The settings, the
+card-choice rule and the error body: `docs/design/ROUTER-CONFIG.md` 4.14.
+
+| Request | Answer |
+|---|---|
+| a loaded model's name | that model |
+| an on-demand model that is not loaded, a card is free | the card switches; the request is answered when the model is up (a stream gets progress notes meanwhile) |
+| the same, no card free | 503 `error.type = "model_busy"` with `model`, `reason`, `loaded`, `wait_header` |
+| the same, with `x-abhoth-wait: 1` | queues until a card is free, then as above |
+| `auto` or no model | the first live model; `x-abhoth-model` names it |
+| a known model that cannot be loaded here | 503 `model_not_loaded` (strict names) |
+| an unknown name | 404 `model_not_found`, pointing at `auto` (strict names) |
+
+A swapped card stays on the new model until a request needs another one: there is no idle
+timer unless `[on_demand] return_layout` is set.

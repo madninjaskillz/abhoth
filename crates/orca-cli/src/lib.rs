@@ -944,7 +944,8 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
         }
     }
     // --print does not auto-save (only the interactive loop does, after each turn).
-    let result = run_single_prompt_in_session(
+    let base_url = config.lm_studio.base_url.clone();
+    let mut result = match run_single_prompt_in_session(
         config,
         cwd,
         &prompt,
@@ -952,7 +953,33 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
         Some(&config_dir),
         restored,
     )
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            // The router refused the model name (not loaded and every card busy, unknown, not
+            // loadable): nobody can be asked here, so say what it said and fail.
+            let text = format!("{e:#}");
+            match print_mode_model_refusal(&text, &base_url) {
+                Some(lines) => {
+                    for l in lines {
+                        eprintln!("{l}");
+                    }
+                    return Ok(1);
+                }
+                None => return Err(e),
+            }
+        }
+    };
+    // A turn that produced nothing (no text, no tool call) did not succeed, whatever the
+    // server's status said.
+    let empty = print_mode_empty(&result);
+    if empty {
+        result.success = false;
+        eprintln!(
+            "Error: the model returned an empty reply (no text and no tool call). Check the model name and that it is loaded."
+        );
+    }
     if args.json_output {
         println!(
             "{}",
@@ -961,7 +988,28 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
     } else {
         println!();
     }
-    Ok(0)
+    Ok(if empty { 1 } else { 0 })
+}
+
+/// `--print`: what to say (on stderr) when the turn failed on one of the router's model-name
+/// refusals; `None` for every other error.
+pub(crate) fn print_mode_model_refusal(error_text: &str, base_url: &str) -> Option<Vec<String>> {
+    let body = error_text.find(": {").map(|i| &error_text[i + 2..])?;
+    let (kind, _) = orca_core::client::model_busy::model_refusal(body)?;
+    let (message, _) = render::friendly_errors::describe_message(error_text, base_url);
+    let mut lines = vec![format!("Error: {message}")];
+    if kind == "model_busy" {
+        lines.push(
+            "Nothing was sent to a model. Run it again later, name a loaded model in lmStudio.models, or run without -p to choose (wait, use a loaded model, cancel)."
+                .to_string(),
+        );
+    }
+    Some(lines)
+}
+
+/// `--print`: the turn ended with no reply text and no tool call.
+pub(crate) fn print_mode_empty(result: &SinglePromptResult) -> bool {
+    result.response.trim().is_empty() && result.tool_calls.as_ref().is_none_or(|t| t.is_empty())
 }
 
 /// The interactive REPL (`ReplLoop.RunAsync`), with the same session wiring as `--print`.

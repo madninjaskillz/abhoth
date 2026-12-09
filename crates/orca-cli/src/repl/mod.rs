@@ -5,6 +5,7 @@ pub mod agent_footer;
 pub mod command_parser;
 pub mod engine;
 pub mod line_editor;
+pub mod model_busy;
 pub mod observer;
 pub mod panel;
 pub mod permission;
@@ -505,10 +506,35 @@ impl Repl {
                 ));
                 TurnOutcome::Cancelled
             }
-            Some(Err(e)) => {
-                self.render_loop_error(&e);
-                TurnOutcome::Failed
-            }
+            Some(Err(e)) => match self.ask_model_busy(&e) {
+                // The router has no card free for the model: wait for one, use a loaded
+                // model, or stop. The user message is still the last one, so the turn is
+                // simply sent again.
+                Some(model_busy::BusyChoice::Wait) => {
+                    self.console
+                        .markup_line("[grey]Waiting for a card (Ctrl+C stops waiting)…[/]");
+                    let _wait = orca_core::client::model_busy::WaitGuard::on();
+                    return Box::pin(self.run_agent_turn_as(mode)).await;
+                }
+                Some(model_busy::BusyChoice::Use(model)) => {
+                    self.console.markup_line(&format!(
+                        "[grey]Using[/] [cyan]{}[/] [grey]from now on (/model changes it).[/]",
+                        escape(&model)
+                    ));
+                    self.use_model_from_now(&model);
+                    return Box::pin(self.run_agent_turn_as(mode)).await;
+                }
+                Some(model_busy::BusyChoice::Cancel) => {
+                    self.console.markup_line(
+                        "[yellow]Cancelled: the prompt was not answered. Send it again when a card is free.[/]",
+                    );
+                    TurnOutcome::Failed
+                }
+                None => {
+                    self.render_loop_error(&e);
+                    TurnOutcome::Failed
+                }
+            },
         };
         let status = self.status_info();
         self.panel.redraw(&self.state, &status);

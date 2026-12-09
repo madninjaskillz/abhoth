@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::{
-    Auto, AutoState, HOST, MovePlan, Ops, VmRef, VmStatus, auto_decide, cards_of, desired,
-    plan_move, plan_vm, reconcile_pins, run_move, run_vm_start, run_vm_stop, status_cmd,
+    Auto, AutoState, HOST, MovePlan, Ops, StepClock, VmRef, VmStatus, auto_decide, cards_of,
+    desired, plan_move, plan_vm, reconcile_pins, run_move, run_vm_start, run_vm_stop, status_cmd,
     vm_of_card, vm_ref, vms,
 };
 use crate::control::driver::Cmd;
@@ -40,6 +40,20 @@ pub struct State {
     moving: Mutex<Option<String>>,
 }
 
+impl State {
+    /// Why no engine switch may start now: a card move or a VM start/stop is running (the
+    /// on-demand loader asks before it takes a card). `None`: nothing is.
+    pub fn holding(&self) -> Option<String> {
+        if self.busy.try_lock().is_ok() {
+            return None;
+        }
+        Some(match lock(&self.moving).as_deref() {
+            Some(card) => format!("card {card} is being moved"),
+            None => "a VM start or stop".to_string(),
+        })
+    }
+}
+
 #[derive(Clone)]
 struct Seen {
     status: Result<VmStatus, String>,
@@ -63,6 +77,8 @@ struct LiveOps {
     a: OrchActions,
     job: String,
     who: String,
+    /// When the step before the next one ended (the job's start, for the first).
+    clock: StepClock,
 }
 
 #[async_trait]
@@ -159,8 +175,8 @@ impl Ops for LiveOps {
     }
 
     fn step(&self, title: &str, ok: bool, detail: &str) {
-        let now = now_s();
-        if let Ok(seq) = self.a.store.step_begin(&self.job, title, "", now) {
+        let (began, now) = self.clock.span(now_s());
+        if let Ok(seq) = self.a.store.step_begin(&self.job, title, "", began) {
             let _ = self.a.store.step_end(
                 &self.job,
                 seq,
@@ -431,6 +447,7 @@ impl OrchActions {
             a: self.clone(),
             job: job.clone(),
             who: who_s,
+            clock: StepClock::new(now_s()),
         };
         *lock(&self.res.moving) = Some(card.to_string());
         let (a, plan2, who2) = (self.clone(), plan.clone(), who.to_string());
@@ -520,6 +537,7 @@ impl OrchActions {
             a: self.clone(),
             job: job.clone(),
             who: who.to_string(),
+            clock: StepClock::new(now_s()),
         };
         // A start brings back the cards the stop took offline (its reason is on the card).
         let back: Vec<String> = if start {
@@ -592,6 +610,7 @@ impl OrchActions {
                 a: self.clone(),
                 job: job.clone(),
                 who: "auto".into(),
+                clock: StepClock::new(now_s()),
             };
             tracing::info!(job = %job, "lifecycle auto: {}", plan.summary);
             let r = if start {

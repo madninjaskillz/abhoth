@@ -133,6 +133,12 @@ pub struct RouterSection {
     /// sees what runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_state_dir: Option<String>,
+    /// A model name is only ever answered by its own model: a name with no route is refused
+    /// (404 `model_not_found`, pointing at `auto`) and a model that is neither loaded nor
+    /// loadable is a 503 `model_not_loaded`. Off (the default): such names go to the first
+    /// live model, as `auto` does.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_models: bool,
 }
 
 impl Default for RouterSection {
@@ -146,6 +152,7 @@ impl Default for RouterSection {
             timezone: "Europe/London".into(),
             limits: Limits::default(),
             legacy_state_dir: None,
+            strict_models: false,
         }
     }
 }
@@ -2111,6 +2118,12 @@ impl Default for PlacementSection {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct OnDemandSection {
+    /// Off: a model that is not loaded is refused, never loaded (per card: `cards.X.on_demand`).
+    pub enabled: bool,
+    /// No card can switch now (all busy, leased, just switched, another switch running):
+    /// `fail` answers 503 `model_busy` at once unless the request carries `x-abhoth-wait`;
+    /// `wait` queues every request up to `queue_seconds`.
+    pub when_busy: WhenBusy,
     pub queue_seconds: u64,
     pub min_stay_seconds: u64,
     pub idle_grace_seconds: u64,
@@ -2131,6 +2144,8 @@ pub struct OnDemandSection {
 impl Default for OnDemandSection {
     fn default() -> Self {
         Self {
+            enabled: true,
+            when_busy: WhenBusy::Fail,
             queue_seconds: 300,
             min_stay_seconds: 300,
             idle_grace_seconds: 10,
@@ -2142,6 +2157,24 @@ impl Default for OnDemandSection {
             stream_note: "reasoning".into(),
             return_layout: None,
             return_idle_seconds: 600,
+        }
+    }
+}
+
+/// `[on_demand] when_busy`.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenBusy {
+    #[default]
+    Fail,
+    Wait,
+}
+
+impl WhenBusy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WhenBusy::Fail => "fail",
+            WhenBusy::Wait => "wait",
         }
     }
 }

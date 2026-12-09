@@ -281,6 +281,8 @@ pub fn apply_on_demand(cfg: &ControlConfig, server: &str, od: &mut crate::config
     od.failure_hold_seconds = s.failure_hold_seconds;
     od.allow_both_cards = s.allow_both_cards;
     od.stream_note = s.stream_note.clone();
+    od.load_off = !s.enabled;
+    od.when_busy = s.when_busy.as_str().into();
     od.exclude_cards = cfg
         .cards
         .iter()

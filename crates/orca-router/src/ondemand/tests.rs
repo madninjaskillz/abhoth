@@ -518,3 +518,133 @@ fn gate_off_is_todays_behaviour() {
     od.control_gate = true;
     assert!(crate::ondemand::gate(&od, &adm, &lim, NOW).is_err());
 }
+
+// ── 0.16.85: strict names, load on demand ────────────────────────────────────────────────────
+
+fn gated() -> OnDemandConfig {
+    OnDemandConfig {
+        control_gate: true,
+        ..cfg()
+    }
+}
+
+#[test]
+fn with_the_control_plane_an_offline_card_is_skipped_not_a_blocker() {
+    // B is offline (an admin took it offline, or it is being moved): A, idle, switches
+    let c = Call {
+        cfg: gated(),
+        ..with(&[("B", "offline", Some(1.0))])
+    };
+    assert_eq!(card_of(&run(TARGET, c)), "A");
+    // ...and never B, even when A is busy
+    let c = Call {
+        cfg: gated(),
+        ..with(&[("B", "offline", Some(1.0)), ("A", "busy", Some(1.0))])
+    };
+    let d = run(TARGET, c);
+    assert!(
+        matches!(&d, Decision::Wait { switching: false, reason, .. }
+            if reason.contains("card B is offline") && reason.contains("card A is busy")),
+        "{d:?}"
+    );
+    // without the control plane (layoutctl) an offline card still stops every switch
+    let d = run(TARGET, with(&[("B", "offline", Some(1.0))]));
+    assert_eq!(d.action(), "block", "{d:?}");
+}
+
+#[test]
+fn an_offline_card_that_runs_the_model_is_not_live() {
+    let mut c = Call {
+        cfg: gated(),
+        cards: cards(INKLING, TARGET, &[("B", "offline", Some(1.0))]),
+        ..Call::default()
+    };
+    assert_eq!(card_of(&run(TARGET, c)), "A");
+    c = Call {
+        cfg: gated(),
+        cards: cards(INKLING, TARGET, &[]),
+        ..Call::default()
+    };
+    assert_eq!(
+        run(TARGET, c),
+        Decision::Live {
+            cards: vec!["B".into()]
+        }
+    );
+}
+
+#[test]
+fn loading_turned_off_refuses_a_cold_model_and_serves_a_live_one() {
+    let off = || OnDemandConfig {
+        load_off: true,
+        ..gated()
+    };
+    let d = run(
+        TARGET,
+        Call {
+            cfg: off(),
+            ..Call::default()
+        },
+    );
+    assert!(
+        matches!(&d, Decision::Block { reason, .. } if reason.contains("enabled = false")),
+        "{d:?}"
+    );
+    let d = run(
+        TARGET,
+        Call {
+            cfg: off(),
+            cards: cards(TARGET, INKLING, &[]),
+            ..Call::default()
+        },
+    );
+    assert_eq!(d.action(), "live");
+}
+
+#[test]
+fn a_running_move_or_switch_is_never_joined_by_another() {
+    // what the hold hook reports (a card move, a VM start/stop) is a running job to decide()
+    let d = run(
+        TARGET,
+        Call {
+            cfg: gated(),
+            job: Some(Job {
+                state: "running".into(),
+                layout: "card B is being moved".into(),
+            }),
+            ..Call::default()
+        },
+    );
+    assert!(
+        matches!(&d, Decision::Wait { switching: false, reason, .. }
+            if reason.contains("card B is being moved")),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn two_models_asked_at_once_never_take_a_busy_card() {
+    // A serves requests for X, B has just been switched to Y for the request that asked
+    // (min stay, and its waiters make it busy): a request for a third model gets no card
+    let c = Call {
+        cfg: gated(),
+        cards: cards(
+            INKLING,
+            "other-model",
+            &[("A", "busy", Some(1.0)), ("B", "busy", Some(1.0))],
+        ),
+        ..Call::default()
+    };
+    let d = run(TARGET, c);
+    assert!(
+        matches!(
+            &d,
+            Decision::Wait {
+                switching: false,
+                card: None,
+                ..
+            }
+        ),
+        "{d:?}"
+    );
+}

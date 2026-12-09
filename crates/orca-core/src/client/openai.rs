@@ -840,14 +840,21 @@ impl OpenAiClient {
 
     async fn send(&self, body: &Value) -> Result<reqwest::Response, ChatError> {
         let url = self.endpoint();
-        let req = self
+        let mut req = self
             .http
             .post(&url)
             .bearer_auth(&self.settings.api_key)
             .json(body);
-        let response = tokio::time::timeout(self.settings.request_timeout, req.send())
+        // The user chose to wait for a card (the router's `model_busy`): queue, don't fail.
+        // A request that is not streamed has no headers until the card is free and loaded.
+        let mut limit = self.settings.request_timeout;
+        if super::model_busy::waiting() {
+            req = req.header(super::model_busy::WAIT_HEADER, "1");
+            limit = limit.max(Duration::from_secs(1800));
+        }
+        let response = tokio::time::timeout(limit, req.send())
             .await
-            .map_err(|_| ChatError::Timeout(self.settings.request_timeout))?
+            .map_err(|_| ChatError::Timeout(limit))?
             .map_err(|source| ChatError::Transport {
                 url: url.clone(),
                 source,

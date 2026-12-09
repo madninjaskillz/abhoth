@@ -65,6 +65,25 @@ pub fn describe_message(message: &str, endpoint: &str) -> (String, Option<String
         );
     }
 
+    // The router's own refusals about the model name say what to do: show them as they are.
+    if let Some((kind, text)) = message
+        .find(": {")
+        .and_then(|i| orca_core::client::model_busy::model_refusal(&message[i + 2..]))
+    {
+        let hint = match kind.as_str() {
+            "model_busy" => {
+                "Wait for a card, pick a loaded model with /model, or send the prompt again later."
+            }
+            "model_not_found" | "model_not_loaded" => {
+                "Pick another model with /model, or use `auto` for whichever model is loaded."
+            }
+            _ => {
+                "The router could not load the model now — try again later, or pick another with /model."
+            }
+        };
+        return (text, Some(hint.to_string()));
+    }
+
     if let Some(code) = HTTP_STATUS
         .captures(message)
         .and_then(|c| c[1].parse::<u16>().ok())
@@ -208,6 +227,30 @@ mod tests {
         assert!(m.contains("HTTP 404"));
         assert_eq!(m, "http://x/v1 returned HTTP 404 (NotFound).");
         assert!(hint.is_some());
+    }
+
+    #[test]
+    fn the_routers_model_refusals_are_shown_in_its_own_words() {
+        let body = r#"{"error":{"message":"flash-next is not loaded and no card is free to load it now (card A is busy); loaded now: qwen4-35b-a3b.","type":"model_busy","code":503,"model":"flash-next","loaded":[]}}"#;
+        let (m, h) = describe_message(
+            &format!("HTTP 503 from http://r:8010/v1/chat/completions: {body}"),
+            "http://r:8010/v1",
+        );
+        assert!(m.starts_with("flash-next is not loaded"), "{m}");
+        assert!(h.unwrap().contains("/model"));
+        let body = r#"{"error":{"message":"unknown model: model=old. Ask for `auto`.","type":"model_not_found","code":404}}"#;
+        let (m, h) = describe_message(
+            &format!("HTTP 404 from http://r:8010/v1/chat/completions: {body}"),
+            "",
+        );
+        assert!(m.starts_with("unknown model"), "{m}");
+        assert!(h.unwrap().contains("auto"));
+        // any other 503 keeps the status line
+        let (m, _) = describe_message(
+            r#"HTTP 503 from http://r/v1/chat/completions: {"error":{"message":"x","type":"service_unavailable"}}"#,
+            "http://r/v1",
+        );
+        assert!(m.contains("HTTP 503"), "{m}");
     }
 
     #[test]

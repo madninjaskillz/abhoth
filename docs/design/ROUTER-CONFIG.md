@@ -1338,9 +1338,20 @@ answers the plan: `affected` (every card that goes offline), `interrupts` (those
 5. the cards come back online and the router waits for their engines (`engine_ready_seconds`;
    a slow one is reported in the job, it does not fail it).
 
-If step 3 fails, hostd has rolled the card back or forward to a consistent place; the router
-brings every card back to the state it had, keeps the old setting, and the job fails with the
-host's last lines.
+If step 3 fails, hostd has rolled the card back or forward to a consistent place, which may be
+the place that was asked for, and may have sent other cards home (a VM that does not come back
+loses every card in it). The router therefore asks the host where each affected card is now
+(`vm status`) and makes the settings and pins say the same: always for the card that was
+moved, and for any other card the failure moved. A reboot then leaves every card where it is.
+If the host does not answer, the pin goes back to what the move started from and the setting
+is unchanged. Every card returns to the online or offline state it had, and the job fails with
+the reason and where the cards are: `the move of card A to the host failed: VM 900 never
+reported card B's telemetry; the card is back on the host. Now card A is on the host, card B
+is on the host: the settings and pins say so; ...`. The reason is hostd's last word on stderr,
+not the tail of its output; the failed step keeps the whole output.
+
+A step's `seconds` run from the end of the step before it (the first: from the job's start),
+in whole seconds.
 
 **A wedged card does not block its own rescue.** If an engine in the *running VM* will not
 stop (the offline change is refused, or the engine is still there after `engine_stop_seconds`),
@@ -1384,6 +1395,92 @@ then the calls fail with hostctl's "not in the allowlist" and nothing is moved.
 **Web UI.** Inference page: each card's menu has "Move to host Docker…" / "Move to VM ……", a
 line under the cards says where each runs, and each VM has a row with its state, cards,
 lifecycle and Start/Stop. Every action opens the plan first and names the cards it interrupts.
+
+### 4.14 Strict model names and loading on demand (0.16.85)
+
+Before 0.16.85 a model name the router did not offer, or one whose model ran nowhere, was
+answered by the first live model (what `auto` does), and several old names (`jarvis-brain`,
+`qwen3.8-27b-coder`, …) were deployments over "whatever the cards serve". A request for
+`qwen3.8-flash-next` could be answered by Qwen4. Three settings change that.
+
+**Strict names.**
+
+```toml
+[router]
+strict_models = true          # default false: unknown names go to the first live model
+```
+
+With it, a name is only ever answered by its own model:
+
+| Asked for | Answer |
+|---|---|
+| a name with a deployment (its model runs, or it is an on-demand route) | that model |
+| `auto`, or no `model` | the first route with a live local card; `x-abhoth-model` says which |
+| a route of this router whose model runs nowhere and is not `cold = "on_demand"` | 503 `model_not_loaded` |
+| any other name | 404 `model_not_found`; the message names `auto` |
+
+Both errors carry `error.loaded` (`[{card, model, name}]`: what the local cards serve and the
+name to ask for). Strict names do not remove old names by themselves: a deployment in
+`router.json` over cards A and B still answers with whatever they serve. Delete those entries
+(and their `pool = "live"` routes) and point the clients that want "whatever is loaded" at `auto`.
+
+**Loading on demand.** A route with `cold = "on_demand"` is loaded when it is asked for and
+runs nowhere: the router switches one card to it and answers once it is up.
+
+```toml
+[routes.qwen4-35b-a3b]
+cold = "on_demand"
+allow_user_switch = true      # needed for access = "users" below
+targets = [{ model = "qwen4-35b-a3b" }]
+[routes.qwen4-35b-a3b.on_demand]
+layout_from = "pick"
+cards = ["A", "B"]
+access = "users"              # who may cause a load: users, admins (default) or keys:<names>
+pick = { engine = "ninfer-merged", profile = "ninfer-qwen4-1card-shm" }
+
+[on_demand]
+enabled = true                # false: nothing is ever loaded on demand (live models still serve)
+when_busy = "fail"            # or "wait"
+min_stay_seconds = 300        # a card that has just switched is not switched again this soon
+idle_grace_seconds = 10       # ...nor one that answered a request this recently
+max_switches_per_hour = 4     # 0 = no limit (also max_switches_per_principal_per_hour)
+# return_layout unset: a card stays on what was loaded until a request needs another model
+
+[cards.A]
+on_demand = true              # false: this card is never the one that switches
+```
+
+Which card: one that is online, has `on_demand = true`, has no request in flight, holds no
+lease, is past its minimum stay, and may run the model; of those, the model's primary engine
+first, then the card idle longest. Never picked: a card that is offline (taken offline, off
+in its layout, or in the middle of a move, 4.13), and a card that runs a model other requests
+are waiting for (the card a load has just brought up belongs to the requests that asked for
+it). While a card moves or a VM starts or stops, and while another switch runs, no load
+starts. Requests in flight are never interrupted, and the last card of a model that still has
+requests in flight is therefore never taken. Requests for the same model share one switch.
+
+**No card free.** `when_busy = "fail"` (the default): the request gets, at once and as an HTTP
+status even when it asked for a stream,
+
+```json
+{"error": {"type": "model_busy", "code": 503, "retry_after": 30,
+  "model": "flash-next", "reason": "card A is busy; card B is busy",
+  "loaded": [{"card": "A", "model": "qwen4-35b-a3b", "name": "qwen4-35b-a3b"}],
+  "wait_header": "x-abhoth-wait", "message": "…"}}
+```
+
+A client then has three ways on: send the request again with `x-abhoth-wait: 1` (or a number
+of seconds) to queue until a card is free and the model is loaded, ask for a name in `loaded`
+(or `auto`), or stop. `when_busy = "wait"` queues every request for `queue_seconds` without
+the header (the behaviour before 0.16.85). The abhoth client shows the three choices in an
+interactive session; `abhoth -p` prints the router's message and exits 1.
+
+Unchanged: only a caller with a key may cause a load (`anonymous_lan` callers cannot), the
+06:45-07:30 UK quiet window, the guards (video, bench, music), and the 60 s hold after a load
+that failed. Those refusals are 503 `ondemand_unavailable`, as before.
+
+**An older router refuses these keys** (`strict_models`, `[on_demand] enabled`, `when_busy`):
+remove them before going back to 0.16.84.
 
 ## 5. Engine lifecycle and layout switches
 

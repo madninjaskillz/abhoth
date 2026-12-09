@@ -189,6 +189,12 @@ pub fn decide(
     if !live.is_empty() {
         return Decision::Live { cards: live };
     }
+    if cfg.load_off {
+        return Decision::Block {
+            reason: "on-demand loading is off on this router ([on_demand] enabled = false)".into(),
+            retry: 3600,
+        };
+    }
     if md.per_card.is_empty() && md.engine.is_empty() {
         return Decision::Block {
             reason: format!(
@@ -212,7 +218,16 @@ pub fn decide(
     // With the control plane (the gate) the layouts runner and its guards file are gone: the
     // switch itself re-reads the guard board (Action::OnDemand), so no file is not "stale".
     let stale = !cfg.control_gate && guards.is_none_or(|g| now - g.at > 45.0);
-    let b = blockers(guards.unwrap_or(&Guards::default()), quiet, hold, &offline);
+    // With the control plane an offline card (taken offline by an admin, switched off by its
+    // layout, or in the middle of a move to or from its VM) is simply never picked: the other
+    // cards may still switch. Without it (layoutctl), any offline card stops every switch.
+    let none: Vec<String> = Vec::new();
+    let b = blockers(
+        guards.unwrap_or(&Guards::default()),
+        quiet,
+        hold,
+        if cfg.control_gate { &none } else { &offline },
+    );
     if !b.is_empty() {
         return Decision::Block {
             reason: b
@@ -238,6 +253,10 @@ pub fn decide(
         // D152: only cards the router's placement allows (empty: any card, the old pick).
         if !md.per_card.is_empty() && !md.per_card.contains_key(c) {
             why.push(format!("card {c} can't run {target}"));
+            continue;
+        }
+        if v.offline {
+            why.push(format!("card {c} is offline"));
             continue;
         }
         if v.excluded {
@@ -402,6 +421,32 @@ struct Inner {
     load: HashMap<String, (Option<bool>, Option<f64>)>,
     recent: VecDeque<Value>,
     noted: HashMap<String, (String, String)>,
+    /// catalog model -> requests waiting in [`handle`] for it (asked for it while it was not
+    /// live). A card that runs a model with waiters counts as busy: the card a switch has
+    /// just brought up for them is not taken for another model before they are served.
+    waiting: HashMap<String, usize>,
+}
+
+/// Why no on-demand switch may start now, when something outside this module holds the cards
+/// (a card move, a VM start or stop): `None` = nothing does.
+pub type HoldReason = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// One request waiting for `model` (see `Inner::waiting`); gone when dropped.
+pub struct Waiter {
+    st: Arc<AppState>,
+    model: String,
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        let mut g = self.st.ext.ondemand.inner.lock().unwrap();
+        if let Some(n) = g.waiting.get_mut(&self.model) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                g.waiting.remove(&self.model);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -413,9 +458,27 @@ pub struct Coordinator {
     /// The in-process orchestrator (set only with `control.enabled`): switches go there
     /// instead of the profiles API.
     pub switcher: std::sync::OnceLock<Arc<dyn crate::switch::ondemand_switch::OnDemandSwitcher>>,
+    /// Set by the control plane: a card move or a VM start/stop is running (no switch then).
+    pub hold: std::sync::OnceLock<HoldReason>,
 }
 
 impl Coordinator {
+    /// Count one request waiting for `model` until the returned guard is dropped.
+    pub fn wait_for(st: &Arc<AppState>, model: &str) -> Waiter {
+        *st.ext
+            .ondemand
+            .inner
+            .lock()
+            .unwrap()
+            .waiting
+            .entry(model.to_string())
+            .or_insert(0) += 1;
+        Waiter {
+            st: st.clone(),
+            model: model.to_string(),
+        }
+    }
+
     /// A card's engine as last polled: (processing now, when last seen processing).
     pub fn polled(&self, card: &str) -> (Option<bool>, Option<f64>) {
         self.inner
@@ -522,9 +585,14 @@ async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
     let od = &snap.config.on_demand;
     let names: Vec<String> = snap.config.upstreams.keys().cloned().collect();
     let live = read_json(od.live_file.as_deref()).unwrap_or(Value::Null);
-    let (jobs, changed, load) = {
+    let (jobs, changed, load, waiting) = {
         let g = st.ext.ondemand.inner.lock().unwrap();
-        (g.jobs.clone(), g.changed.clone(), g.load.clone())
+        (
+            g.jobs.clone(),
+            g.changed.clone(),
+            g.load.clone(),
+            g.waiting.clone(),
+        )
     };
     let changes = last_changes(&live, &jobs, &changed, &names);
     let mut cards = BTreeMap::new();
@@ -532,7 +600,11 @@ async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
         let rt = st.card(c);
         let (polled, last_polled) = load.get(c).cloned().unwrap_or((None, None));
         // without polling, the router's own in-flight count is the load
-        let busy = if rt.inflight > 0 {
+        let awaited = u
+            .catalog_model
+            .as_ref()
+            .is_some_and(|m| waiting.get(m).is_some_and(|n| *n > 0));
+        let busy = if rt.inflight > 0 || awaited {
             Some(true)
         } else if od.poll_slots {
             polled
@@ -582,6 +654,14 @@ async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
                     .to_string(),
             })
     };
+    // A card move or a VM start/stop holds the cards like a running switch does.
+    let job = job.or_else(|| {
+        let reason = st.ext.ondemand.hold.get().and_then(|h| h())?;
+        Some(Job {
+            state: "running".into(),
+            layout: reason,
+        })
+    });
     let leases = if snap.config.slots.enabled {
         Some(st.ext.registry.held(snap))
     } else if let Some(u) = &od.pig_slots_url {
@@ -1001,6 +1081,114 @@ fn fail_body(status: u16, msg: &str, retry: u64, etype: &str) -> Value {
     json!({"error": {"message": msg, "type": etype, "code": status, "retry_after": retry}})
 }
 
+/// The request header that opts in to waiting for a card (`when_busy = "fail"`): `1`, `true`
+/// or a number of seconds (at most the router's request timeout).
+pub const WAIT_HEADER: &str = "x-abhoth-wait";
+
+/// `Some(seconds)` when the request asks to wait for a card: the header's number, else
+/// `queue_seconds`. `None`: it did not ask.
+fn wait_opt_in(headers: &HeaderMap, snap: &Snapshot) -> Option<u64> {
+    let v = headers
+        .get(WAIT_HEADER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .to_ascii_lowercase();
+    let default = snap.config.on_demand.queue_seconds;
+    match v.as_str() {
+        "" | "0" | "false" | "no" | "off" => None,
+        "1" | "true" | "yes" | "on" => Some(default),
+        n => Some(
+            n.parse::<u64>()
+                .unwrap_or(default)
+                .min(snap.config.settings.timeout_seconds.max(1)),
+        ),
+    }
+}
+
+/// What the local cards serve now, for an error a client can act on: `card`, the catalog
+/// `model`, and the `name` to ask for to get it (the route's name).
+pub fn loaded_models(snap: &Snapshot) -> Vec<Value> {
+    let od = &snap.config.on_demand;
+    snap.config
+        .upstreams
+        .iter()
+        .filter(|(_, u)| u.online && !u.held && !u.cloud && !u.is_virtual())
+        .filter_map(|(c, u)| {
+            let model = u.catalog_model.clone()?;
+            let name =
+                if od.models.contains_key(&model) || !snap.deployments_named(&model).is_empty() {
+                    model.clone()
+                } else {
+                    od.models
+                        .iter()
+                        .find(|(_, m)| m.model == model)
+                        .map(|(n, _)| n.clone())
+                        .or_else(|| {
+                            snap.config
+                                .deployments
+                                .iter()
+                                .find(|d| !d.relay && d.cards.contains(c))
+                                .map(|d| d.name.clone())
+                        })
+                        .unwrap_or_else(|| model.clone())
+                };
+            Some(json!({"card": c, "model": model, "name": name}))
+        })
+        .collect()
+}
+
+/// 503 `model_busy`: the model is not loaded and no card can switch to it now. A client can
+/// tell it from every other refusal by `error.type`, and act on it: send the request again
+/// with `x-abhoth-wait` (queue for a card), ask for one of `error.loaded` (or `auto`), or stop.
+pub fn busy_body(snap: &Snapshot, target: &str, reason: &str) -> Value {
+    let loaded = loaded_models(snap);
+    let names: Vec<String> = loaded
+        .iter()
+        .filter_map(|l| l["name"].as_str().map(str::to_string))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let now = if names.is_empty() {
+        "nothing is loaded".to_string()
+    } else {
+        format!("loaded now: {}", names.join(", "))
+    };
+    json!({"error": {
+        "message": format!(
+            "{target} is not loaded and no card is free to load it now ({reason}); {now}. \
+             Send the request again with the header `{WAIT_HEADER}: 1` to wait for a card, \
+             ask for a loaded model (or `auto`), or try later."
+        ),
+        "type": "model_busy",
+        "code": 503,
+        "retry_after": 30,
+        "model": target,
+        "reason": reason,
+        "loaded": loaded,
+        "wait_header": WAIT_HEADER,
+    }})
+}
+
+fn busy_response(snap: &Snapshot, target: &str, reason: &str) -> Response {
+    let mut r = proxy::json_response(503, &busy_body(snap, target, reason));
+    r.headers_mut()
+        .insert("retry-after", axum::http::HeaderValue::from_static("30"));
+    r
+}
+
+/// The deployment that serves `target` on `cards` now: the route's own (with the running
+/// profile's window, sampling and effort rules) once the overlay has one, else the on-demand
+/// name pointed at the cards.
+fn serving_deployment(snap: &Snapshot, dep: &Deployment, cards: &[String]) -> Deployment {
+    snap.deployments_named(&dep.name)
+        .into_iter()
+        .map(|(_, d)| d)
+        .find(|d| !d.relay && cards.iter().any(|c| d.cards.contains(c)))
+        .cloned()
+        .unwrap_or_else(|| live_deployment(snap, dep, cards))
+}
+
 fn wait_text(target: &str, d: &Decision) -> String {
     match d {
         Decision::Wait {
@@ -1057,8 +1245,55 @@ pub async fn handle(
         .map(str::to_string)
         .unwrap_or_else(|| ctx.client.clone());
     rec.set("ondemand", true);
+    // The first decision is made before any byte goes back, so a refusal is an HTTP status
+    // (and JSON) for a streaming request too, not an event inside a 200 stream.
+    let snap0 = st.snapshot();
+    let opted = wait_opt_in(&headers, &snap0);
+    let patient = opted.is_some() || snap0.config.on_demand.when_busy != "fail";
+    let queue_secs = opted.unwrap_or(snap0.config.on_demand.queue_seconds);
+    if opted.is_some() {
+        rec.set("waitOptIn", true);
+    }
+    match ensure(&st, &snap0, &adm, &target, &who).await {
+        Decision::Unknown { reason } => {
+            return proxy::finish_resp(
+                &st,
+                rec,
+                started,
+                &target,
+                proxy::error(404, &reason, "invalid_request_error", None),
+            );
+        }
+        Decision::Block { reason, retry } => {
+            let msg = format!("{target} is not live and can't be switched in now: {reason}");
+            let mut r =
+                proxy::json_response(503, &fail_body(503, &msg, retry, "ondemand_unavailable"));
+            if let Ok(v) = retry.to_string().parse() {
+                r.headers_mut().insert("retry-after", v);
+            }
+            return proxy::finish_resp(&st, rec, started, &target, r);
+        }
+        Decision::Wait {
+            switching: false,
+            reason,
+            ..
+        } if !patient => {
+            rec.set("busy", reason.clone());
+            let r = busy_response(&snap0, &target, &reason);
+            return proxy::finish_resp(&st, rec, started, &target, r);
+        }
+        _ => {}
+    }
+    // From here the request waits for its model: the card that comes up for it is its own.
+    let waiter = snap0
+        .config
+        .on_demand
+        .models
+        .get(&target)
+        .map(|m| Coordinator::wait_for(&st, &m.model));
     if !stream {
         // wait in the handler, then forward
+        let _waiter = waiter;
         let t0 = Instant::now();
         let mut switch_t0: Option<Instant> = None;
         loop {
@@ -1066,7 +1301,7 @@ pub async fn handle(
             let d = ensure(&st, &snap, &adm, &target, &who).await;
             match d {
                 Decision::Live { cards } => {
-                    let live = live_deployment(&snap, &dep, &cards);
+                    let live = serving_deployment(&snap, &dep, &cards);
                     return proxy::forward_cards(
                         &st,
                         &snap,
@@ -1117,12 +1352,13 @@ pub async fn handle(
                             );
                             return proxy::finish_resp(&st, rec, started, &target, r);
                         }
-                    } else if switch_t0.is_none()
-                        && t0.elapsed().as_secs() > snap.config.on_demand.queue_seconds
-                    {
+                    } else if switch_t0.is_none() && !patient {
+                        rec.set("busy", reason.clone());
+                        let r = busy_response(&snap, &target, &reason);
+                        return proxy::finish_resp(&st, rec, started, &target, r);
+                    } else if switch_t0.is_none() && t0.elapsed().as_secs() > queue_secs {
                         let msg = format!(
-                            "no card could switch to {target} within {} s: {reason}",
-                            snap.config.on_demand.queue_seconds
+                            "no card could switch to {target} within {queue_secs} s: {reason}"
                         );
                         let r = proxy::json_response(
                             503,
@@ -1140,6 +1376,7 @@ pub async fn handle(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     let st2 = st.clone();
     tokio::spawn(async move {
+        let _waiter = waiter;
         let t0 = Instant::now();
         let mut switch_t0: Option<Instant> = None;
         let mut last_note: Option<String> = None;
@@ -1168,7 +1405,7 @@ pub async fn handle(
                         ))
                         .await;
                     }
-                    let live = live_deployment(&snap, &dep, cards);
+                    let live = serving_deployment(&snap, &dep, cards);
                     let resp = proxy::forward_cards(
                         &st2,
                         &snap,
@@ -1232,6 +1469,22 @@ pub async fn handle(
                     );
                     return;
                 }
+                Decision::Wait {
+                    switching: false,
+                    reason,
+                    ..
+                } if !patient && switch_t0.is_none() => {
+                    // (after the first decision: the card it was about to take went busy)
+                    let _ = send(sse(&busy_body(&snap, &target, reason))).await;
+                    proxy::finish_resp(
+                        &st2,
+                        rec,
+                        started,
+                        &target,
+                        proxy::json_response(503, &Value::Null),
+                    );
+                    return;
+                }
                 Decision::Wait { switching, .. } => {
                     let over = if *switching {
                         switch_t0
@@ -1240,8 +1493,7 @@ pub async fn handle(
                             .as_secs()
                             > snap.config.on_demand.switch_timeout_seconds
                     } else {
-                        switch_t0.is_none()
-                            && t0.elapsed().as_secs() > snap.config.on_demand.queue_seconds
+                        switch_t0.is_none() && t0.elapsed().as_secs() > queue_secs
                     };
                     if over {
                         let _ = send(fail(
