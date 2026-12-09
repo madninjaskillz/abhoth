@@ -19,6 +19,8 @@
 #     (hostd vm-watchdog quiet; the router has no call for that alone), ./install.sh runs in the
 #     guest as upstream wrote it, the VM restarts through the router (POST .../vm/stop, start),
 #     the new driver is verified, the cards come back and each answers a completion.
+#   * A VM that is stopped, or runs without a card, is not in use: the run does nothing, sends
+#     no alert and exits 0. The updater never starts the VM.
 #   * Any failure after the install: `qm rollback` to the disk-only snapshot taken before the
 #     run (driver, kernel and pin together), cards back online, service checked, alert.
 #   * The NVIDIA userspace and the stock 580.178.04 sources are never changed: an upstream that
@@ -526,6 +528,12 @@ flock -n 9 || { log "another run holds the lock: not started"; exit 1; }
 st=$(vm_status)
 if [ "$st" != running ]; then
     log "VM $VM is '${st:-unknown}', not running: nothing to update (the updater never starts it)"
+    exit 0
+fi
+# A running VM that holds no card (every card lives on the host) is not in use: no build, no
+# restart, no alert. The guest driver stays as it is until a card moves back and a run finds it.
+if [ -z "$(vm_cards)" ] && [ "$SETUP" = 0 ]; then
+    log "VM not in use, skipping: VM $VM runs but holds no card (nothing to update, nothing changed)"
     exit 0
 fi
 guest_up || { alert "nvdriver update: guest unreachable" "VM $VM runs but $GUEST does not answer ssh; nothing was changed."; exit 1; }
