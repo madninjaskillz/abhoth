@@ -187,7 +187,7 @@ impl ProfileCommand {
             }
             let minutes = ((plan.estimate_seconds as f64 / 60.0).ceil() as i32).max(1);
             let question = format!(
-                "Switch the server to layout [cyan]{}[/] (live: {})? This [yellow]{}[/], about {minutes} min.",
+                "Switch the server to layout [accent]{}[/] (live: {})? This [yellow]{}[/], about {minutes} min.",
                 escape(&layout),
                 escape(plan.live.as_deref().unwrap_or("unknown")),
                 escape(plan.effect.as_deref().unwrap_or("restarts model servers"))
@@ -273,7 +273,7 @@ impl ProfileCommand {
             console.markup_line(&format!("[red]{}[/]", escape(&e)));
         }
         console.markup_line(&format!(
-            "[grey]Switching this session to profile[/] [cyan]{}[/][grey]; the conversation carries on.[/]",
+            "[grey]Switching this session to profile[/] [accent]{}[/][grey]; the conversation carries on.[/]",
             escape(name)
         ));
         Some(ProfileRestart::new(name))
@@ -325,7 +325,7 @@ fn fetched_at(catalog: &ProfileCatalog) -> String {
 fn list(console: &Console, config: &OrcaConfig, catalog: &ProfileCatalog) {
     let live = catalog.live.as_ref();
     let mut line = format!(
-        "[grey]Live server layout:[/] [cyan]{}[/]",
+        "[grey]Live server layout:[/] [accent]{}[/]",
         escape(live.and_then(|l| l.layout.as_deref()).unwrap_or("unknown"))
     );
     if let Some(t) = live.and_then(|l| l.title.as_deref()) {
@@ -363,7 +363,7 @@ fn list(console: &Console, config: &OrcaConfig, catalog: &ProfileCatalog) {
             "[yellow]switch[/]".to_string()
         };
         table.row(&[
-            if active { "[cyan]●[/]" } else { "" }.to_string(),
+            if active { "[accent]●[/]" } else { "" }.to_string(),
             escape(name),
             escape(p.layout.as_deref().unwrap_or("(none)")),
             fits,
@@ -384,7 +384,7 @@ fn show(console: &Console, catalog: &ProfileCatalog, name: Option<&str>) {
         return;
     };
     console.markup_line(&format!(
-        "[cyan]{}[/] — {}",
+        "[accent]{}[/] — {}",
         escape(name),
         escape(p.title.as_deref().unwrap_or(""))
     ));

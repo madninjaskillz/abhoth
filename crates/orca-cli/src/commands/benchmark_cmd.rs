@@ -240,7 +240,7 @@ async fn run_models(
     model_filter: Option<&[String]>,
 ) {
     console.markup_line(&format!(
-        "[bold cyan]Starting model benchmark ({runs_per_model} run(s) per model)...[/]"
+        "[bold accent]Starting model benchmark ({runs_per_model} run(s) per model)...[/]"
     ));
     console.blank();
     let Some(models) = discover_and_filter(console, &session.config, model_filter, 1).await else {
@@ -278,8 +278,9 @@ async fn run_pair(
     state: &ReplState,
     model_filter: &[String],
 ) {
-    console
-        .markup_line("[bold cyan]Starting pair benchmark (every ordered model combination)...[/]");
+    console.markup_line(
+        "[bold accent]Starting pair benchmark (every ordered model combination)...[/]",
+    );
     console.blank();
     let Some(models) = discover_and_filter(console, &session.config, Some(model_filter), 2).await
     else {
@@ -734,7 +735,7 @@ fn outcome(correct: Option<bool>) -> &'static str {
 /// `RenderResultsTable`.
 pub fn render_results_table(console: &Console, results: &[ModelResult]) {
     console.blank();
-    write_rule(console, "[bold cyan]Benchmark Results[/]", false);
+    write_rule(console, "[bold accent]Benchmark Results[/]", false);
     let mut table = Table::new()
         .expand()
         .column("[bold]Model[/]")
@@ -799,7 +800,7 @@ pub fn render_results_table(console: &Console, results: &[ModelResult]) {
 /// `RenderPairResultsTable`.
 pub fn render_pair_results_table(console: &Console, results: &[PairRunResult]) {
     console.blank();
-    write_rule(console, "[bold cyan]Pair Benchmark Results[/]", false);
+    write_rule(console, "[bold accent]Pair Benchmark Results[/]", false);
     let mut table = Table::new()
         .expand()
         .column("[bold]Primary[/]")

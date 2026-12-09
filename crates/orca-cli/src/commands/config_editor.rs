@@ -439,7 +439,7 @@ fn prompt_model_priority_list(
                 .enumerate()
                 .map(|(i, m)| {
                     format!(
-                        "  [cyan]{}.[/] {}{}",
+                        "  [accent]{}.[/] {}{}",
                         i + 1,
                         escape(m),
                         if i == 0 { " [green](primary)[/]" } else { "" }
@@ -524,7 +524,7 @@ async fn test_connection(console: &Console, config: &OrcaConfig) {
         models.len()
     ));
     for m in &models {
-        console.markup_line(&format!("  [cyan]{}[/]", escape(m)));
+        console.markup_line(&format!("  [accent]{}[/]", escape(m)));
     }
 }
 

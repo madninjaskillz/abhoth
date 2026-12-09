@@ -62,7 +62,7 @@ fn truncate(text: String) -> String {
 
 /// The lines printed for a finished shortcut.
 pub fn result_lines(command: &str, stdout: &str, stderr: &str, exit_code: i32) -> Vec<String> {
-    let mut out = vec![format!("  [cyan]●[/] [bold]$[/] {}", escape(command))];
+    let mut out = vec![format!("  [accent]●[/] [bold]$[/] {}", escape(command))];
     let mut lines = Vec::new();
     if !stdout.trim().is_empty() {
         lines.extend(

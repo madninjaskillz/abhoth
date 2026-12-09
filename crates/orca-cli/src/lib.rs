@@ -88,8 +88,10 @@ pub fn build_registry(config: &OrcaConfig) -> ToolRegistry {
 }
 
 /// [`build_registry`] for a working folder, with the services its tools run on.
+/// `ask_user` has nobody to ask here (`--print`); the interactive session passes its picker
+/// to [`build_registry_with`].
 pub fn build_registry_in(config: &OrcaConfig, cwd: &Path) -> (ToolRegistry, ToolServices) {
-    build_registry_with(config, cwd, Arc::new(prompter::ConsolePrompter))
+    build_registry_with(config, cwd, Arc::new(prompter::ConsolePrompter::no_user()))
 }
 
 /// [`build_registry_in`] with `ask_user` answered by `asker` (the web UI's question picker).
@@ -975,7 +977,12 @@ async fn run_interactive(
     startup_notices: Vec<String>,
 ) -> Result<i32> {
     let (client, slots) = wire_client(&config, orca_core::logging::process_sink(), true)?;
-    let (mut registry, mut services) = build_registry_in(&config, &cwd);
+    let console = ui::Console::stdout();
+    let (mut registry, mut services) = build_registry_with(
+        &config,
+        &cwd,
+        Arc::new(prompter::ConsolePrompter::interactive(console.clone())),
+    );
     services.start_mcp(&config, &cwd, &mut registry).await;
     let tool_hooks = orca_core::agent::ToolHooks::from_config(&config, config_dir);
     let active_profile = config.active_profile.clone();
@@ -1003,7 +1010,6 @@ async fn run_interactive(
         .clone()
         .filter(|_| planner_enabled(&session.config))
         .map(|o| PlannerPhase::new(session.config.clone(), o, session.ctx.cwd.clone()));
-    let console = ui::Console::stdout();
     let mut repl = repl::Repl::new(console, session, config_dir.to_path_buf(), session_id);
     repl.agents = Some(Box::new(agent_host::ReplAgentHost::new(manager)));
     repl.planner = planner;

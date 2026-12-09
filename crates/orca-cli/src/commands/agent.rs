@@ -99,8 +99,8 @@ impl Command for DocsCommand {
         write_panel(
             ctx.console,
             &escape(preview.trim_end()),
-            &format!("[cyan]Documentation: {}[/]", escape(library)),
-            "cyan1",
+            &format!("[accent]Documentation: {}[/]", escape(library)),
+            "accent",
         );
         ctx.console.markup_line(&format!(
             "[green]Injected {} chars of documentation into context.[/]",
@@ -252,13 +252,13 @@ impl Command for WorkflowCommand {
             tokio::select! {
                 r = &mut run => break r,
                 Some(line) = rx.recv() => {
-                    ctx.console.markup_line(&format!("[blue]{}[/]", escape(&line)));
+                    ctx.console.markup_line(&format!("[accent]{}[/]", escape(&line)));
                 }
             }
         };
         while let Ok(line) = rx.try_recv() {
             ctx.console
-                .markup_line(&format!("[blue]{}[/]", escape(&line)));
+                .markup_line(&format!("[accent]{}[/]", escape(&line)));
         }
         match result {
             Ok(result) => {

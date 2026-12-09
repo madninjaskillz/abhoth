@@ -96,12 +96,12 @@ pub fn complete_path(partial: &str, cwd: &Path) -> Vec<String> {
 /// The prompt markup for a mode (`ModePrompt`).
 pub fn prompt_markup(mode: InputMode, continuation: bool) -> &'static str {
     if continuation {
-        return "[blue]  [/] ";
+        return "[accent]  [/] ";
     }
     match mode {
-        InputMode::Plan => "[cyan][[plan]][/] [blue bold]❯[/] ",
-        InputMode::Ask => "[magenta][[ask]][/] [blue bold]❯[/] ",
-        InputMode::Normal => "[blue bold]❯[/] ",
+        InputMode::Plan => "[cyan][[plan]][/] [accent bold]❯[/] ",
+        InputMode::Ask => "[magenta][[ask]][/] [accent bold]❯[/] ",
+        InputMode::Normal => "[accent bold]❯[/] ",
     }
 }
 

@@ -1,66 +1,173 @@
-//! The console answer to `ask_user` (C# `ToolWiring` wires a Spectre.Console selection prompt).
+//! The console answer to `ask_user`: the question picker ([`crate::ui::picker`]) at a
+//! terminal; without one (`--print`, piped input) the tool is told that nobody can answer.
 
-use std::io::{BufRead, IsTerminal, Write};
+use orca_tools_utility::{AskError, AskQuestion, UserPrompter};
 
-use orca_tools_utility::UserPrompter;
+use crate::ui::Console;
+use crate::ui::markup::escape;
+use crate::ui::picker::{self, PickItem, PickQuestion};
+use crate::ui::theme::ACCENT;
 
-const OTHER: &str = "Other (type custom response)";
+/// Asks on `console` when it and stdin are a terminal. [`ConsolePrompter::no_user`] never
+/// asks: `ask_user` then reports that no user is available, and the run goes on.
+pub struct ConsolePrompter {
+    console: Option<Console>,
+}
 
-/// Shows the question on stderr; when stdin and stderr are a terminal, lists the options
-/// (plus "Other") and reads the choice. Without a terminal it fails with the Spectre message,
-/// which is what C# `--print` reports when its output is redirected.
-pub struct ConsolePrompter;
+impl ConsolePrompter {
+    /// For the interactive session.
+    pub fn interactive(console: Console) -> Self {
+        Self {
+            console: Some(console),
+        }
+    }
+
+    /// For runs nobody watches (`--print`).
+    pub fn no_user() -> Self {
+        Self { console: None }
+    }
+}
+
+/// The picker's form of the tool's questions (each with an "Other" row).
+pub fn pick_questions(questions: &[AskQuestion]) -> Vec<PickQuestion> {
+    questions
+        .iter()
+        .map(|q| PickQuestion {
+            header: q.header.clone(),
+            question: q.question.clone(),
+            items: q
+                .options
+                .iter()
+                .map(|o| PickItem::new(&o.label, &o.description))
+                .collect(),
+            multi: q.multi_select,
+            allow_other: true,
+        })
+        .collect()
+}
+
+/// What stays in the conversation once the picker is gone: each question and its answer.
+pub fn answer_markup(question: &str, answer: &str) -> String {
+    format!(
+        "  [dim]⎿  {}[/] [{ACCENT}]→ {}[/]",
+        escape(question),
+        escape(answer)
+    )
+}
 
 #[async_trait::async_trait]
 impl UserPrompter for ConsolePrompter {
     async fn ask(&self, question: &str, options: &[String]) -> Result<String, String> {
-        eprintln!("{question}");
-        if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
-            return Err(
-                "Cannot show selection prompt since the current terminal isn't interactive.".into(),
-            );
+        let q = AskQuestion {
+            question: question.to_string(),
+            header: String::new(),
+            options: options
+                .iter()
+                .map(|o| orca_tools_utility::AskOption {
+                    label: o.clone(),
+                    description: String::new(),
+                })
+                .collect(),
+            multi_select: false,
+        };
+        match self.ask_questions(&[q]).await {
+            Ok(mut answers) => Ok(answers.remove(0)),
+            Err(AskError::Declined) => Err("The user declined to answer.".into()),
+            Err(AskError::NoUser) => Err("No user is available to answer.".into()),
+            Err(AskError::Failed(e)) => Err(e),
         }
-        let mut choices = options.to_vec();
-        choices.push(OTHER.into());
-        tokio::task::spawn_blocking(move || select(&choices))
+    }
+
+    async fn ask_questions(&self, questions: &[AskQuestion]) -> Result<Vec<String>, AskError> {
+        let Some(console) = self.console.clone().filter(picker::available) else {
+            return Err(AskError::NoUser);
+        };
+        let picks = pick_questions(questions);
+        let asked = picks.clone();
+        let shown = console.clone();
+        let answers = tokio::task::spawn_blocking(move || picker::run(&shown, &asked))
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| AskError::Failed(e.to_string()))?;
+        let Some(answers) = answers else {
+            console.markup_line("  [dim]⎿  Question dismissed[/]");
+            return Err(AskError::Declined);
+        };
+        let texts: Vec<String> = answers.iter().zip(&picks).map(|(a, q)| a.text(q)).collect();
+        for (q, a) in picks.iter().zip(&texts) {
+            console.markup_line(&answer_markup(&q.question, a));
+        }
+        Ok(texts)
     }
 }
 
-fn read_line() -> Result<String, String> {
-    let mut line = String::new();
-    std::io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| e.to_string())?;
-    Ok(line.trim().to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orca_abstractions::{Tool, ToolContext};
+    use orca_tools_utility::{AskOption, AskUserTool, NO_USER_RESULT};
+    use serde_json::json;
+    use std::sync::Arc;
 
-fn select(choices: &[String]) -> Result<String, String> {
-    let mut err = std::io::stderr();
-    loop {
-        let _ = writeln!(err, "Select an option:");
-        for (i, c) in choices.iter().enumerate() {
-            let _ = writeln!(err, "  {}. {c}", i + 1);
+    fn question() -> AskQuestion {
+        AskQuestion {
+            question: "Which colour?".into(),
+            header: "Colour".into(),
+            options: vec![
+                AskOption {
+                    label: "Red".into(),
+                    description: "warm".into(),
+                },
+                AskOption {
+                    label: "Blue".into(),
+                    description: String::new(),
+                },
+            ],
+            multi_select: true,
         }
-        let _ = write!(err, "> ");
-        let _ = err.flush();
-        let answer = read_line()?;
-        let picked = answer
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|i| choices.get(i))
-            .or_else(|| choices.iter().find(|c| c.eq_ignore_ascii_case(&answer)));
-        match picked {
-            Some(c) if c == OTHER => {
-                let _ = write!(err, "Your response: ");
-                let _ = err.flush();
-                return read_line();
+    }
+
+    #[test]
+    fn questions_become_picker_questions_with_other() {
+        let picks = pick_questions(&[question()]);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(picks[0].header, "Colour");
+        assert_eq!(picks[0].items[0], PickItem::new("Red", "warm"));
+        assert!(picks[0].multi && picks[0].allow_other);
+    }
+
+    #[test]
+    fn the_answer_line_names_question_and_answer() {
+        assert_eq!(
+            crate::ui::markup::remove(&answer_markup("Which [x]?", "Red, Blue")),
+            "  ⎿  Which [x]? → Red, Blue"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_user_nothing_is_asked_and_the_tool_says_so() {
+        // --print, and a console that is not a terminal (the test buffer): no prompt, no hang.
+        let (buffer, out) = Console::buffer();
+        for prompter in [
+            ConsolePrompter::no_user(),
+            ConsolePrompter::interactive(buffer),
+        ] {
+            assert_eq!(
+                prompter.ask_questions(&[question()]).await,
+                Err(AskError::NoUser)
+            );
+            assert!(prompter.ask("Q", &["A".into(), "B".into()]).await.is_err());
+            let tool = AskUserTool::new(Some(Arc::new(prompter)));
+            let ctx = ToolContext::new(std::env::temp_dir());
+            let both = [
+                json!({"question": "Q", "options": ["A", "B"]}),
+                json!({"questions": [{"question": "Q", "header": "H", "options": [{"label": "A"}, {"label": "B"}]}]}),
+            ];
+            for args in both {
+                let r = tool.execute(&args, &ctx).await;
+                assert!(!r.is_error);
+                assert_eq!(r.content, NO_USER_RESULT);
             }
-            Some(c) => return Ok(c.clone()),
-            None => continue,
         }
+        assert_eq!(Console::buffer_text(&out), "");
     }
 }

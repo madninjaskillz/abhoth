@@ -198,7 +198,7 @@ impl Command for CheckpointCommand {
                         ctx.console,
                         &diff_markup(&d),
                         "[bold]Checkpoint Diff[/]",
-                        "cyan1",
+                        "accent",
                     ),
                     Err(e) => ctx
                         .console

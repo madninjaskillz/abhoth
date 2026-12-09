@@ -220,6 +220,8 @@ fn color_code(name: &str, bg: bool) -> Option<String> {
         return indexed(n);
     }
     match name {
+        // The CLI's own accent (ui::theme).
+        "accent" => indexed(super::theme::ACCENT_XTERM),
         "black" => basic(0),
         "maroon" => basic(1),
         "green" => basic(2),

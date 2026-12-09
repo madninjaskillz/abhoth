@@ -2,7 +2,9 @@
 
 pub mod console;
 pub mod markup;
+pub mod picker;
 pub mod prompt;
+pub mod theme;
 pub mod widgets;
 
 pub use console::Console;

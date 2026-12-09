@@ -330,7 +330,7 @@ pub fn build_status_line(state: &ReplState, info: Option<&StatusInfo>, width: us
     let (mode_color, mode_name) = match state.mode {
         InputMode::Plan => (fg(45), "Plan"),
         InputMode::Ask => (fg(213), "Ask"),
-        InputMode::Normal => (fg(33), "Normal"),
+        InputMode::Normal => (fg(crate::ui::theme::ACCENT_XTERM), "Normal"),
     };
     let verbosity = state.verbosity_label();
     let profile_tag = info
@@ -360,7 +360,7 @@ pub fn build_status_line(state: &ReplState, info: Option<&StatusInfo>, width: us
         left.push((
             4,
             format!("📁 {dir}"),
-            format!("{BOLD}{}📁{RESET} {BOLD}{}{dir}{RESET}", fg(80), fg(51)),
+            format!("{BOLD}{}📁{RESET} {BOLD}{}{dir}{RESET}", fg(141), fg(183)),
         ));
     }
     if let Some(branch) = info

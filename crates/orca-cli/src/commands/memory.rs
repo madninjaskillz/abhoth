@@ -33,9 +33,12 @@ impl Command for MemoryCommand {
         match action.as_str() {
             "show" => {
                 match project_instructions::load(&cwd) {
-                    Some(content) => {
-                        write_panel(ctx.console, &escape(&content), "[cyan]ORCA.md[/]", "cyan1")
-                    }
+                    Some(content) => write_panel(
+                        ctx.console,
+                        &escape(&content),
+                        "[accent]ORCA.md[/]",
+                        "accent",
+                    ),
                     None => {
                         let path = project_instructions::get_instructions_path(&cwd)
                             .unwrap_or_else(|| cwd.clone());
@@ -132,7 +135,7 @@ impl Command for MemoryCommand {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
                     ctx.console.markup_line(&format!(
-                        "  [cyan]{}[/] — {}",
+                        "  [accent]{}[/] — {}",
                         escape(&name),
                         escape(&preview)
                     ));

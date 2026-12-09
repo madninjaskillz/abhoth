@@ -1,4 +1,4 @@
-//! `ThinkingIndicator`: the swimming-orca spinner with elapsed time and a live token count
+//! `ThinkingIndicator`: the drifting-blob spinner with elapsed time and a live token count
 //! while the model thinks. It animates on a background thread every 120 ms, writing either a
 //! `\r` line on the console or (when the REPL has its bottom panel) through a callback such
 //! as `TerminalPanel::write_info_line`.
@@ -46,16 +46,16 @@ const THINKING_WORDS: [&str; 33] = [
     "Assembling thoughts",
 ];
 
-// Orca-themed animation frames — a little swimming orca.
+// Animation frames: a little blob of Abhoth drifting, its tendrils trailing.
 const FRAMES: [&str; 8] = [
-    "   ~•>     ",
-    "    ~•>    ",
-    "     ~•>   ",
-    "      ~•>  ",
-    "       ~•> ",
-    "      ~•>  ",
-    "     ~•>   ",
-    "    ~•>    ",
+    "   ~~●     ",
+    "    ~~●    ",
+    "     ~~●   ",
+    "      ~~●  ",
+    "       ~~● ",
+    "      ~~●  ",
+    "     ~~●   ",
+    "    ~~●    ",
 ];
 
 /// Where the indicator draws.
@@ -110,7 +110,7 @@ impl Shared {
     }
 
     fn status_line(&self, frame: usize) -> String {
-        let orca = FRAMES[frame % FRAMES.len()];
+        let blob = FRAMES[frame % FRAMES.len()];
         let elapsed = self.elapsed();
         let time = format_elapsed(elapsed);
         if self.receiving_tokens.load(Ordering::Relaxed) {
@@ -127,9 +127,9 @@ impl Shared {
             } else {
                 format!("{tokens} tokens")
             };
-            return format!("{orca} {}... {time} · {shown}{tps}", self.word);
+            return format!("{blob} {}... {time} · {shown}{tps}", self.word);
         }
-        format!("{orca} {}... {time}", self.word)
+        format!("{blob} {}... {time}", self.word)
     }
 }
 
@@ -293,7 +293,7 @@ mod tests {
         indicator.stop();
         let out = Console::buffer_text(&buf);
         // (The test console drops control characters such as \r.)
-        assert!(out.starts_with("   ~•>      "), "{out:?}");
+        assert!(out.starts_with("   ~~●      "), "{out:?}");
         assert!(out.contains("... 0."));
     }
 

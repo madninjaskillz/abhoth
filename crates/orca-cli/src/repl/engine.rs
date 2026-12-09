@@ -255,7 +255,7 @@ impl Repl {
         if args.is_empty() {
             let label = AgentEngines::display_name_of(EngineHost::engine_id(&self.session.config));
             self.console.markup_line(&format!(
-                "[grey]Engine:[/] [cyan]{}[/] [dim]— /engine native | claude | codex[/]",
+                "[grey]Engine:[/] [accent]{}[/] [dim]— /engine native | claude | codex[/]",
                 escape(label)
             ));
             return;
@@ -288,7 +288,7 @@ impl Repl {
                 )
             } else {
                 format!(
-                    "[grey]Engine switched to[/] [cyan]{}[/][grey]: a fresh session that doesn't see the earlier turns (they stay in this transcript).[/]",
+                    "[grey]Engine switched to[/] [accent]{}[/][grey]: a fresh session that doesn't see the earlier turns (they stay in this transcript).[/]",
                     escape(now)
                 )
             });
@@ -321,7 +321,7 @@ impl Repl {
         let run = tokio::task::block_in_place(|| {
             crate::ui::prompt::confirm(
                 &console,
-                &format!("Run [cyan]{}[/] here now?", escape(&line)),
+                &format!("Run [accent]{}[/] here now?", escape(&line)),
                 true,
             )
         });

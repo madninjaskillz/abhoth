@@ -75,7 +75,7 @@ fn headings_paragraphs_and_lists() {
 #[test]
 fn heading_colours_and_emphasis_styles() {
     let lines = MarkdownRenderer::new().render_lines("## Sub\n\n*i* **b** ***bi*** `c`", 80);
-    assert_eq!(lines[0], "[bold blue]## Sub[/]");
+    assert_eq!(lines[0], "[bold accent]## Sub[/]");
     assert_eq!(
         lines[2],
         "[italic]i[/] [bold]b[/] [bold italic]bi[/] [grey on color237]c[/]"

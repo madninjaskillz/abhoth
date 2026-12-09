@@ -332,12 +332,85 @@ impl Tool for ThinkTool {
 
 // ── ask_user ──
 
-/// Puts a multiple-choice question to the user (the C# `UserPrompter` callback, which the
-/// host wires: a console selection prompt, or the web UI's question picker).
+/// One choice of an [`AskQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskOption {
+    pub label: String,
+    /// What picking it means (may be empty).
+    pub description: String,
+}
+
+impl AskOption {
+    /// "label — description" (the label alone without a description).
+    pub fn with_description(&self) -> String {
+        if self.description.trim().is_empty() {
+            self.label.clone()
+        } else {
+            format!("{} — {}", self.label, self.description.trim())
+        }
+    }
+}
+
+/// One question put to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskQuestion {
+    pub question: String,
+    /// A short label for the question (a chip; may be empty).
+    pub header: String,
+    pub options: Vec<AskOption>,
+    /// Several options may be chosen.
+    pub multi_select: bool,
+}
+
+impl AskQuestion {
+    pub fn labels(&self) -> Vec<String> {
+        self.options.iter().map(|o| o.label.clone()).collect()
+    }
+}
+
+/// Why a question got no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskError {
+    /// The user dismissed the question (Esc).
+    Declined,
+    /// Nobody can answer: the run is not interactive (`--print`, piped input).
+    NoUser,
+    /// Asking failed.
+    Failed(String),
+}
+
+/// What `ask_user` tells the model when the user dismissed the question.
+pub const DECLINED_RESULT: &str = "The user declined to answer. Do not ask the same question again: carry on with your best judgement and say what you assumed, or stop and tell the user what you need.";
+
+/// What `ask_user` tells the model when the run is not interactive.
+pub const NO_USER_RESULT: &str = "No user is available to answer: this run is not interactive. Do not ask again. Carry on with your best judgement and say what you assumed, or stop and state what you need to know.";
+
+/// Puts multiple-choice questions to the user (the C# `UserPrompter` callback, which the
+/// host wires: the terminal's question picker, or the web UI's).
 #[async_trait::async_trait]
 pub trait UserPrompter: Send + Sync {
     /// The chosen option (or a typed answer); `Err` holds the failure message.
     async fn ask(&self, question: &str, options: &[String]) -> Result<String, String>;
+
+    /// One answer per question, in order (several picks of a multi-select question are
+    /// joined with ", "). A host without its own picker for this asks them one at a time
+    /// through [`ask`](Self::ask); a choice reads "label — description".
+    async fn ask_questions(&self, questions: &[AskQuestion]) -> Result<Vec<String>, AskError> {
+        let mut answers = Vec::with_capacity(questions.len());
+        for q in questions {
+            // The choice shows what it means; the answer is its label.
+            let shown: Vec<String> = q.options.iter().map(AskOption::with_description).collect();
+            let answer = self
+                .ask(&q.question, &shown)
+                .await
+                .map_err(AskError::Failed)?;
+            answers.push(match shown.iter().position(|s| *s == answer) {
+                Some(i) => q.options[i].label.clone(),
+                None => answer,
+            });
+        }
+        Ok(answers)
+    }
 }
 
 pub struct AskUserTool {
@@ -357,6 +430,122 @@ impl AskUserTool {
     }
 }
 
+const NOT_ARRAY: &str = "options must be a JSON array of strings.";
+const MAX_QUESTIONS: usize = 4;
+
+/// A value that may arrive as a JSON string of itself (local models do that with arrays).
+fn unwrap_json_string(v: &Value) -> Result<Value, ()> {
+    match v {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).map_err(|_| ()),
+        other => Ok(other.clone()),
+    }
+}
+
+/// The options of one question: strings, or `{label, description}` objects.
+fn parse_options(options: &Value) -> Result<Vec<AskOption>, String> {
+    let options = unwrap_json_string(options).map_err(|_| NOT_ARRAY.to_string())?;
+    let Some(items) = options.as_array() else {
+        return Err(NOT_ARRAY.into());
+    };
+    let options: Vec<AskOption> = items
+        .iter()
+        .filter_map(|o| match o {
+            Value::String(s) => Some(AskOption {
+                label: s.clone(),
+                description: String::new(),
+            }),
+            Value::Object(obj) => Some(AskOption {
+                label: obj
+                    .get("label")
+                    .or_else(|| obj.get("text"))
+                    .and_then(Value::as_str)?
+                    .to_string(),
+                description: obj
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            }),
+            _ => None,
+        })
+        .filter(|o| !o.label.trim().is_empty())
+        .collect();
+    if options.len() < 2 {
+        return Err("At least 2 options are required.".into());
+    }
+    if options.len() > 10 {
+        return Err("A maximum of 10 options is allowed.".into());
+    }
+    Ok(options)
+}
+
+/// The `questions` form: 1-4 questions, each with its own options.
+fn parse_questions(questions: &Value) -> Result<Vec<AskQuestion>, String> {
+    const NOT_LIST: &str = "questions must be a JSON array of question objects.";
+    let questions = unwrap_json_string(questions).map_err(|_| NOT_LIST.to_string())?;
+    let Some(items) = questions.as_array() else {
+        return Err(NOT_LIST.into());
+    };
+    if items.is_empty() {
+        return Err("At least 1 question is required.".into());
+    }
+    if items.len() > MAX_QUESTIONS {
+        return Err(format!(
+            "A maximum of {MAX_QUESTIONS} questions is allowed per call."
+        ));
+    }
+    let mut out: Vec<AskQuestion> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let n = i + 1;
+        let Some(obj) = item.as_object() else {
+            return Err(NOT_LIST.into());
+        };
+        let text = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let header = text("header").unwrap_or("").to_string();
+        let Some(question) = text("question").or(text("header")) else {
+            return Err(format!("Question {n}: missing required field: question"));
+        };
+        let Some(options) = obj.get("options") else {
+            return Err(format!("Question {n}: missing required field: options"));
+        };
+        let options = parse_options(options).map_err(|e| format!("Question {n}: {e}"))?;
+        let multi_select = ["multiSelect", "multi_select", "multiselect"]
+            .iter()
+            .find_map(|k| obj.get(*k))
+            .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str() == Some("true")));
+        if out.iter().any(|q| q.question == question) {
+            return Err(format!(
+                "Question {n}: the same question appears twice; each must be different."
+            ));
+        }
+        out.push(AskQuestion {
+            question: question.to_string(),
+            header,
+            options,
+            multi_select,
+        });
+    }
+    Ok(out)
+}
+
+/// The tool result for answered questions, keyed by question.
+pub fn format_answers(questions: &[AskQuestion], answers: &[String]) -> String {
+    let pairs: Vec<String> = questions
+        .iter()
+        .zip(answers)
+        .map(|(q, a)| format!("\"{}\"=\"{}\"", q.question, a))
+        .collect();
+    format!(
+        "The user answered your questions: {}. Continue with these answers in mind.",
+        pairs.join(", ")
+    )
+}
+
 #[async_trait::async_trait]
 impl Tool for AskUserTool {
     fn name(&self) -> &str {
@@ -364,7 +553,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user a multiple-choice question. Use when you need clarification, want user confirmation before a risky action, or need them to choose between approaches. 2-10 options."
+        "Ask the user 1-4 multiple-choice questions and wait for the answers. Use when you need clarification, want user confirmation before a risky action, or need them to choose between approaches. Each question has 2-4 options; the user can always type their own answer instead, so do not add an \"Other\" option. Ask related questions in one call."
     }
 
     fn risk_level(&self) -> ToolRiskLevel {
@@ -389,64 +578,94 @@ impl Tool for AskUserTool {
             r#"{
         "type": "object",
         "properties": {
-            "question": {
-                "type": "string",
-                "description": "The question to ask the user"
-            },
-            "options": {
+            "questions": {
                 "type": "array",
-                "items": { "type": "string" },
-                "description": "2-10 choices for the user to select from"
+                "description": "1-4 questions to ask the user",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": {
+                            "type": "string",
+                            "description": "The complete question, ending in a question mark"
+                        },
+                        "header": {
+                            "type": "string",
+                            "description": "A very short label for the question (at most 12 characters), e.g. \"Auth method\""
+                        },
+                        "options": {
+                            "type": "array",
+                            "description": "2-4 distinct choices",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "label": {
+                                        "type": "string",
+                                        "description": "The choice, in 1-5 words"
+                                    },
+                                    "description": {
+                                        "type": "string",
+                                        "description": "What choosing it means"
+                                    }
+                                },
+                                "required": ["label"]
+                            }
+                        },
+                        "multiSelect": {
+                            "type": "boolean",
+                            "description": "true when the user may choose several options"
+                        }
+                    },
+                    "required": ["question", "options"]
+                }
             }
         },
-        "required": ["question", "options"]
+        "required": ["questions"]
     }"#,
         )
     }
 
     async fn execute(&self, args: &Value, _ctx: &ToolContext) -> ToolResult {
-        let question = match required_str(args, "question") {
-            Ok(q) => q,
-            Err(e) => return ToolResult::error(e),
+        // The older form, {question, options: [strings]}, still works (bridge engines and
+        // saved sessions send it); its answer is the bare choice.
+        let legacy = args.get("questions").is_none();
+        let questions = if legacy {
+            let question = match required_str(args, "question") {
+                Ok(q) => q,
+                Err(e) => return ToolResult::error(e),
+            };
+            let Some(options) = args.get("options") else {
+                return ToolResult::error("Missing required argument: options");
+            };
+            match parse_options(options) {
+                Ok(options) => vec![AskQuestion {
+                    question: question.to_string(),
+                    header: String::new(),
+                    options,
+                    multi_select: false,
+                }],
+                Err(e) => return ToolResult::error(e),
+            }
+        } else {
+            match parse_questions(&args["questions"]) {
+                Ok(q) => q,
+                Err(e) => return ToolResult::error(e),
+            }
         };
-        let Some(options) = args.get("options") else {
-            return ToolResult::error("Missing required argument: options");
-        };
-        const NOT_ARRAY: &str = "options must be a JSON array of strings.";
-        // Local models sometimes send the array as a JSON string; parse it.
-        let parsed;
-        let options = match options {
-            Value::String(raw) => match serde_json::from_str::<Value>(raw) {
-                Ok(v) => {
-                    parsed = v;
-                    &parsed
-                }
-                Err(_) => return ToolResult::error(NOT_ARRAY),
-            },
-            other => other,
-        };
-        let Some(items) = options.as_array() else {
-            return ToolResult::error(NOT_ARRAY);
-        };
-        let options: Vec<String> = items
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_string)
-            .collect();
-        if options.len() < 2 {
-            return ToolResult::error("At least 2 options are required.");
-        }
-        if options.len() > 10 {
-            return ToolResult::error("A maximum of 10 options is allowed.");
-        }
         let prompter = self.prompter.read().unwrap().clone();
         let Some(prompter) = prompter else {
             return ToolResult::error("User prompting not configured.");
         };
-        match prompter.ask(question, &options).await {
-            Ok(answer) => ToolResult::success(answer),
-            Err(e) => ToolResult::error(format!("Failed to get user input: {e}")),
+        match prompter.ask_questions(&questions).await {
+            Ok(answers) if answers.len() != questions.len() => ToolResult::error(format!(
+                "Failed to get user input: {} answers for {} questions.",
+                answers.len(),
+                questions.len()
+            )),
+            Ok(mut answers) if legacy => ToolResult::success(answers.remove(0)),
+            Ok(answers) => ToolResult::success(format_answers(&questions, &answers)),
+            Err(AskError::Declined) => ToolResult::success(DECLINED_RESULT),
+            Err(AskError::NoUser) => ToolResult::success(NO_USER_RESULT),
+            Err(AskError::Failed(e)) => ToolResult::error(format!("Failed to get user input: {e}")),
         }
     }
 }

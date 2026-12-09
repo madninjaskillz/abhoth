@@ -550,10 +550,10 @@ fn decode_entity(entity: &str) -> Option<String> {
 fn render_link(text: &str, url: &str) -> String {
     if text.is_empty() || text == url || format!("mailto:{text}") == url {
         let shown = if url.is_empty() { text } else { url };
-        return format!("[blue underline]{}[/]", escape(shown));
+        return format!("[accent underline]{}[/]", escape(shown));
     }
     format!(
-        "[blue underline]{}[/] [grey]({})[/]",
+        "[accent underline]{}[/] [grey]({})[/]",
         escape(text),
         escape(url)
     )
@@ -1034,8 +1034,8 @@ fn render_block(block: &Block, width: usize, out: &mut Vec<String>) {
     match block {
         Block::Heading(level, text) => {
             let color = match level {
-                1 => "bold cyan",
-                2 => "bold blue",
+                1 => "bold accent underline",
+                2 => "bold accent",
                 3 => "bold yellow",
                 _ => "bold",
             };

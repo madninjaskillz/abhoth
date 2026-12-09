@@ -147,7 +147,7 @@ impl Command for AgentsCommand {
         };
         if args.is_empty() {
             if agents.is_empty() {
-                ctx.console.markup_line("[dim]No agents yet. Start one with[/] [cyan]/agent <type> <task>[/][dim], or let the main agent delegate.[/]");
+                ctx.console.markup_line("[dim]No agents yet. Start one with[/] [accent]/agent <type> <task>[/][dim], or let the main agent delegate.[/]");
                 return CommandResult::Ok;
             }
             let running: Vec<_> = agents.iter().filter(|a| a.is_active()).collect();

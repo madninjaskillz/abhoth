@@ -167,7 +167,7 @@ impl Command for DoctorCommand {
         table.row(&[
             "Thinking budget",
             &if config.thinking.budget_tokens > 0 {
-                format!("[cyan]{} tokens[/]", config.thinking.budget_tokens)
+                format!("[accent]{} tokens[/]", config.thinking.budget_tokens)
             } else {
                 "[grey]Unlimited[/]".to_string()
             },
@@ -179,7 +179,7 @@ impl Command for DoctorCommand {
                 "[grey]Not sent (server default)[/]".to_string()
             } else if let Some(l) = thinking_levels::resolve(&config.thinking) {
                 format!(
-                    "[cyan]{}[/] [grey](enable_thinking={}{})[/]",
+                    "[accent]{}[/] [grey](enable_thinking={}{})[/]",
                     escape(level),
                     l.enabled,
                     l.budget_tokens
@@ -224,7 +224,7 @@ impl Command for DoctorCommand {
         };
         table.row(&[
             "Sampling",
-            &format!("[cyan]{}[/]{preset_note}", escape(&parts.join(", "))),
+            &format!("[accent]{}[/]{preset_note}", escape(&parts.join(", "))),
         ]);
         let enabled = config.mcp_servers.values().filter(|s| s.enabled).count();
         table.row(&[
@@ -232,7 +232,7 @@ impl Command for DoctorCommand {
             &if config.mcp_servers.is_empty() {
                 "[grey]None configured[/]".to_string()
             } else {
-                format!("[cyan]{enabled}/{} enabled[/]", config.mcp_servers.len())
+                format!("[accent]{enabled}/{} enabled[/]", config.mcp_servers.len())
             },
         ]);
         table.write(ctx.console);
@@ -348,7 +348,7 @@ fn add_group(
             format!(" [dim]/{}[/]", a.join(" /"))
         };
         rows.push((
-            format!("  [cyan]/{}[/]{alias}", escape(name)),
+            format!("  [accent]/{}[/]{alias}", escape(name)),
             escape(description),
         ));
         placed.insert(n.to_lowercase());
@@ -382,12 +382,12 @@ impl Command for HelpCommand {
         add_group(&commands, &mut placed, "Other", &others, &mut rows);
         write_grid(ctx.console, &rows);
         ctx.console.blank();
-        let key = |k: &str, d: &str| (format!("  [cyan]{k}[/]"), d.to_string());
+        let key = |k: &str, d: &str| (format!("  [accent]{k}[/]"), d.to_string());
         let keys = vec![
             ("[bold]Input[/]".to_string(), String::new()),
             key(
                 "Enter",
-                "Send · end a line with [cyan]\\[/] to continue on the next line",
+                "Send · end a line with [accent]\\[/] to continue on the next line",
             ),
             key(
                 "Tab",
@@ -423,7 +423,7 @@ impl Command for HelpCommand {
         write_grid(ctx.console, &keys);
         ctx.console.blank();
         ctx.console
-            .markup_line("[bold]Settings[/] [dim](~/.openorca/config.json, or /config)[/]");
+            .markup_line("[bold]Settings[/] [dim](~/.abhoth/config.json, or /config)[/]");
         let settings = vec![
             key(
                 "toolProfile",
@@ -447,7 +447,7 @@ impl Command for HelpCommand {
             ),
             key(
                 "memory.includeInPrompt",
-                "opt in to saved memories in the prompt ([cyan]/memory prompt on[/])",
+                "opt in to saved memories in the prompt ([accent]/memory prompt on[/])",
             ),
         ];
         write_grid(ctx.console, &settings);

@@ -119,7 +119,7 @@ fn model_picker(ctx: &CommandContext<'_>, available: &[String]) -> Vec<String> {
                 .enumerate()
                 .map(|(i, m)| {
                     format!(
-                        "  [cyan]{}.[/] {}{}",
+                        "  [accent]{}.[/] {}{}",
                         i + 1,
                         escape(m),
                         if i == 0 { " [green](primary)[/]" } else { "" }
