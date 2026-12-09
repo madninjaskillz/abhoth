@@ -649,6 +649,7 @@ fn with_port(url: &str, port: u16) -> String {
 }
 
 /// The admin API's actions over the orchestrator.
+#[derive(Clone)]
 pub struct OrchActions {
     /// The config as last loaded (4.9: read at the moment of use, swapped by a reload).
     pub cell: ConfigCell,
@@ -659,6 +660,8 @@ pub struct OrchActions {
     pub st: Arc<AppState>,
     /// The active layout's drift as last computed (the state view shows it).
     pub drift: Arc<Mutex<Vec<Drift>>>,
+    /// Where cards live and the VMs they can live in (4.13).
+    pub res: Arc<super::residence::live::State>,
 }
 
 /// The active layout's drift now: running cards whose definition differs from what the
@@ -744,6 +747,36 @@ impl live::Actions for OrchActions {
                     .map(|d| format!("{} -> {}: {}", d.before, d.after, d.reason));
             }
         }
+        self.decorate_residence(state);
+    }
+
+    async fn card_residence(&self, card: &str) -> ApiResult<Value> {
+        self.residence_get(card).await
+    }
+
+    async fn set_card_residence(
+        &self,
+        card: &str,
+        to: &str,
+        confirm: bool,
+        reason: &str,
+        who: &str,
+    ) -> ApiResult<Value> {
+        self.residence_set(card, to, confirm, reason, who).await
+    }
+
+    async fn vm_state(&self, server: &str) -> ApiResult<Value> {
+        self.vm_get(server).await
+    }
+
+    async fn vm_action(
+        &self,
+        server: &str,
+        action: &str,
+        confirm: bool,
+        who: &str,
+    ) -> ApiResult<Value> {
+        self.vm_act(server, action, confirm, who).await
     }
 
     /// A reload: plans and card targets use the new config at once; the host (start commands,
@@ -1665,7 +1698,18 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         running: running.clone(),
         st: st.clone(),
         drift: Arc::new(Mutex::new(Vec::new())),
+        res: Arc::default(),
     });
+    // Where cards live (4.13): the VMs' status and pins, and `lifecycle = "auto"`.
+    {
+        let a = actions.clone();
+        tokio::spawn(async move {
+            loop {
+                a.residence_tick().await;
+                tokio::time::sleep(super::residence::live::TICK).await;
+            }
+        });
+    }
     // Drift is computed again every 30 s (and after each reload): it shows, it never acts.
     {
         let a = actions.clone();

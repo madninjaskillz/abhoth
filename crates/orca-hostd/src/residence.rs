@@ -460,13 +460,8 @@ fn onto_vfio<S: Sys + ?Sized>(
     Ok(())
 }
 
-/// Starts the VM and waits for every card in it to report. Either failing is a VM-wide
-/// fault: every card in it goes home (and out of its config), the VM stays stopped.
-fn start_and_check<S: Sys + ?Sized>(
-    st: &mut Steps<'_, S>,
-    vmid: &str,
-    cards: &[Card],
-) -> Result<(), String> {
+/// `qm start` with a long timeout (VFIO pins all of the VM's RAM first).
+fn qm_start<S: Sys + ?Sized>(st: &mut Steps<'_, S>, vmid: &str) -> Result<String, String> {
     // With THP defrag on `madvise`, every 2 MiB fault of the VM's (madvised) RAM compacts
     // directly; on a fragmented host the VFIO pin then crawls (2026-12-06: 52 GiB stalled at
     // ~10 MB/s; `defer`: 2 GB/s). Defer for the start, then put the setting back.
@@ -481,6 +476,17 @@ fn start_and_check<S: Sys + ?Sized>(
     if defer && let Some(m) = &thp {
         let _ = st.sys.write(THP_DEFRAG, m, Duration::from_secs(5));
     }
+    started
+}
+
+/// Starts the VM and waits for every card in it to report. Either failing is a VM-wide
+/// fault: every card in it goes home (and out of its config), the VM stays stopped.
+fn start_and_check<S: Sys + ?Sized>(
+    st: &mut Steps<'_, S>,
+    vmid: &str,
+    cards: &[Card],
+) -> Result<(), String> {
+    let started = qm_start(st, vmid);
     if let Err(e) = started {
         st.sys.say(&format!(
             "  qm start failed ({e}): every card in it goes home"
@@ -828,6 +834,98 @@ fn finish_back<S: Sys + ?Sized>(st: &mut Steps<'_, S>, card: &Card) {
         )),
         _ => st.done("hostd: card.back"),
     }
+}
+
+// ── the VM itself (asked for by the router: `abhoth-hostd vm status|start|stop`) ──────────────
+
+/// What `vm status` reports.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct VmStatus {
+    pub vm: String,
+    pub running: bool,
+    /// The policy's cards the VM's config holds (their labels), in config order.
+    pub cards: Vec<String>,
+    /// Passed-through devices that are no card of the policy (bus addresses).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other: Vec<String>,
+}
+
+pub fn vm_status<S: Sys + ?Sized>(
+    sys: &mut S,
+    vmid: &str,
+    known: &[Card],
+) -> Result<VmStatus, String> {
+    let running = vm_running(sys, vmid)?;
+    let (mut cards, mut other) = (Vec::new(), Vec::new());
+    for (_, bdf) in vm_hostpci(sys, vmid) {
+        match known.iter().find(|c| c.bdf == bdf) {
+            Some(c) => cards.push(c.label.clone()),
+            None => other.push(bdf),
+        }
+    }
+    Ok(VmStatus {
+        vm: vmid.to_string(),
+        running,
+        cards,
+        other,
+    })
+}
+
+/// Stops the VM (`qm shutdown`, then `qm stop`). Its cards stay where they are (on vfio-pci,
+/// in its config): this is a stop someone asked for, not a fault. The caller tells the
+/// watchdog ([`crate::vmwatch::set_quiet`]).
+pub fn vm_stop<S: Sys + ?Sized>(sys: &mut S, vmid: &str) -> Result<Report, String> {
+    let mut st = Steps::new(sys);
+    if !vm_running(st.sys, vmid)? {
+        st.done(format!("VM {vmid} already stopped"));
+        st.report.already = true;
+        return Ok(st.report);
+    }
+    stop_vm(&mut st, vmid)?;
+    Ok(st.report)
+}
+
+/// Starts the VM with the cards its config holds and waits for their telemetry. Unlike a move
+/// ([`to_vm_set`]), a failure here moves nothing: the VM and its cards are left as they are
+/// for whoever asked to look at.
+pub fn vm_start<S: Sys + ?Sized>(
+    sys: &mut S,
+    vmid: &str,
+    known: &[Card],
+) -> Result<Report, String> {
+    let mut st = Steps::new(sys);
+    let cfg = vm_hostpci(st.sys, vmid);
+    let cards = cfg_cards(&cfg, known, &[]);
+    for c in &cards {
+        let d = st.sys.driver(&c.bdf);
+        if d.as_deref() != Some(VFIO) {
+            return Err(format!(
+                "card {} is in VM {vmid}'s config but on {} (not vfio-pci): move it with                  `gpu-residence to-vm` or `to-host` first",
+                c.label,
+                d.as_deref().unwrap_or("no driver")
+            ));
+        }
+    }
+    if vm_running(st.sys, vmid)? {
+        st.done(format!("VM {vmid} already running"));
+        st.report.already = true;
+    } else {
+        qm_start(&mut st, vmid).map_err(|e| format!("VM {vmid} did not start: {e}"))?;
+        st.done(format!("VM {vmid} started"));
+    }
+    for c in &cards {
+        hostd_note(st.sys, away_msg(c, vmid));
+        st.sys.wait_telemetry(&c.uuid, TELE_WAIT).map_err(|e| {
+            format!(
+                "VM {vmid} runs but card {}'s telemetry is missing: {e}",
+                c.label
+            )
+        })?;
+    }
+    if !cards.is_empty() {
+        st.done("VM telemetry fresh");
+    }
+    Ok(st.report)
 }
 
 /// The real host: sysfs, /proc, `qm`, `nvidia-smi`, hostd's socket.

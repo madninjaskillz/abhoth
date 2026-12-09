@@ -36,6 +36,46 @@ pub struct ServerView {
     pub drift: bool,
     pub hostctl_ok: bool,
     pub cards: Vec<CardView>,
+    /// This server is a VM the router manages (4.13), as last seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<VmView>,
+}
+
+/// A managed VM (`[servers.X.vm]`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VmView {
+    pub id: u32,
+    /// The server whose machine runs it.
+    pub host: String,
+    /// "running" | "stopped" | "unknown" (not asked yet, or the host did not answer).
+    pub status: String,
+    /// "manual" | "auto".
+    pub lifecycle: String,
+    pub stop_after_seconds: u64,
+    /// The cards that live in it now.
+    pub cards: Vec<String>,
+    /// `auto`: when it will be stopped (ms), while no card lives in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stops_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Where a card lives (4.13).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardResidence {
+    /// The setting: "host", the VM's server id, or none (the router only follows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired: Option<String>,
+    /// Where it is now: "host" or the VM's server id.
+    pub observed: String,
+    /// Where it can live: "host" and its VM's server id.
+    pub options: Vec<String>,
+    /// A move of this card is running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moving: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -72,6 +112,9 @@ pub struct CardView {
     /// a switch to the active layout (or the card offline and online) applies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift: Option<String>,
+    /// Where the card lives, for a card that has a managed VM to live in (4.13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residence: Option<CardResidence>,
 }
 
 fn gpu_word() -> String {

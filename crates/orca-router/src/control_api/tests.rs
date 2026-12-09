@@ -686,3 +686,49 @@ async fn the_bridges_page_lists_its_own_routers_bridges() {
         .collect();
     assert_eq!(ids, ["pc"]);
 }
+
+/// Where cards live (4.13): the routes exist, changes are admin-only, and a backend that
+/// does not move cards says so (the demo has no VM).
+#[tokio::test]
+async fn residence_and_vm_routes_reach_the_backend() {
+    let cp = plane();
+    for (m, pq, body) in [
+        (Method::GET, "/admin/api/cards/A/residence", Value::Null),
+        (
+            Method::POST,
+            "/admin/api/cards/A/residence",
+            serde_json::json!({"to": "host"}),
+        ),
+        (Method::GET, "/admin/api/servers/gpu-host/vm", Value::Null),
+        (
+            Method::POST,
+            "/admin/api/servers/gpu-host/vm/stop",
+            serde_json::json!({"confirm": true}),
+        ),
+        (
+            Method::POST,
+            "/admin/api/servers/gpu-host/vm/start",
+            Value::Null,
+        ),
+    ] {
+        let (status, _) = call(&cp, m.clone(), pq, &hk(ADMIN), body.clone()).await;
+        assert_eq!(status, 501, "{m} {pq}");
+        if m == Method::POST {
+            assert_eq!(
+                call(&cp, m.clone(), pq, &hk(USER), body.clone()).await.0,
+                403
+            );
+            // a `switch` service key changes layouts, not where cards live
+            assert_eq!(call(&cp, m, pq, &hk(HA), body).await.0, 403, "{pq}");
+        }
+    }
+    let (status, _) = call(
+        &cp,
+        Method::POST,
+        "/admin/api/servers/gpu-host/vm/reboot",
+        &hk(ADMIN),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 404);
+}

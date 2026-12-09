@@ -121,6 +121,14 @@ const CORE: &[&str] = &[
         last INTEGER NOT NULL,
         PRIMARY KEY (card, boot_id)
     );",
+    // 2: where a card lives (ROUTER-CONFIG.md 4.13), chosen at runtime
+    "CREATE TABLE card_residence (
+        card TEXT PRIMARY KEY,
+        residence TEXT NOT NULL,       -- 'host' | the VM's server id
+        by TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        since INTEGER NOT NULL
+    );",
 ];
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -412,6 +420,39 @@ impl Store {
             .map_err(e)?;
         let rows = st.query_map([], |r| r.get(0)).map_err(e)?;
         rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    // ── where cards live (4.13) ──────────────────────────────────────────────────────────────
+
+    /// The runtime choices: card -> `host` or its VM's server id.
+    pub fn card_residences(&self) -> StoreResult<std::collections::BTreeMap<String, String>> {
+        let c = self.conn();
+        let mut st = c
+            .prepare("SELECT card, residence FROM card_residence ORDER BY card")
+            .map_err(e)?;
+        let rows = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    pub fn set_card_residence(
+        &self,
+        card: &str,
+        residence: &str,
+        by: &str,
+        reason: &str,
+        since: i64,
+    ) -> StoreResult<()> {
+        self.conn()
+            .execute(
+                "INSERT INTO card_residence(card, residence, by, reason, since) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(card) DO UPDATE SET residence = excluded.residence, by = excluded.by,
+                   reason = excluded.reason, since = excluded.since",
+                params![card, residence, by, reason, since],
+            )
+            .map_err(e)?;
+        Ok(())
     }
 
     // ── instances ────────────────────────────────────────────────────────────────────────────
@@ -850,6 +891,13 @@ mod tests {
         assert_eq!(s.card_admin("B").unwrap().state, CardAdmin::Offline);
         assert_eq!(s.card_admin("A").unwrap().state, CardAdmin::Online);
         assert_eq!(s.offline_cards().unwrap(), vec!["B"]);
+        // where cards live: a runtime choice is kept, and replaced by the next one
+        assert!(s.card_residences().unwrap().is_empty());
+        s.set_card_residence("A", "dt-nvd", "james", "moved", 5)
+            .unwrap();
+        s.set_card_residence("A", "host", "pin", "rolled back", 6)
+            .unwrap();
+        assert_eq!(s.card_residences().unwrap()["A"], "host");
     }
 
     #[test]

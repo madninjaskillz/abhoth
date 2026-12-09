@@ -30,6 +30,14 @@
 //! every watched card that is away latches L2 with it and `[vm] rollback` runs once (all the
 //! cards go home together; a move restarts the VM anyway). L1 stays per card (the HBM
 //! overclock is set per card through `v100_hbm_ndiv_map`).
+//!
+//! **Intended silence (2026-12-08):** a VM stop, start or card move that someone asked for
+//! makes the VM's telemetry go quiet on purpose. `vm-quiet.json` in the state dir ([`Quiet`],
+//! written by `abhoth-hostd vm start|stop`, `gpu-residence to-vm|to-host` and
+//! `vm-watchdog quiet`) says so: while it holds, missing telemetry is not a fault (no L2),
+//! and when it ends each card gets `lost_s` again before its silence counts. A hot card is
+//! still acted on. Without it, on 2026-12-07 a driver install that stopped the guest's
+//! telemetry for 120 s sent every card home.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -183,6 +191,65 @@ pub fn save_latches(path: &Path, l: &Latches) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, j)?;
     std::fs::rename(tmp, path)
+}
+
+/// Telemetry silence that was asked for (`vm-quiet.json`): no "lost VM" verdict while it holds.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Quiet {
+    /// When it ends (`None`: until it is cleared, e.g. a VM stopped on request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<TimestampMs>,
+    pub since: TimestampMs,
+    pub reason: String,
+}
+
+impl Quiet {
+    pub fn holds(&self, now: TimestampMs) -> bool {
+        self.until.is_none_or(|u| now < u)
+    }
+}
+
+pub fn quiet_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("vm-quiet.json")
+}
+
+/// The quiet in force now, if any (an expired or unreadable file is none).
+pub fn load_quiet(path: &Path, now: TimestampMs) -> Option<Quiet> {
+    let q: Quiet = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    q.holds(now).then_some(q)
+}
+
+/// Starts (or replaces) the quiet: for `seconds`, or until cleared when `None`.
+pub fn set_quiet(
+    path: &Path,
+    now: TimestampMs,
+    seconds: Option<u64>,
+    reason: &str,
+) -> std::io::Result<()> {
+    let q = Quiet {
+        until: seconds.map(|s| now + s as i64 * 1000),
+        since: now,
+        reason: reason.to_string(),
+    };
+    let j = serde_json::to_vec_pretty(&q).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, j)?;
+    std::fs::rename(tmp, path)
+}
+
+pub fn clear_quiet(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// A silent card during a quiet: nothing is decided, and its watch starts again from `now`,
+/// so once the quiet ends it has `lost_s` (or what is left of its boot grace) to report.
+pub fn hush(track: &mut Track, now: TimestampMs) {
+    track.hot_since = None;
+    track.last_seen = None;
+    track.watching = Some(now);
 }
 
 /// Per-card memory between ticks.
@@ -465,6 +532,7 @@ pub fn spawn(
             }
             let fresh = vm.fresh(now);
             let away = shared.away_cards();
+            let quiet = load_quiet(&quiet_path(latches.parent().unwrap_or(Path::new("."))), now);
             for rule in &cfg.cards {
                 let away_since = away
                     .get(&rule.card)
@@ -474,6 +542,10 @@ pub fn spawn(
                     .iter()
                     .find(|s| s.uuid.eq_ignore_ascii_case(&rule.uuid));
                 let track = tracks.entry(rule.card.clone()).or_default();
+                if quiet.is_some() && sample.is_none() && away_since.is_some() {
+                    hush(track, now);
+                    continue;
+                }
                 if let Some(a) = decide(rule, track, l.get(&rule.card), away_since, sample, now) {
                     let (level, reason, argv) = match &a {
                         Action::StepDown { reason, .. } => (1u8, reason.clone(), &rule.step_down),
@@ -745,6 +817,63 @@ fi
         let e = xid_step_down(&bad, 31).await.unwrap_err();
         assert!(e.contains("nope"), "{e}");
         assert_eq!(xid_step_down(&[], 31).await, Ok(String::new()));
+    }
+
+    /// 2026-12-07: a driver install stopped the guest's telemetry for 120 s and L2 sent every
+    /// card home. A quiet that was asked for is not a lost VM, and its end is not one either.
+    #[test]
+    fn asked_for_silence_is_not_a_lost_vm() {
+        let r = rule();
+        // long after the card went to the VM (its boot grace is over)
+        const T: i64 = 10_000_000;
+        let mut t = Track::default();
+        // seen, then silent: without a quiet, L2 after lost_s
+        assert_eq!(decide(&r, &mut t, None, Some(0), Some(&s(50.0)), T), None);
+        let mut plain = t.clone();
+        assert!(matches!(
+            decide(&r, &mut plain, None, Some(0), None, T + 121_000),
+            Some(Action::Rollback { .. })
+        ));
+        // with a quiet, the loop hushes the card every tick instead of deciding
+        for now in (T + 2_000..=T + 600_000).step_by(2_000) {
+            hush(&mut t, now);
+        }
+        // the quiet ends at T + 600 s: the card has lost_s again, then it is a lost VM
+        assert_eq!(decide(&r, &mut t, None, Some(0), None, T + 602_000), None);
+        assert_eq!(decide(&r, &mut t, None, Some(0), None, T + 719_000), None);
+        assert!(matches!(
+            decide(&r, &mut t, None, Some(0), None, T + 721_000),
+            Some(Action::Rollback { .. })
+        ));
+        // and a sample in between is a normal watch again
+        let mut back = Track::default();
+        hush(&mut back, T + 600_000);
+        assert_eq!(
+            decide(&r, &mut back, None, Some(0), Some(&s(50.0)), T + 610_000),
+            None
+        );
+        assert_eq!(back.last_seen, Some(T + 610_000));
+    }
+
+    #[test]
+    fn a_quiet_holds_until_its_time_or_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = quiet_path(dir.path());
+        assert_eq!(load_quiet(&p, 1_000), None);
+        set_quiet(&p, 1_000, Some(60), "vm 900 restart").unwrap();
+        let q = load_quiet(&p, 30_000).unwrap();
+        assert_eq!(
+            (q.until, q.reason.as_str()),
+            (Some(61_000), "vm 900 restart")
+        );
+        assert_eq!(load_quiet(&p, 61_000), None, "expired");
+        set_quiet(&p, 1_000, None, "vm 900 stopped on request").unwrap();
+        assert!(load_quiet(&p, 10_000_000_000).is_some(), "until cleared");
+        clear_quiet(&p).unwrap();
+        clear_quiet(&p).unwrap();
+        assert_eq!(load_quiet(&p, 2_000), None);
+        std::fs::write(&p, b"{").unwrap();
+        assert_eq!(load_quiet(&p, 2_000), None, "unreadable is no quiet");
     }
 
     #[test]

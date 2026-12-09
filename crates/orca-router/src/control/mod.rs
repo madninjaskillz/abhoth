@@ -31,6 +31,7 @@ pub mod lifecycle;
 pub mod load;
 pub mod packages;
 pub mod reconcile;
+pub mod residence;
 pub mod resolve;
 pub mod schema;
 pub mod ssh;

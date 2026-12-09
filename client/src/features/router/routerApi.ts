@@ -7,6 +7,7 @@ import { csrfHeaders, sessionEnded } from "@/lib/auth";
 import {
   applyEvent, type AuditRow, type CheckResult, type ConfigDoc, type Job, type LeasesViewT, type LiveEvent, type Plan,
   type RouteEdit, type RouteView, type StateView,
+  type MovePlan, type ResidenceAnswer, type VmPlan,
 } from "./routerModel";
 import type { AdminKey, ConfigData, FormEdit, GatewayCheck, GatewayDoc, NewAdminKey } from "./forms/formModel";
 import type { CardOption, CatalogKind, DetectedCpu, DetectedGpu, DirListing, DownloadJob, HfDetails, HfFile, HfRow, Inventory, PathStat } from "./forms/inventoryModel";
@@ -117,6 +118,11 @@ export const routerApi = {
   cancelJob: (id: string) => call<Job>("POST", `${R()}/jobs/${encodeURIComponent(id)}/cancel`),
   card: (card: string, action: "offline" | "online" | "exclude" | "include", reason: string) =>
     call<Job>("POST", `${R()}/cards/${encodeURIComponent(card)}/${action}`, { reason }),
+  /** 4.13: without `confirm` the answer is the plan and nothing changes. */
+  cardResidence: (card: string, to: string, confirm: boolean, reason: string) =>
+    call<ResidenceAnswer<MovePlan>>("POST", `${R()}/cards/${encodeURIComponent(card)}/residence`, { to, confirm, reason }),
+  vmAction: (server: string, action: "start" | "stop", confirm: boolean) =>
+    call<ResidenceAnswer<VmPlan>>("POST", `${R()}/servers/${encodeURIComponent(server)}/vm/${action}`, { confirm }),
   audit: (limit = 100) => call<AuditRow[]>("GET", `${R()}/audit?limit=${limit}`),
   leases: () => call<LeasesViewT>("GET", `${R()}/leases`),
   release: (key: string) => call<{ ok: boolean }>("DELETE", `${R()}/leases/${encodeURIComponent(key)}`),

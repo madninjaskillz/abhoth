@@ -1234,3 +1234,22 @@ Design: [`docs/design/ROUTER-MEDIA-PLAN.md`](docs/design/ROUTER-MEDIA-PLAN.md) s
   *Migo: Sothoth URL*, *Migo: token*, optionally *Migo: id* and *Advanced: Migo engines file*) runs the same
   bridge inside the app while it is on; turning it off (or closing the app) disconnects, and the
   router stops using the PC. Its state is in `<home>/bridge/status.json`.
+
+## 19. Where a card's engines run (0.16.84)
+
+A card with a satellite VM runs its engines in the host's Docker or in the VM. That is a
+setting now (`cards.X.residence`, changed at runtime and kept in `router.db`), and the router
+carries out the move and starts and stops the VM (`[servers.<vm>.vm]`, `lifecycle = "manual"`
+or `"auto"`). Config keys, the move's order, the wedged-card rule, the watchdog's quiet file
+and the hostctl commands: `docs/design/ROUTER-CONFIG.md` 4.13.
+
+| Call | Does |
+|---|---|
+| `GET /admin/api/cards/{card}/residence` | the setting, where the card is, where it can go |
+| `POST /admin/api/cards/{card}/residence {"to", "confirm", "reason"}` | without `confirm`: the plan (every card it takes offline), nothing changes; with it: 202 and a `residence` job |
+| `GET /admin/api/servers/{server}/vm` | running or stopped, the cards in it, lifecycle |
+| `POST /admin/api/servers/{server}/vm/start` · `/stop` `{"confirm"}` | same plan-then-confirm rule; 202 and a `vm-start` / `vm-stop` job |
+
+All four need an admin; a `switch` service key cannot move cards. `GET /admin/api/state` shows
+`residence` on each such card and `vm` on the VM's server.
+

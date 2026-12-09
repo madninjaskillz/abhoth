@@ -10,7 +10,9 @@
 //! - `limits-check`, `policy-show`;
 //! - `vm-watchdog status|clear --card X`: the VM watchdog's config and latches.
 //! - `gpu-residence status|to-vm|to-host --card X --vm N`: move a GPU between the host driver
-//!   and a VM ([`crate::residence`]).
+//!   and a VM ([`crate::residence`]); `gpu-residence pin --cards X --to host|vm`: where the
+//!   card lives across reboots (the `residence-pin.<card>` files the boot unit reads).
+//! - `vm status|start|stop --vm N`: the VM itself, for the router ([`crate::residence`]).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,6 +43,18 @@ commands:
                 every card passed through to it (its hostpciN lines follow the cards); tells
                 hostd (card.away / card.back). A move restarts the VM. Re-runnable; never
                 reboots. --vm defaults to the VM the residence file names.
+  gpu-residence pin --cards X[,Y] --to host|vm
+                where the cards live across reboots: `host` writes residence-pin.<card>
+                (the boot unit leaves the card on the host), `vm` removes it and clears
+                the card's watchdog latch
+  vm status|start|stop --vm N [--json]
+                the VM itself: status (running, the cards its config holds, pins, quiet),
+                start (waits for its cards' telemetry), stop (shutdown, then stop; its
+                cards stay in it). A stop or start asked for here is not a fault to the
+                VM watchdog.
+  vm-watchdog quiet --seconds N [--reason TEXT] | resume
+                missing VM telemetry is not a fault for N seconds (maintenance in the
+                guest); resume ends it
   vm-watchdog status|clear [--card X]
                 the VM watchdog's config and latched cards; clear unlatches a card
 
@@ -88,6 +102,10 @@ struct Opts {
     cards: Vec<String>,
     all: bool,
     restart_vm: bool,
+    to: Option<String>,
+    json: bool,
+    seconds: Option<u64>,
+    reason: Option<String>,
 }
 
 fn split_cmd(s: &str) -> Vec<String> {
@@ -120,6 +138,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         cards: Vec::new(),
         all: false,
         restart_vm: false,
+        to: None,
+        json: false,
+        seconds: None,
+        reason: None,
     };
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -160,8 +182,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             ),
             "--all" => o.all = true,
             "--restart-vm" => o.restart_vm = true,
+            "--to" => o.to = Some(val()?),
+            "--json" => o.json = true,
+            "--seconds" => o.seconds = Some(val()?.parse().map_err(|_| "--seconds: a number")?),
+            "--reason" => o.reason = Some(val()?),
             "-h" | "--help" => return Err(String::new()),
-            x if matches!(o.cmd.as_str(), "gpu-residence" | "vm-watchdog")
+            x if matches!(o.cmd.as_str(), "gpu-residence" | "vm-watchdog" | "vm")
                 && o.action.is_none()
                 && !x.starts_with('-') =>
             {
@@ -185,6 +211,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             | "policy-put"
             | "gpu-residence"
             | "vm-watchdog"
+            | "vm"
     );
     if needs_paths {
         o.paths.limits = need(limits, "etc/hostd-limits.toml", "limits")?;
@@ -221,6 +248,7 @@ pub async fn main(args: &[String]) -> i32 {
         "policy-put" => policy_put(&o).await,
         "gpu-residence" => gpu_residence(&o).await,
         "vm-watchdog" => vm_watchdog(&o),
+        "vm" => vm_cmd(&o).await,
         c => Err(format!("unknown command {c}\n{USAGE}")),
     };
     match r {
@@ -290,7 +318,10 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
     let action = o
         .action
         .clone()
-        .ok_or("gpu-residence: status, to-vm or to-host")?;
+        .ok_or("gpu-residence: status, to-vm, to-host or pin")?;
+    if action == "pin" {
+        return residence_pin(o);
+    }
     let policy = files::load_policy(&o.paths)?
         .ok_or("no policy on disk: the cards' UUID and bus come from it")?;
     let known: Vec<Card> = policy
@@ -393,6 +424,8 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
                 "to-vm" => {
                     let vm = vm.ok_or("--vm N is required")?;
                     println!("gpu-residence: cards {names} -> VM {vm}");
+                    // The VM restarts for the move: its silence is asked for, not a fault.
+                    let _q = MoveQuiet::begin(&o.paths, &format!("cards {names} -> VM {vm}"));
                     to_vm_set(&mut sys, &picked, &known, &vm, o.stop_holders, o.restart_vm)
                 }
                 "to-host" => {
@@ -402,6 +435,7 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
                         return Ok(());
                     }
                     println!("gpu-residence: cards {names} <- VM {vm}");
+                    let _q = MoveQuiet::begin(&o.paths, &format!("cards {names} <- VM {vm}"));
                     to_host_set(&mut sys, &picked, &known, &vm)
                 }
                 a => return Err(format!("gpu-residence: unknown action {a}")),
@@ -421,6 +455,240 @@ async fn gpu_residence(o: &Opts) -> Result<(), String> {
     {
         let _ = (action, picked, known, away, vm);
         Err("gpu-residence runs on Linux only".into())
+    }
+}
+
+/// How long a move may keep the VM watchdog quiet (a VFIO start can take half an hour).
+#[cfg_attr(not(unix), allow(dead_code))]
+const MOVE_QUIET_S: u64 = 3600;
+
+/// The VM watchdog's quiet for the length of a move: ended when the move ends, however it
+/// ends (the cards then have `lost_s` to report from wherever they are).
+#[cfg_attr(not(unix), allow(dead_code))]
+struct MoveQuiet(PathBuf);
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl MoveQuiet {
+    fn begin(paths: &Paths, reason: &str) -> MoveQuiet {
+        let p = crate::vmwatch::quiet_path(&paths.state_dir);
+        if let Err(e) =
+            crate::vmwatch::set_quiet(&p, orca_sensors::now_ms(), Some(MOVE_QUIET_S), reason)
+        {
+            eprintln!("hostd: {}: {e} (the VM watchdog is not told)", p.display());
+        }
+        MoveQuiet(p)
+    }
+}
+
+impl Drop for MoveQuiet {
+    fn drop(&mut self) {
+        let _ = crate::vmwatch::clear_quiet(&self.0);
+    }
+}
+
+/// Where the pin files live: `<apps>/abhoth/state` (next to hostd's own state dir), as
+/// `abhoth-rollback-vm` and the boot unit read them.
+fn pin_dir(paths: &Paths) -> PathBuf {
+    paths
+        .state_dir
+        .parent()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths.state_dir.clone())
+}
+
+/// The cards pinned to the host (`residence-pin.<card>` holding `host`).
+pub fn read_pins(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if let Some(card) = name.strip_prefix("residence-pin.")
+            && let Ok(v) = std::fs::read_to_string(e.path())
+            && !v.trim().is_empty()
+        {
+            out.insert(card.to_string(), v.trim().to_string());
+        }
+    }
+    out
+}
+
+fn card_label_ok(c: &str) -> bool {
+    !c.is_empty()
+        && c.len() <= 32
+        && c.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+}
+
+/// `gpu-residence pin --cards X,Y --to host|vm`.
+fn residence_pin(o: &Opts) -> Result<(), String> {
+    let mut labels: Vec<String> = o.card.iter().cloned().collect();
+    labels.extend(o.cards.iter().cloned());
+    labels.sort();
+    labels.dedup();
+    if labels.is_empty() {
+        return Err("pin: --card X or --cards X,Y is required".into());
+    }
+    if let Some(bad) = labels.iter().find(|c| !card_label_ok(c)) {
+        return Err(format!("pin: {bad:?} is not a card label"));
+    }
+    let to = o.to.as_deref().ok_or("pin: --to host|vm")?;
+    let dir = pin_dir(&o.paths);
+    match to {
+        "host" => {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            for c in &labels {
+                let p = dir.join(format!("residence-pin.{c}"));
+                files::write_atomic(&p, b"host\n").map_err(|e| format!("{}: {e}", p.display()))?;
+                println!("card {c}: pinned to the host");
+            }
+        }
+        "vm" => {
+            let lp = crate::vmwatch::latch_path(&o.paths.state_dir);
+            let mut l = crate::vmwatch::load_latches(&lp);
+            let mut cleared = false;
+            for c in &labels {
+                let p = dir.join(format!("residence-pin.{c}"));
+                match std::fs::remove_file(&p) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("{}: {e}", p.display()));
+                    }
+                    _ => {}
+                }
+                if let Some(x) = l.remove(c) {
+                    cleared = true;
+                    println!("card {c}: L{} latch cleared ({})", x.level, x.reason);
+                }
+                println!("card {c}: not pinned (it lives in the VM)");
+            }
+            if cleared {
+                crate::vmwatch::save_latches(&lp, &l).map_err(|e| e.to_string())?;
+            }
+        }
+        x => return Err(format!("pin: --to {x}: host or vm")),
+    }
+    Ok(())
+}
+
+/// `vm status|start|stop --vm N [--json]`.
+async fn vm_cmd(o: &Opts) -> Result<(), String> {
+    use crate::residence::Card;
+    let action = o.action.clone().ok_or("vm: status, start or stop")?;
+    if !matches!(action.as_str(), "status" | "start" | "stop") {
+        return Err(format!("vm {action}: status, start or stop"));
+    }
+    let vm = o.vm.clone().ok_or("vm: --vm N is required")?;
+    if vm.is_empty() || !vm.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("--vm {vm:?}: a Proxmox VM id (a number)"));
+    }
+    let known: Vec<Card> = files::load_policy(&o.paths)?
+        .map(|p| {
+            p.cards
+                .iter()
+                .filter_map(|(l, b)| b.bus.as_ref().map(|bus| Card::new(l, &b.uuid, bus)))
+                .collect()
+        })
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        let _ = std::fs::create_dir_all(o.paths.vmtele_dir());
+        let o = o.clone();
+        tokio::task::spawn_blocking(move || {
+            use crate::residence::{HostSys, vm_start, vm_status, vm_stop};
+            use crate::vmwatch::{clear_quiet, load_quiet, quiet_path, set_quiet};
+            let mut sys = HostSys::new(o.paths.socket(), o.sources.nvidia_smi.clone());
+            let qp = quiet_path(&o.paths.state_dir);
+            let now = orca_sensors::now_ms;
+            let why = |d: &str| o.reason.clone().unwrap_or_else(|| d.to_string());
+            match action.as_str() {
+                "status" => {
+                    let s = vm_status(&mut sys, &vm, &known)?;
+                    let pins = read_pins(&pin_dir(&o.paths));
+                    let quiet = load_quiet(&qp, now());
+                    if o.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "vm": s.vm, "running": s.running, "cards": s.cards,
+                                "other": s.other, "pins": pins, "quiet": quiet,
+                            })
+                        );
+                    } else {
+                        println!(
+                            "VM {vm}: {}; cards in its config: {}",
+                            if s.running { "running" } else { "stopped" },
+                            if s.cards.is_empty() {
+                                "none".to_string()
+                            } else {
+                                s.cards.join(", ")
+                            }
+                        );
+                        for (c, v) in &pins {
+                            println!("card {c}: pinned to {v}");
+                        }
+                        if let Some(q) = quiet {
+                            println!("VM watchdog quiet: {}", q.reason);
+                        }
+                    }
+                    Ok(())
+                }
+                "stop" => {
+                    // Until someone starts it again: a stopped VM that was asked for is not
+                    // a lost VM.
+                    set_quiet(
+                        &qp,
+                        now(),
+                        None,
+                        &why(&format!("VM {vm} stopped on request")),
+                    )
+                    .map_err(|e| format!("{}: {e}", qp.display()))?;
+                    match vm_stop(&mut sys, &vm) {
+                        Ok(r) => {
+                            println!(
+                                "VM {vm} stopped{}",
+                                if r.already { " (it already was)" } else { "" }
+                            );
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let _ = clear_quiet(&qp);
+                            Err(e)
+                        }
+                    }
+                }
+                _ => {
+                    set_quiet(
+                        &qp,
+                        now(),
+                        Some(MOVE_QUIET_S),
+                        &why(&format!("VM {vm} starting on request")),
+                    )
+                    .map_err(|e| format!("{}: {e}", qp.display()))?;
+                    let r = vm_start(&mut sys, &vm, &known);
+                    let running = vm_status(&mut sys, &vm, &known).is_ok_and(|s| s.running);
+                    if running {
+                        // up (reporting or not): the watchdog judges it from here
+                        let _ = clear_quiet(&qp);
+                    } else {
+                        let _ = set_quiet(&qp, now(), None, &format!("VM {vm} did not start"));
+                    }
+                    let r = r?;
+                    println!(
+                        "VM {vm} running{}",
+                        if r.already { " (it already was)" } else { "" }
+                    );
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (action, vm, known);
+        Err("vm runs on Linux only".into())
     }
 }
 
@@ -745,6 +1013,10 @@ fn vm_watchdog(o: &Opts) -> Result<(), String> {
                 serde_json::to_string_pretty(&serde_json::json!({
                     "config": cfg,
                     "latched": l,
+                    "quiet": vmwatch::load_quiet(
+                        &vmwatch::quiet_path(&o.paths.state_dir),
+                        orca_sensors::now_ms()
+                    ),
                 }))
                 .unwrap_or_default()
             );
@@ -761,7 +1033,25 @@ fn vm_watchdog(o: &Opts) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(a) => Err(format!("vm-watchdog {a}: status or clear")),
+        Some("quiet") => {
+            let secs = o.seconds.ok_or("vm-watchdog quiet: --seconds N")?;
+            if secs == 0 || secs > 6 * 3600 {
+                return Err("vm-watchdog quiet: --seconds between 1 and 21600".into());
+            }
+            let qp = vmwatch::quiet_path(&o.paths.state_dir);
+            let why = o.reason.clone().unwrap_or_else(|| "maintenance".into());
+            vmwatch::set_quiet(&qp, orca_sensors::now_ms(), Some(secs), &why)
+                .map_err(|e| format!("{}: {e}", qp.display()))?;
+            println!("VM watchdog quiet for {secs}s ({why}): missing telemetry is not a fault");
+            Ok(())
+        }
+        Some("resume") => {
+            vmwatch::clear_quiet(&vmwatch::quiet_path(&o.paths.state_dir))
+                .map_err(|e| e.to_string())?;
+            println!("VM watchdog: quiet ended");
+            Ok(())
+        }
+        Some(a) => Err(format!("vm-watchdog {a}: status, clear, quiet or resume")),
     }
 }
 
@@ -793,6 +1083,84 @@ mod tests {
             Mode::DryRun,
             "dry-run until the cutover"
         );
+    }
+
+    /// The pin files are what `abhoth-rollback-vm --boot` reads: `host` keeps a card on the
+    /// host across reboots, `vm` removes the pin and the card's watchdog latch with it.
+    #[test]
+    fn pins_are_written_where_the_boot_unit_reads_them() {
+        let d = tempfile::tempdir().unwrap();
+        let apps = d.path().to_string_lossy().to_string();
+        let state = d.path().join("abhoth/state");
+        std::fs::create_dir_all(state.join("hostd")).unwrap();
+        let o = parse(&a(&format!(
+            "gpu-residence pin --cards A,B --to host --apps {apps}"
+        )))
+        .unwrap();
+        assert_eq!(o.action.as_deref(), Some("pin"));
+        residence_pin(&o).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(state.join("residence-pin.A")).unwrap(),
+            "host
+"
+        );
+        assert_eq!(read_pins(&state).len(), 2);
+        // a latched card going back to the VM is unlatched (what --undo did)
+        let lp = crate::vmwatch::latch_path(&o.paths.state_dir);
+        let mut l = crate::vmwatch::Latches::new();
+        l.insert(
+            "A".into(),
+            crate::vmwatch::Latch {
+                level: 2,
+                since: 1,
+                reason: "VM-wide".into(),
+            },
+        );
+        crate::vmwatch::save_latches(&lp, &l).unwrap();
+        let o = parse(&a(&format!(
+            "gpu-residence pin --card A --to vm --apps {apps}"
+        )))
+        .unwrap();
+        residence_pin(&o).unwrap();
+        residence_pin(&o).unwrap();
+        assert_eq!(read_pins(&state).keys().collect::<Vec<_>>(), vec!["B"]);
+        assert!(crate::vmwatch::load_latches(&lp).is_empty());
+        // nothing that is not a card label reaches a file name
+        let bad = parse(&a(&format!(
+            "gpu-residence pin --card ../x --to host --apps {apps}"
+        )))
+        .unwrap();
+        assert!(residence_pin(&bad).is_err());
+        let bad = parse(&a(&format!(
+            "gpu-residence pin --card A --to moon --apps {apps}"
+        )))
+        .unwrap();
+        assert!(residence_pin(&bad).is_err());
+    }
+
+    #[test]
+    fn vm_and_quiet_options_parse() {
+        let o = parse(&a("vm stop --vm 900 --apps /mnt/Apps --json")).unwrap();
+        assert_eq!(
+            (o.cmd.as_str(), o.action.as_deref(), o.vm.as_deref(), o.json),
+            ("vm", Some("stop"), Some("900"), true)
+        );
+        let d = tempfile::tempdir().unwrap();
+        let apps = d.path().to_string_lossy().to_string();
+        std::fs::create_dir_all(d.path().join("abhoth/state/hostd")).unwrap();
+        let o = parse(&a(&format!(
+            "vm-watchdog quiet --seconds 900 --reason driver-install --apps {apps}"
+        )))
+        .unwrap();
+        vm_watchdog(&o).unwrap();
+        let qp = crate::vmwatch::quiet_path(&o.paths.state_dir);
+        let q = crate::vmwatch::load_quiet(&qp, orca_sensors::now_ms()).unwrap();
+        assert_eq!(q.reason, "driver-install");
+        let o = parse(&a(&format!("vm-watchdog resume --apps {apps}"))).unwrap();
+        vm_watchdog(&o).unwrap();
+        assert!(crate::vmwatch::load_quiet(&qp, orca_sensors::now_ms()).is_none());
+        let o = parse(&a(&format!("vm-watchdog quiet --apps {apps}"))).unwrap();
+        assert!(vm_watchdog(&o).is_err(), "needs --seconds");
     }
 
     #[test]

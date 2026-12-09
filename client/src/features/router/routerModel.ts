@@ -55,7 +55,61 @@ export interface CardView {
   cores?: number;
   /** Drift (ROUTER-CONFIG.md 4.9): what changed in this card's definition since it started. */
   drift?: string;
+  /** Where the card lives (4.13), for a card that has a managed VM to live in. */
+  residence?: CardResidence;
 }
+
+/** "host", or the id of the VM's server. */
+export interface CardResidence {
+  desired?: string;
+  observed: string;
+  options: string[];
+  moving?: boolean;
+}
+
+export interface VmView {
+  id: number;
+  host: string;
+  status: "running" | "stopped" | "unknown";
+  lifecycle: "manual" | "auto";
+  stopAfterSeconds: number;
+  cards: string[];
+  stopsAt?: number;
+  error?: string;
+}
+
+export interface MovePlan {
+  card: string;
+  from: string;
+  to: string;
+  vmServer: string;
+  vmId: number;
+  already: boolean;
+  restartsVm: boolean;
+  affected: string[];
+  interrupts: string[];
+  stopsVmAfter: boolean;
+  summary: string;
+}
+
+export interface VmPlan {
+  server: string;
+  vmId: number;
+  action: string;
+  already: boolean;
+  affected: string[];
+  interrupts: string[];
+  summary: string;
+}
+
+export interface ResidenceAnswer<P> {
+  confirmed: boolean;
+  plan: P;
+  job?: Job;
+  note?: string;
+}
+
+export const placeLabel = (place: string) => (place === "host" ? "host Docker" : `VM ${place}`);
 
 export interface ServerView {
   id: string;
@@ -66,6 +120,8 @@ export interface ServerView {
   drift: boolean;
   hostctlOk: boolean;
   cards: CardView[];
+  /** This server is a VM the router manages (4.13). */
+  vm?: VmView;
 }
 
 export interface GuardView {
