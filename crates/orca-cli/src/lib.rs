@@ -653,11 +653,7 @@ pub fn version() -> &'static str {
 
 /// `abhoth --version`.
 pub fn version_line() -> String {
-    format!(
-        "{} v{} (the Rust successor of OpenOrca)",
-        orca_core::brand::PRODUCT_NAME,
-        version()
-    )
+    format!("{} v{}", orca_core::brand::PRODUCT_NAME, version())
 }
 
 /// `abhoth --help`: the common options (the C# build has no help page; D88).
