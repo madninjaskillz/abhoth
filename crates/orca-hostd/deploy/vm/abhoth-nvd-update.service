@@ -1,0 +1,11 @@
+# The daily nvdriver update of the shared nvdriver VM (see abhoth-nvd-update). Install as
+# /etc/systemd/system/abhoth-nvd-update.service next to abhoth-nvd-update.timer; enable the timer.
+[Unit]
+Description=Abhoth: update nvdriver in the shared VM 900 (and its kernel when the driver requires it)
+After=abhoth-hostd.service docker.service network-online.target pve-guests.service abhoth-residence-boot.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/mnt/Apps/abhoth/bin/abhoth-nvd-update
+TimeoutStartSec=4h

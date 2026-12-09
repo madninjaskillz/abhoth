@@ -1,0 +1,659 @@
+#!/bin/bash
+# abhoth-nvd-update: the daily nvdriver update of the shared nvdriver VM (dt-nvd, VM 900), run on
+# the HOST by abhoth-nvd-update.timer at 04:00. It brings the guest's nvdriver to the newest
+# upstream master and keeps the guest kernel pinned to the one that driver is built for:
+#
+#   * No new upstream commit: nothing happens (no restart).
+#   * A new commit is built first, in the guest, while the VM keeps serving. A build or
+#     conformance failure changes nothing (the checkout goes back) and alerts.
+#   * The kernel moves only when the driver requires it. nvdriver states no kernel range to read
+#     (docs/KERNEL_COMPAT.md lists compile guards; kernel-open/Kbuild probes the headers), so the
+#     requirement is the build itself: when the new driver does not build for the pinned kernel,
+#     newer Debian kernels (the apt candidate, then installed ones) are tried, and the first that
+#     builds becomes the new pin, switched together with the driver. Otherwise the kernel stays.
+#   * Only then the outage: the VM's cards go offline in the router, the VM watchdog is told
+#     (hostd vm-watchdog quiet; the router has no call for that alone), ./install.sh runs in the
+#     guest as upstream wrote it, the VM restarts through the router (POST .../vm/stop, start),
+#     the new driver is verified, the cards come back and each answers a completion.
+#   * Any failure after the install: `qm rollback` to the disk-only snapshot taken before the
+#     run (driver, kernel and pin together), cards back online, service checked, alert.
+#   * The NVIDIA userspace and the stock 580.178.04 sources are never changed: an upstream that
+#     wants another version stops the run with an alert.
+#
+# The kernel hold in the guest (written by every run, also by --setup):
+#   /etc/abhoth/nvd-kernel                        the pinned kernel release
+#   /etc/default/grub.d/90-abhoth-nvd-kernel.cfg  GRUB boots that kernel
+#   /etc/apt/apt.conf.d/52abhoth-nvd-kernel       unattended-upgrades leaves kernel packages alone
+#   apt-mark hold                                 on the pinned image/headers and the metapackages
+#
+#   abhoth-nvd-update                 the daily run
+#   abhoth-nvd-update --dry-run       say what a run would do; changes nothing (it does fetch)
+#   abhoth-nvd-update --setup         only write the kernel hold and the installed-driver record
+#   abhoth-nvd-update --retry-failed  try again a commit that failed before (default: skipped
+#                                     until upstream moves, so a bad commit is not a daily outage)
+#   abhoth-nvd-update --reinstall     go through the whole run although nothing is new
+#   abhoth-nvd-update --inject-fault verify
+#                                     TEST: the verification after the install is made to fail,
+#                                     so the automatic rollback runs for real
+#   options: --vm 900 --server dt-nvd --guest root@10.77.0.11 --keep 3
+#
+# Log: $ABHOTH/log/nvd-update.log (build and install logs: guest /var/log/abhoth-nvd/).
+# State: $ABHOTH/state/nvd-update/ (failed = the commit that failed last, last = last result).
+# Disable: systemctl disable --now abhoth-nvd-update.timer
+# Exit 0 = up to date or updated; 1 = failed (nothing changed, or rolled back); 2 = usage.
+set -uo pipefail
+
+VM=900
+SERVER=dt-nvd
+GUEST=root@10.77.0.11
+KEEP=3
+ABHOTH=${ABHOTH_DIR:-/mnt/Apps/abhoth}
+APPS=$(dirname "$ABHOTH")
+HOSTD="$ABHOTH/bin/abhoth-hostd"
+TABLE="$ABHOTH/etc/vm-cards.conf"
+POLICY="$ABHOTH/state/hostd/policy.json"
+STATE="$ABHOTH/state/nvd-update"
+LOG="$ABHOTH/log/nvd-update.log"
+ROUTER=${ABHOTH_ROUTER_ADMIN:-http://127.0.0.1:8010}
+SHIM=${ABHOTH_ROUTER:-http://127.0.0.1:8098}
+LB=${ABHOTH_ROUTER_LB:-http://127.0.0.1:8092}
+ADMIN_KEYF=${ABHOTH_ADMIN_KEY:-/mnt/Storage/ai/router/secrets/admin/owner.key}
+BENCH_KEYF=${ABHOTH_ROUTER_KEY:-/mnt/Storage/ai/orca/secrets/router-bench-key}
+HA_ENV=${ABHOTH_HA_ENV:-/mnt/Storage/ai/orca/secrets/ha.env}
+HA_SERVICE=${ABHOTH_HA_SERVICE:-mobile_app_honor_magic_v5}
+NVIDIA_VERSION=580.178.04
+QUIET_SECONDS=7200
+
+DRY=0 SETUP=0 RETRY=0 REINSTALL=0 FAULT=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) DRY=1 ;;
+        --setup) SETUP=1 ;;
+        --retry-failed) RETRY=1 ;;
+        --reinstall) REINSTALL=1 ;;
+        --inject-fault) FAULT=$2; shift ;;
+        --vm) VM=$2; shift ;;
+        --server) SERVER=$2; shift ;;
+        --guest) GUEST=$2; shift ;;
+        --keep) KEEP=$2; shift ;;
+        -h|--help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+case "$FAULT" in ""|verify) ;; *) echo "--inject-fault knows only: verify" >&2; exit 2 ;; esac
+
+mkdir -p "$STATE" "$(dirname "$LOG")" /run/abhoth
+RUN=$(date +%Y%m%d_%H%M)
+log() { printf '%s [nvd-update %s] %s\n' "$(date -Is)" "$RUN" "$*" | tee -a "$LOG"; }
+
+alert() { # TITLE MESSAGE: the Home Assistant phone target hostd's alerts use
+    log "ALERT: $1: $2"
+    [ "$DRY" = 0 ] || return 0
+    (
+        # shellcheck disable=SC1090
+        . "$HA_ENV" 2>/dev/null || exit 0
+        body=$(python3 -c 'import json,sys; print(json.dumps({"title": sys.argv[1], "message": sys.argv[2]}))' "$1" "$2")
+        curl -s -m 15 -o /dev/null -X POST -H "Authorization: Bearer $HA_TOKEN" \
+            -H "Content-Type: application/json" -d "$body" \
+            "$HA_URL/api/services/notify/$HA_SERVICE"
+    ) || log "the alert could not be sent"
+}
+
+# ---------------------------------------------------------------------------------------------
+# The guest half: one script, sent over ssh for every step (nothing to install in the guest).
+read -r -d '' GUEST_LIB <<'GUEST_EOF'
+set -uo pipefail
+REPO=/opt/nvdriver
+SD=/var/lib/abhoth-nvd
+LD=/var/log/abhoth-nvd
+PINF=/etc/abhoth/nvd-kernel
+mkdir -p "$SD" "$LD" /etc/abhoth
+[ -r /root/.cargo/env ] && . /root/.cargo/env
+export DEBIAN_FRONTEND=noninteractive
+cmd=$1; shift
+short() { echo "${1:0:8}"; }
+clean_tree() { # the conformance checks rewrite three tracked reports: generated, not patches
+    git -C "$REPO" checkout -q -- reports 2>/dev/null
+    [ -z "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]
+}
+case "$cmd" in
+status)
+    echo "kernel=$(uname -r)"
+    echo "pinned=$(cat "$PINF" 2>/dev/null)"
+    echo "head=$(git -C "$REPO" rev-parse HEAD)"
+    echo "loaded_src=$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null)"
+    if [ ! -r "$SD/installed" ]; then
+        # first run: the checkout is the installed driver when its build is the loaded module
+        built=$(modinfo -F srcversion "$REPO/kernel-open/nvidia_rs.ko" 2>/dev/null)
+        if [ -n "$built" ] && [ "$built" = "$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null)" ]; then
+            printf 'sha=%s\nkernel=%s\nsrcversion=%s\ndate=%s\n' "$(git -C "$REPO" rev-parse HEAD)" \
+                "$(uname -r)" "$built" "$(date -Is)" > "$SD/installed"
+        fi
+    fi
+    [ -r "$SD/installed" ] && sed 's/^/installed_/' "$SD/installed"
+    ;;
+fetch) # INSTALLED_SHA
+    git -C "$REPO" fetch -q origin master || { echo "fetch_rc=1"; exit 1; }
+    echo "fetch_rc=0"
+    echo "upstream=$(git -C "$REPO" rev-parse origin/master)"
+    echo "behind=$(git -C "$REPO" rev-list --count "$1..origin/master" 2>/dev/null)"
+    echo "upstream_date=$(git -C "$REPO" log -1 --format=%cI origin/master)"
+    ;;
+nvreq) # SHA NVIDIA_VERSION: the NVIDIA version this commit's installer takes its firmware from
+    v=$(git -C "$REPO" show "$1:install.sh" 2>/dev/null \
+        | sed -n 's|.*pre_gsp_dir=target/firmware/nvidia-rs/\([0-9][0-9.]*\).*|\1|p' | head -n1)
+    echo "nvidia_required=$v"
+    [ -r "/usr/src/nvidia-$2/nvidia/nv-kernel.o_binary" ] && echo "nvidia_sources=ok"
+    ;;
+hold) # KERNEL: pin the boot kernel and keep unattended-upgrades off kernel packages
+    k=$1
+    [ -e "/boot/vmlinuz-$k" ] || { echo "hold_rc=1"; echo "no /boot/vmlinuz-$k"; exit 1; }
+    changed=0
+    [ "$(cat "$PINF" 2>/dev/null)" = "$k" ] || { echo "$k" > "$PINF"; changed=1; }
+    cfg=/etc/default/grub.d/90-abhoth-nvd-kernel.cfg
+    want="# Written by abhoth-nvd-update: the VM boots the kernel nvdriver is built for ($PINF).
+GRUB_DEFAULT=\"Advanced options for Debian GNU/Linux>Debian GNU/Linux, with Linux $k\""
+    mkdir -p /etc/default/grub.d
+    [ "$(cat "$cfg" 2>/dev/null)" = "$want" ] || { printf '%s\n' "$want" > "$cfg"; changed=1; }
+    # the 2026-12-09 stopgap named a kernel in /etc/default/grub itself: back to Debian's default
+    if grep -q '^GRUB_DEFAULT="Advanced options' /etc/default/grub; then
+        sed -i 's|^GRUB_DEFAULT=.*|GRUB_DEFAULT=0|' /etc/default/grub; changed=1
+    fi
+    if [ "$changed" = 1 ] || ! grep -q "menuentry 'Debian GNU/Linux, with Linux $k'" /boot/grub/grub.cfg; then
+        update-grub >/dev/null 2>&1
+    fi
+    grep -q "menuentry 'Debian GNU/Linux, with Linux $k'" /boot/grub/grub.cfg \
+        || { echo "hold_rc=1"; echo "GRUB has no entry for $k"; exit 1; }
+    apt=/etc/apt/apt.conf.d/52abhoth-nvd-kernel
+    want='// Written by abhoth-nvd-update: only the updater changes this VM'"'"'s kernel (nvdriver is
+// built for one kernel; see /etc/abhoth/nvd-kernel). Everything else still upgrades unattended.
+Unattended-Upgrade::Package-Blacklist {
+        "linux-image-";
+        "linux-headers-";
+        "linux-kbuild-";
+};
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
+Unattended-Upgrade::Automatic-Reboot "false";'
+    [ "$(cat "$apt" 2>/dev/null)" = "$want" ] || { printf '%s\n' "$want" > "$apt"; changed=1; }
+    for p in "linux-image-$k" "linux-headers-$k" linux-image-amd64 linux-headers-amd64 \
+        linux-image-cloud-amd64 linux-headers-cloud-amd64; do
+        dpkg-query -W -f='${db:Status-Abbrev}' "$p" 2>/dev/null | grep -q '^.i' || continue
+        apt-mark showhold | grep -qx "$p" || { apt-mark hold "$p" >/dev/null; changed=1; }
+    done
+    echo "hold_rc=0"; echo "hold_changed=$changed"
+    echo "holds=$(apt-mark showhold | tr '\n' ' ')"
+    ;;
+build) # SHA KERNEL full|probe: check the commit out and build it; the loaded driver is untouched
+    sha=$1 k=$2 mode=$3
+    clean_tree || { echo "build_rc=3"; echo "local changes in $REPO: not touched"; exit 3; }
+    [ -d "/lib/modules/$k/build" ] || { echo "build_rc=4"; echo "no kernel headers for $k"; exit 4; }
+    git -C "$REPO" checkout -q -B master "$sha" || { echo "build_rc=5"; exit 5; }
+    log="$LD/build-$(short "$sha")-$k.log"
+    cd "$REPO" || exit 5
+    {
+        echo "== $(date -Is) build $sha for $k ($mode) =="
+        make modules KERNEL_UNAME="$k" \
+            && { [ "$mode" = probe ] || { make uvm-bridge KERNEL_UNAME="$k" && make modeset-bridge KERNEL_UNAME="$k"; }; }
+    } > "$log" 2>&1
+    rc=$?
+    echo "build_rc=$rc"; echo "build_log=$log"
+    echo "built_src=$(modinfo -F srcversion "$REPO/kernel-open/nvidia_rs.ko" 2>/dev/null)"
+    echo "conformance=$(grep -A1 -E 'check_(uvm|modeset)_symbol_conformance.py' "$log" | grep '^{' \
+        | sed -n 's/.*"passed": \([a-z]*\).*"required_symbols": \([0-9]*\), "exact_crc_matches": \([0-9]*\).*/\3\/\2 passed=\1/p' \
+        | tr '\n' ' ')"
+    [ "$rc" = 0 ] || { echo "-- last lines of $log"; tail -n 15 "$log" | cut -c1-300; }
+    ;;
+restore) # SHA: the checkout back to the installed commit
+    clean_tree
+    git -C "$REPO" checkout -q -B master "$1"; echo "restore_rc=$?"
+    ;;
+candidates) # KERNEL: newer Debian kernels, newest first (the apt candidate, then installed ones)
+    {
+        for meta in linux-image-amd64 linux-image-cloud-amd64; do
+            dpkg-query -W "$meta" >/dev/null 2>&1 || continue
+            apt-cache depends "$meta" 2>/dev/null | sed -n 's/^ *Depends: linux-image-//p'
+        done
+        ls /boot/vmlinuz-* 2>/dev/null | sed 's|/boot/vmlinuz-||'
+    } | sort -u -V -r | while read -r c; do
+        [ -n "$c" ] && dpkg --compare-versions "$c" gt "$1" && echo "candidate=$c"
+    done
+    ;;
+kinstall) # KERNEL: its image and headers (the hold is the updater's own)
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq --allow-change-held-packages "linux-image-$1" "linux-headers-$1" \
+        > "$LD/kernel-$1.log" 2>&1
+    echo "kinstall_rc=$?"
+    ;;
+stockmods) # KERNEL NVIDIA_VERSION: the stock modules the bridges are checked against (never loaded)
+    k=$1 nv=$2
+    if [ -e "/lib/modules/$k/kernel/drivers/video/nvidia-uvm.ko" ]; then echo "stockmods_rc=0"; exit 0; fi
+    run=$(ls /root/nv/NVIDIA-Linux-x86_64-"$nv".run 2>/dev/null | head -n1)
+    [ -n "$run" ] || { echo "stockmods_rc=1"; echo "no NVIDIA $nv installer in /root/nv"; exit 1; }
+    sh "$run" --silent --kernel-modules-only --kernel-module-type=proprietary --skip-module-load \
+        --kernel-name="$k" --no-x-check > "$LD/stockmods-$k.log" 2>&1
+    echo "stockmods_rc=$?"
+    ;;
+install) # SHA: upstream's installer, with the options the last install used
+    sha=$1
+    [ "$(git -C "$REPO" rev-parse HEAD)" = "$sha" ] || { echo "install_rc=5"; echo "checkout is not $sha"; exit 5; }
+    args=$(sed -n 's/^options nvidia_rs //p' /etc/modprobe.d/nvdriver.conf 2>/dev/null | head -n1 \
+        | sed 's/uvm_sysfs_compat=[^ ]* *//')
+    [ -n "$args" ] || args="runtime_engines=1 pci_target=* v100_hbm_ndiv=0"
+    systemctl stop abhoth-vmtele 2>/dev/null   # its nvidia-smi holds /dev/nvidia*
+    log="$LD/install-$(short "$sha").log"
+    cd "$REPO" || exit 5
+    { echo "== $(date -Is) install $sha, MODPROBE_ARGS=$args =="; SKIP_VOLTA_FOREVER=1 MODPROBE_ARGS="$args" ./install.sh; } > "$log" 2>&1
+    rc=$?
+    echo "install_rc=$rc"; echo "install_log=$log"
+    [ "$rc" = 0 ] || { echo "-- last lines of $log"; tail -n 12 "$log" | cut -c1-300; }
+    ;;
+verify) # KERNEL SRCVERSION|- UUID,UUID|- IDLE(1|0): the driver after a clean boot
+    k=$1 want=$2 uuids=$3 idlechk=${4:-1}
+    ok=1
+    bad() { echo "FAIL: $*"; ok=0; }
+    [ "$(uname -r)" = "$k" ] || bad "running kernel $(uname -r), expected $k"
+    [ "$want" != - ] || want=$(modinfo -F srcversion "$REPO/kernel-open/nvidia_rs.ko" 2>/dev/null)
+    loaded=$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null)
+    inst=$(modinfo -F srcversion "/lib/modules/$k/updates/nvdriver/nvidia_rs.ko" 2>/dev/null)
+    echo "loaded_src=$loaded"
+    { [ -n "$loaded" ] && [ "$loaded" = "$want" ] && [ "$inst" = "$want" ]; } \
+        || bad "nvidia_rs loaded '$loaded', installed '$inst', expected '$want'"
+    if [ "$uuids" != - ]; then
+        smi=
+        for i in $(seq 1 30); do
+            smi=$(nvidia-smi --query-gpu=uuid,memory.used,utilization.gpu,pci.bus_id --format=csv,noheader,nounits 2>/dev/null)
+            n=0; idle=1
+            for u in ${uuids//,/ }; do
+                line=$(echo "$smi" | grep -F "$u") || continue
+                n=$((n + 1))
+                mem=$(echo "$line" | awk -F', *' '{ print $2 + 0 }')
+                util=$(echo "$line" | awk -F', *' '{ print $3 + 0 }')
+                { [ "$idlechk" = 0 ] || { [ "$mem" -le 500 ] && [ "$util" -le 10 ]; }; } || idle=0
+            done
+            [ "$n" = "$(echo "${uuids//,/ }" | wc -w)" ] && [ "$idle" = 1 ] && break
+            sleep 4
+        done
+        echo "cards=$(echo "$smi" | tr '\n' ';')"
+        for u in ${uuids//,/ }; do
+            line=$(echo "$smi" | grep -F "$u") || { bad "card $u is not visible"; continue; }
+            mem=$(echo "$line" | awk -F', *' '{ print $2 + 0 }')
+            util=$(echo "$line" | awk -F', *' '{ print $3 + 0 }')
+            { [ "$idlechk" = 0 ] || { [ "$mem" -le 500 ] && [ "$util" -le 10 ]; }; } || bad "card $u is not idle (memory $mem MiB, utilisation $util %)"
+        done
+        # the HBM clock map: what abhoth-hbm-oc makes of /etc/abhoth/hbm-oc.conf for these cards
+        exp=
+        if [ -r /etc/abhoth/hbm-oc.conf ]; then
+            while read -r uuid ndiv; do
+                case "$uuid" in ""|\#*) continue ;; esac
+                bus=$(echo "$smi" | awk -F', *' -v u="$uuid" '$1 == u { print tolower(substr($4, length($4) - 6)) }')
+                [ -n "$bus" ] && exp="${exp:+$exp,}$bus=$ndiv"
+            done < /etc/abhoth/hbm-oc.conf
+        fi
+        got=
+        for i in $(seq 1 45); do
+            got=$(cat /sys/module/nvidia_rs/parameters/v100_hbm_ndiv_map 2>/dev/null)
+            [ "$(echo "$got" | tr ',' '\n' | sort | tr '\n' ',')" = "$(echo "$exp" | tr ',' '\n' | sort | tr '\n' ',')" ] && break
+            sleep 2
+        done
+        echo "hbm_map=$got"
+        [ "$(echo "$got" | tr ',' '\n' | sort | tr '\n' ',')" = "$(echo "$exp" | tr ',' '\n' | sort | tr '\n' ',')" ] \
+            || bad "HBM clock map '$got', hbm-oc.conf says '$exp'"
+    fi
+    faults=$(dmesg | grep -Ei 'Oops|BUG:|Xid|general protection fault|Kernel panic' | head -n 3)
+    [ -z "$faults" ] || bad "kernel log: $(echo "$faults" | tr '\n' ';' | cut -c1-300)"
+    for s in docker abhoth-vmtele; do
+        for i in $(seq 1 60); do systemctl is-active --quiet "$s" && break; sleep 3; done   # still booting
+        systemctl is-active --quiet "$s" || bad "$s is not running"
+    done
+    echo "verify_ok=$ok"
+    ;;
+commit) # SHA: the verified driver is the installed one
+    printf 'sha=%s\nkernel=%s\nsrcversion=%s\ndate=%s\n' "$1" "$(uname -r)" \
+        "$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null)" "$(date -Is)" > "$SD/installed"
+    ls -t "$LD"/*.log 2>/dev/null | tail -n +41 | xargs -r rm -f
+    echo "commit_rc=0"
+    ;;
+done_count) # CONTAINER: completed requests in its log
+    echo "done_count=$(docker logs "$1" 2>&1 | grep -c ' done ')"
+    ;;
+*) echo "unknown guest step $cmd"; exit 2 ;;
+esac
+GUEST_EOF
+
+g() { # STEP ARGS...: run a guest step; its output is KEY=VALUE lines (arguments have no spaces)
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=8 \
+        "$GUEST" bash -s -- "$@" <<<"$GUEST_LIB" 2>&1
+}
+kv() { sed -n "s/^$1=//p" | head -n1; }
+guest_up() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$GUEST" true 2>/dev/null; }
+wait_guest() { # LIMIT_S
+    local t=0
+    until guest_up; do t=$((t + 5)); [ $t -gt "$1" ] && return 1; sleep 5; done
+}
+
+# ---------------------------------------------------------------------------------------------
+# The router and hostd.
+admin() { # METHOD PATH [JSON]: body, then the HTTP code on the last line
+    curl -s -m 60 -w '\n%{http_code}' -X "$1" -H "Authorization: Bearer $(cat "$ADMIN_KEYF")" \
+        -H "Content-Type: application/json" ${3:+-d "$3"} "$ROUTER/admin/api$2" 2>/dev/null
+}
+shim() {
+    curl -s -m 30 -w '\n%{http_code}' -X "$1" -H "Authorization: Bearer $(cat "$BENCH_KEYF")" \
+        -H "Content-Type: application/json" ${3:+-d "$3"} "$SHIM$2" 2>/dev/null
+}
+jget() { python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    for k in sys.argv[1].split("."):
+        d = d[k]
+    print(" ".join(map(str, d)) if isinstance(d, list) else ("" if d is None else d))
+except Exception:
+    pass' "$1"; }
+vm_view() { admin GET "/servers/$SERVER/vm" | sed '$d'; }
+vm_status() { vm_view | jget vm.status; }
+vm_cards() { vm_view | jget vm.cards; }
+card_field() { shim GET /cards | sed '$d' | jget "cards.$1.$2"; }
+card_uuid() { jget "cards.$1.uuid" < "$POLICY"; }
+container_of() { awk -v c="$1" '!/^#/ && $1 == c { print $2 }' "$TABLE" 2>/dev/null; }
+
+set_card() { # CARD offline|online: retried while a switch runs
+    local t=0 out code
+    while :; do
+        out=$(shim POST "/cards/$1/$2" '{"reason":"abhoth-nvd-update"}')
+        code=$(echo "$out" | tail -n1)
+        case "$code" in
+            2*) log "card $1 $2: $(echo "$out" | sed '$d' | head -c 160)"; return 0 ;;
+            409) ;;
+            *) log "card $1 $2: HTTP $code $(echo "$out" | sed '$d' | head -c 200)"; return 1 ;;
+        esac
+        t=$((t + 10)); [ $t -gt 900 ] && { log "card $1 $2: router busy for 15 min"; return 1; }
+        sleep 10
+    done
+}
+wait_card() { # CARD off|ready LIMIT_S
+    local t=0 c
+    c=$(container_of "$1")
+    sleep 5
+    while :; do
+        case "$2" in
+            off) [ "$(card_field "$1" engine)" = off ] \
+                && { [ -z "$c" ] || [ -z "$(ssh -o BatchMode=yes -o ConnectTimeout=5 "$GUEST" docker ps -q -f "name=^${c}\$" 2>/dev/null)" ]; } \
+                && return 0 ;;
+            ready) [ "$(card_field "$1" detail)" = ready ] && [ "$(card_field "$1" healthy)" = True ] && return 0 ;;
+        esac
+        t=$((t + 10)); [ $t -gt "$3" ] && return 1
+        sleep 10
+    done
+}
+
+vm_action() { # stop|start: through the router (it tells the watchdog); hostd itself if that fails
+    local want out code job t=0 st
+    [ "$1" = stop ] && want=stopped || want=running
+    while :; do
+        out=$(admin POST "/servers/$SERVER/vm/$1" '{"confirm":true,"reason":"abhoth-nvd-update"}')
+        code=$(echo "$out" | tail -n1)
+        [ "$code" = 409 ] || break
+        t=$((t + 10)); [ $t -gt 600 ] && break
+        sleep 10
+    done
+    out=$(echo "$out" | sed '$d')
+    case "$code" in
+        2*) log "router: VM $VM $1: $(echo "$out" | head -c 240)" ;;
+        *)  log "router would not $1 VM $VM (HTTP $code $(echo "$out" | head -c 200)): asking hostd"
+            "$HOSTD" vm "$1" --vm "$VM" --apps "$APPS" >>"$LOG" 2>&1 9>&- \
+                || { log "hostd vm $1 failed"; return 1; } ;;
+    esac
+    job=$(echo "$out" | jget job.id); [ -n "$job" ] || job=$(echo "$out" | jget id)
+    t=0
+    while :; do
+        st=$(vm_status)
+        if [ "$st" = "$want" ]; then
+            [ -z "$job" ] && return 0
+            case "$(admin GET "/jobs/$job" | sed '$d' | jget state)" in
+                queued|running|pending|"") ;;
+                done|ok|finished|succeeded) return 0 ;;
+                *) log "router job $job: $(admin GET "/jobs/$job" | sed '$d' | jget error | head -c 300)"; return 1 ;;
+            esac
+        elif [ -n "$job" ]; then
+            case "$(admin GET "/jobs/$job" | sed '$d' | jget state)" in
+                failed|rolled-back|error)
+                    log "router job $job failed: $(admin GET "/jobs/$job" | sed '$d' | jget error | head -c 300)"; return 1 ;;
+            esac
+        fi
+        t=$((t + 5)); [ $t -gt 1800 ] && { log "VM $VM not $want after 30 min"; return 1; }
+        sleep 5
+    done
+}
+
+QUIET=0
+quiet_on() {
+    "$HOSTD" vm-watchdog quiet --seconds "$QUIET_SECONDS" --reason "nvdriver update" --apps "$APPS" >>"$LOG" 2>&1 \
+        && QUIET=1 || log "hostd vm-watchdog quiet failed"
+}
+quiet_off() {
+    [ "$QUIET" = 1 ] || return 0
+    "$HOSTD" vm-watchdog resume --apps "$APPS" >>"$LOG" 2>&1 || log "hostd vm-watchdog resume failed"
+    QUIET=0
+}
+trap quiet_off EXIT
+
+answers() { # CARD: a completion through the router reaches this card's engine
+    local c n0 n1 model i
+    c=$(container_of "$1")
+    model=$(curl -s -m 10 "$LB/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])' 2>/dev/null)
+    [ -n "$model" ] || { log "card $1: the router lists no model"; return 1; }
+    n0=$(g done_count "$c" | kv done_count); n0=${n0:-0}
+    for i in $(seq 1 16); do
+        curl -s -m 120 -o /dev/null "$LB/v1/chat/completions" -H "Content-Type: application/json" \
+            -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: pong\"}],\"max_tokens\":200}"
+        n1=$(g done_count "$c" | kv done_count); n1=${n1:-0}
+        [ "$n1" -gt "$n0" ] && { log "card $1: answered a completion ($c, request $i)"; return 0; }
+    done
+    log "card $1: no completion reached $c in 16 requests"
+    return 1
+}
+
+snapshots() { qm listsnapshot "$VM" 2>/dev/null | grep -oE 'nvd_[0-9]{8}_[0-9]{4}_[0-9a-f]+' | sort -u; }
+prune_snapshots() {
+    local s
+    for s in $(snapshots | head -n -"$KEEP"); do
+        log "old rollback point $s: deleted"
+        qm delsnapshot "$VM" "$s" >>"$LOG" 2>&1 || log "could not delete snapshot $s"
+    done
+}
+hostpci() { qm config "$VM" | grep '^hostpci' | sort | tr '\n' ' '; }
+
+# ---------------------------------------------------------------------------------------------
+exec 9>/run/abhoth/nvd-update.lock
+flock -n 9 || { log "another run holds the lock: not started"; exit 1; }
+
+[ -r "$ADMIN_KEYF" ] && [ -r "$BENCH_KEYF" ] || { log "router key files not readable"; exit 1; }
+st=$(vm_status)
+if [ "$st" != running ]; then
+    log "VM $VM is '${st:-unknown}', not running: nothing to update (the updater never starts it)"
+    exit 0
+fi
+guest_up || { alert "nvdriver update: guest unreachable" "VM $VM runs but $GUEST does not answer ssh; nothing was changed."; exit 1; }
+
+S=$(g status)
+KERNEL=$(echo "$S" | kv kernel)
+PINNED=$(echo "$S" | kv pinned)
+OLD=$(echo "$S" | kv installed_sha)
+OLD_SRC=$(echo "$S" | kv installed_srcversion)
+OLD_KERNEL=$(echo "$S" | kv installed_kernel)
+[ -n "$OLD" ] || { alert "nvdriver update: no record of the installed driver" "The guest checkout is not the loaded module; write /var/lib/abhoth-nvd/installed by hand. Nothing was changed."; exit 1; }
+[ "$OLD_KERNEL" = "$KERNEL" ] || log "note: the installed driver was recorded for $OLD_KERNEL, the VM runs $KERNEL"
+
+if [ "$DRY" = 0 ]; then
+    H=$(g hold "$KERNEL")
+    [ "$(echo "$H" | kv hold_rc)" = 0 ] || { alert "nvdriver update: kernel hold failed" "$(echo "$H" | tail -n 2 | tr '\n' ' ')"; exit 1; }
+    [ "$(echo "$H" | kv hold_changed)" = 1 ] && log "kernel hold written: $KERNEL pinned; held: $(echo "$H" | kv holds)"
+    PINNED=$KERNEL
+fi
+[ "$SETUP" = 1 ] && { log "setup: driver ${OLD:0:8} on kernel $KERNEL, pinned ${PINNED:-nothing yet}"; exit 0; }
+
+F=$(g fetch "$OLD")
+[ "$(echo "$F" | kv fetch_rc)" = 0 ] || { alert "nvdriver update: fetch failed" "Could not fetch nvdriver upstream; nothing was changed."; exit 1; }
+NEW=$(echo "$F" | kv upstream)
+BEHIND=$(echo "$F" | kv behind)
+if [ "$NEW" = "$OLD" ] && [ "$REINSTALL" = 0 ]; then
+    log "no new upstream commits: nvdriver ${OLD:0:8} on kernel $KERNEL stays (no restart)"
+    echo "$(date -Is) up-to-date ${OLD:0:8} $KERNEL" > "$STATE/last"
+    exit 0
+fi
+if [ "$RETRY" = 0 ] && [ "$(cut -d' ' -f1 "$STATE/failed" 2>/dev/null)" = "$NEW" ]; then
+    log "upstream is still ${NEW:0:8}, which failed here ($(cut -d' ' -f2- "$STATE/failed")): skipped until upstream moves (--retry-failed tries again)"
+    exit 0
+fi
+R=$(g nvreq "$NEW" "$NVIDIA_VERSION")
+if [ "$(echo "$R" | kv nvidia_required)" != "$NVIDIA_VERSION" ] || [ "$(echo "$R" | kv nvidia_sources)" != ok ]; then
+    alert "nvdriver update stopped: NVIDIA version" "Upstream ${NEW:0:8} takes its firmware from NVIDIA '$(echo "$R" | kv nvidia_required)', this VM has $NVIDIA_VERSION. Nothing was changed; the NVIDIA version is not the updater's to change."
+    echo "$NEW $(date -Is) needs another NVIDIA version" > "$STATE/failed"
+    exit 1
+fi
+CARDS=$(vm_cards)
+log "update: nvdriver ${OLD:0:8} -> ${NEW:0:8} (${BEHIND:-?} commits, upstream $(echo "$F" | kv upstream_date)); kernel $KERNEL; VM $VM holds: ${CARDS:-no cards}"
+
+if [ "$DRY" = 1 ]; then
+    log "dry run: would snapshot VM $VM, build ${NEW:0:8} for $KERNEL in the guest while it serves;"
+    log "dry run: if that build fails, would try newer kernels: $(g candidates "$KERNEL" | sed -n 's/^candidate=//p' | tr '\n' ' ')(none tried when it builds)"
+    log "dry run: then cards ${CARDS:-none} offline, watchdog quiet, install, VM restart, verify, cards online; rollback to the snapshot on failure"
+    exit 0
+fi
+
+fail_unchanged() { # MESSAGE: before the install: nothing live was touched
+    g restore "$OLD" >/dev/null
+    [ -n "${SNAP:-}" ] && qm delsnapshot "$VM" "$SNAP" >>"$LOG" 2>&1
+    echo "$NEW $(date -Is) $1" > "$STATE/failed"
+    echo "$(date -Is) failed-unchanged ${NEW:0:8}" > "$STATE/last"
+    alert "nvdriver update failed, nothing changed" "${OLD:0:8} -> ${NEW:0:8}: $1 The VM still runs ${OLD:0:8} on $KERNEL."
+    exit 1
+}
+
+# The rollback point: disk only, taken before the checkout moves, so a rollback restores the
+# driver, the kernel, the pin and the checkout together.
+SNAP="nvd_${RUN}_${OLD:0:8}"
+PCI_BEFORE=$(hostpci)
+qm snapshot "$VM" "$SNAP" --description "abhoth-nvd-update: before nvdriver ${OLD:0:8} -> ${NEW:0:8}, kernel $KERNEL; disk only" >>"$LOG" 2>&1 9>&- \
+    || { SNAP=; fail_unchanged "could not take the rollback snapshot."; }
+log "rollback point: snapshot $SNAP"
+
+# Build while serving. The kernel moves only if the driver does not build for the pinned one.
+NEWK=$KERNEL
+B=$(g build "$NEW" "$KERNEL" full)
+if [ "$(echo "$B" | kv build_rc)" != 0 ]; then
+    log "build for the pinned kernel $KERNEL failed ($(echo "$B" | kv build_log)): $(echo "$B" | tail -n 3 | tr '\n' ' ' | cut -c1-300)"
+    [ "$(echo "$B" | kv build_rc)" = 3 ] && fail_unchanged "the guest checkout has local changes."
+    NEWK=
+    for c in $(g candidates "$KERNEL" | sed -n 's/^candidate=//p'); do
+        log "the driver may need a newer kernel: trying $c"
+        [ "$(g kinstall "$c" | kv kinstall_rc)" = 0 ] || { log "kernel $c could not be installed"; continue; }
+        P=$(g build "$NEW" "$c" probe)
+        [ "$(echo "$P" | kv build_rc)" = 0 ] && { NEWK=$c; break; }
+        log "it does not build for $c either"
+    done
+    [ -n "$NEWK" ] || fail_unchanged "it does not build for kernel $KERNEL nor for a newer Debian kernel (guest log $(echo "$B" | kv build_log))."
+    log "the driver requires a newer kernel: $KERNEL -> $NEWK, switched with it"
+else
+    log "built for $KERNEL: srcversion $(echo "$B" | kv built_src); conformance (uvm, modeset): $(echo "$B" | kv conformance)"
+fi
+
+# ---------------------------------------------------------------------------------------------
+# From here the VM is touched.
+OFFLINED=
+for c in $CARDS; do
+    [ "$(card_field "$c" offline)" = True ] && { log "card $c is already offline: left so afterwards"; continue; }
+    set_card "$c" offline && OFFLINED="$OFFLINED $c"
+done
+for c in $OFFLINED; do
+    wait_card "$c" off 300 || log "card $c: its engine did not stop in 5 min; going on (the VM restarts anyway)"
+done
+quiet_on
+
+rollback() { # MESSAGE: back to the snapshot; never returns
+    local why=$1 bad="" c V
+    log "ROLLBACK: $why"
+    echo "$NEW $(date -Is) $why" > "$STATE/failed"
+    if [ "$(hostpci)" != "$PCI_BEFORE" ]; then
+        # hostd took the cards home meanwhile: they serve from the host, the snapshot's VM
+        # config would claim them back. Leave it to a human.
+        quiet_off
+        echo "$(date -Is) failed-cards-moved ${NEW:0:8}" > "$STATE/last"
+        alert "nvdriver update FAILED, cards moved" "${OLD:0:8} -> ${NEW:0:8}: $why The VM's cards changed during the run (hostd moved them), so the VM was NOT rolled back. Snapshot $SNAP holds the old driver."
+        exit 1
+    fi
+    vm_action stop || { qm stop "$VM" >>"$LOG" 2>&1 9>&-; sleep 5; }
+    if qm rollback "$VM" "$SNAP" >>"$LOG" 2>&1 9>&-; then
+        log "VM $VM rolled back to $SNAP"
+    else
+        bad="qm rollback to $SNAP failed;"
+    fi
+    vm_action start || bad="$bad the VM did not start cleanly;"
+    wait_guest 600 || bad="$bad the guest does not answer;"
+    V=$(g verify "$OLD_KERNEL" "$OLD_SRC" "$UUIDS" 0)
+    [ "$(echo "$V" | kv verify_ok)" = 1 ] || bad="$bad old driver not verified: $(echo "$V" | grep '^FAIL' | tr '\n' ' ' | cut -c1-300);"
+    for c in $OFFLINED; do set_card "$c" online || bad="$bad card $c would not go online;"; done
+    for c in $OFFLINED; do
+        wait_card "$c" ready 2400 || { bad="$bad card $c not ready;"; continue; }
+        answers "$c" || bad="$bad card $c does not answer;"
+    done
+    quiet_off
+    if [ -z "$bad" ]; then
+        echo "$(date -Is) rolled-back ${NEW:0:8}" > "$STATE/last"
+        alert "nvdriver update rolled back" "${OLD:0:8} -> ${NEW:0:8} failed: $why Rolled back to ${OLD:0:8} on $OLD_KERNEL; cards${OFFLINED:- (none)} serve again. Not tried again until upstream moves."
+    else
+        echo "$(date -Is) rollback-incomplete ${NEW:0:8}" > "$STATE/last"
+        alert "nvdriver update: ROLLBACK INCOMPLETE" "${OLD:0:8} -> ${NEW:0:8} failed: $why Rollback problems: $bad Check VM $VM (snapshot $SNAP)."
+    fi
+    exit 1
+}
+
+UUIDS=
+for c in $CARDS; do u=$(card_uuid "$c"); [ -n "$u" ] && UUIDS="${UUIDS:+$UUIDS,}$u"; done
+UUIDS=${UUIDS:--}
+
+if [ "$NEWK" != "$KERNEL" ]; then
+    # kernel and driver together: boot the new kernel (no driver yet), build the bridges and
+    # install there, as upstream's installer only installs for the running kernel
+    [ "$(g hold "$NEWK" | kv hold_rc)" = 0 ] || rollback "could not pin kernel $NEWK."
+    [ "$(g stockmods "$NEWK" "$NVIDIA_VERSION" | kv stockmods_rc)" = 0 ] || rollback "no stock NVIDIA $NVIDIA_VERSION modules for kernel $NEWK."
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$GUEST" systemctl reboot >/dev/null 2>&1
+    sleep 20
+    wait_guest 600 || rollback "the guest did not come back on kernel $NEWK."
+    [ "$(g status | kv kernel)" = "$NEWK" ] || rollback "the guest did not boot kernel $NEWK."
+    B=$(g build "$NEW" "$NEWK" full)
+    [ "$(echo "$B" | kv build_rc)" = 0 ] || rollback "the bridges did not build or conform on kernel $NEWK."
+fi
+
+I=$(g install "$NEW")
+[ "$(echo "$I" | kv install_rc)" = 0 ] || rollback "install.sh failed: $(echo "$I" | tail -n 2 | tr '\n' ' ' | cut -c1-200)"
+log "installed ${NEW:0:8} ($(echo "$I" | kv install_log)); restarting VM $VM"
+
+vm_action stop || rollback "VM $VM did not stop."
+vm_action start || rollback "VM $VM did not start with the new driver."
+wait_guest 600 || rollback "the guest does not answer after the restart."
+
+# idle is checked while the cards are still offline (a start may bring back cards it stopped)
+IDLE=1
+for c in $OFFLINED; do [ "$(card_field "$c" offline)" = True ] || IDLE=0; done
+V=$(g verify "$NEWK" - "$UUIDS" "$IDLE")
+log "verify: $(echo "$V" | grep -E '^(loaded_src|cards|hbm_map|FAIL)' | tr '\n' ' ' | cut -c1-500)"
+[ "$(echo "$V" | kv verify_ok)" = 1 ] || rollback "verification failed: $(echo "$V" | grep '^FAIL' | tr '\n' ' ' | cut -c1-300)"
+[ "$FAULT" = verify ] && rollback "TEST (--inject-fault verify): verification made to fail on purpose."
+
+for c in $OFFLINED; do set_card "$c" online || rollback "card $c would not go online."; done
+for c in $OFFLINED; do
+    wait_card "$c" ready 2400 || rollback "card $c: engine not ready on the new driver."
+    answers "$c" || rollback "card $c does not answer on the new driver."
+done
+V2=$(g verify "$NEWK" - "$UUIDS" 0)
+[ "$(echo "$V2" | kv verify_ok)" = 1 ] || rollback "after the engines started: $(echo "$V2" | grep '^FAIL' | tr '\n' ' ' | cut -c1-300)"
+
+g commit "$NEW" >/dev/null
+quiet_off
+rm -f "$STATE/failed"
+echo "$(date -Is) updated ${OLD:0:8} -> ${NEW:0:8} $NEWK" > "$STATE/last"
+prune_snapshots
+log "OK: nvdriver ${OLD:0:8} -> ${NEW:0:8} on kernel $NEWK; cards${OFFLINED:- (none)} serving; rollback point $SNAP kept"
+exit 0

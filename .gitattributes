@@ -6,3 +6,8 @@ deploy/ci-runner/* text eol=lf
 
 # Engine packages are hashed in stores/*/index.json: keep them LF everywhere.
 stores/** text eol=lf
+
+# The nvdriver updater is a bash script without an extension: LF, or it does not run.
+crates/orca-hostd/deploy/vm/abhoth-nvd-update text eol=lf
+crates/orca-hostd/deploy/vm/abhoth-nvd-update.service text eol=lf
+crates/orca-hostd/deploy/vm/abhoth-nvd-update.timer text eol=lf
