@@ -161,15 +161,19 @@ impl TerminalPanel {
         ));
     }
 
-    /// `ExitInput`: the cursor back on the output row (never below the scroll region).
+    /// `ExitInput`: the input bar emptied (the line was taken: it shows in the conversation,
+    /// not in the bar, while the turn runs) down to a dim chevron, and the cursor back on the
+    /// output row (never below the scroll region).
     pub fn exit_input(&self) {
         let mut st = self.st();
         if !st.active {
             return;
         }
         st.input_active = false;
-        let row = output_row_after_input(st.saved_row, st.region_bottom());
-        self.console.raw(&format!("\x1b[{};1H", row + 1));
+        self.console.raw(&exit_input_text(
+            Self::prompt_row(st.height),
+            output_row_after_input(st.saved_row, st.region_bottom()),
+        ));
     }
 
     fn relayout_if_resized(&self, state: &ReplState, status: &StatusInfo) {
@@ -309,6 +313,15 @@ fn panel_text(st: &PanelState, state: &ReplState, status: &StatusInfo) -> String
         h - 2,
         h - 1,
         build_status_line(state, Some(status), st.width)
+    )
+}
+
+/// What [`TerminalPanel::exit_input`] writes: the prompt row (1-based) cleared to a dim
+/// chevron, then the cursor on `output_row` (0-based).
+pub(crate) fn exit_input_text(prompt_row: usize, output_row: usize) -> String {
+    format!(
+        "\x1b[{prompt_row};1H\x1b[2K\x1b[2m\x1b[38;5;244m\u{276f}\x1b[0m\x1b[{};1H",
+        output_row + 1
     )
 }
 
@@ -555,6 +568,16 @@ mod tests {
         assert!(wide.contains("● Normal · pi"));
         assert!(wide.contains("ctx 42%"));
         assert!(wide.contains("ctrl+o normal"));
+    }
+
+    /// Enter takes the line out of the input bar: the bar is cleared before the cursor goes
+    /// back to the conversation, so the sent text never sits there while the turn runs.
+    #[test]
+    fn leaving_the_input_empties_the_bar() {
+        let s = exit_input_text(38, 12);
+        assert!(s.starts_with("\x1b[38;1H\x1b[2K"), "{s:?}");
+        assert!(s.ends_with("\x1b[13;1H"), "{s:?}");
+        assert_eq!(strip_ansi(&s), "\u{276f}");
     }
 
     #[test]

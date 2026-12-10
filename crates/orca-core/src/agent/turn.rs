@@ -351,6 +351,9 @@ impl AgentSession {
                     );
                     let (text, reasoning) = std::mem::take(&mut self.last_stream_shown);
                     observer.on_retract(text, reasoning);
+                    observer.on_phase(&crate::live::phase::TurnPhase::Retrying {
+                        reason: "the connection dropped mid-reply".into(),
+                    });
                     observer.on_reconnecting(
                         "Connection to the model server dropped mid-reply \u{2014} asking again\u{2026}",
                     );
@@ -722,6 +725,22 @@ impl AgentSession {
                 delay.as_secs_f64(),
                 s.same_model_retry_attempts
             ));
+            observer.on_phase(&crate::live::phase::TurnPhase::Retrying {
+                reason: match err {
+                    Some(e) => format!(
+                        "{} (attempt {}/2)",
+                        crate::live::truncate(&e.to_string(), 80)
+                            .lines()
+                            .next()
+                            .unwrap_or_default(),
+                        s.same_model_retry_attempts
+                    ),
+                    None => format!(
+                        "no tokens arrived (attempt {}/2)",
+                        s.same_model_retry_attempts
+                    ),
+                },
+            });
             tokio::time::sleep(delay).await;
             return Recovery::Continue;
         }
@@ -962,6 +981,10 @@ impl AgentSession {
             call.name,
             log_lines::head_ellipsis(&call.arguments, log_lines::ARGS_MAX_CHARS)
         );
+        observer.on_phase(&crate::live::phase::TurnPhase::RunningTool {
+            name: call.name.clone(),
+            summary: crate::live::phase::tool_summary(&call.arguments),
+        });
         observer.on_tool_start(&call);
         let started = std::time::Instant::now();
         let result = self.execute_tool_call(&call, observer).await;

@@ -171,7 +171,8 @@ impl ReasoningCap {
             StreamEvent::ToolCallStarted { .. } => self.observe_update(None, None, true),
             StreamEvent::Usage(_)
             | StreamEvent::UpdateEnd { .. }
-            | StreamEvent::Reconnecting { .. } => self.fired,
+            | StreamEvent::Reconnecting { .. }
+            | StreamEvent::Phase(_) => self.fired,
         }
     }
 

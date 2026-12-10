@@ -71,6 +71,11 @@ pub trait AgentObserver: Send {
     /// The status line changed: a model response came (its usage and served model), or the
     /// history was compacted.
     fn on_status(&mut self, _status: &crate::live::LiveStatus) {}
+    /// What the turn is doing changed (`live::phase`): a request went out, the server
+    /// answered, the router is loading the model, a tool call is being written or run, a
+    /// request is asked again. Reasoning and reply text are reported by `on_reasoning` and
+    /// `on_text`, a tool's end by `on_tool_end`.
+    fn on_phase(&mut self, _phase: &crate::live::phase::TurnPhase) {}
 }
 
 pub struct NullObserver;

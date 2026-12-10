@@ -10,6 +10,35 @@ export interface LiveEvent {
   data: any; // eslint-disable-line @typescript-eslint/no-explicit-any
 }
 
+/** The running turn's phase as the session store keeps it. */
+export interface WorkingPhase {
+  /** The server's phase key ("sending", "waiting", "loading", "waitingForCard", "note",
+   *  "thinking", "writing", "callingTool", "runningTool", "retrying"); null between steps. */
+  phase: string | null;
+  /** The words to show (orca-core `PhaseTracker::label`). */
+  label: string;
+  /** When it began (ms since epoch). */
+  since: number;
+  /** Stream chunks seen in it (about one token each); null when not counted (a phase that
+   *  streams nothing, or one picked up from a snapshot part-way). */
+  tokens: number | null;
+}
+
+/** Phases in which tokens stream. */
+const STREAMING_PHASES = new Set(["thinking", "writing"]);
+
+/** A `phase` event's data as a WorkingPhase beginning at `at` (ms). */
+export function phaseFromEvent(d: { phase?: string | null; label?: string | null }, at: number): WorkingPhase {
+  const phase = typeof d.phase === "string" ? d.phase : null;
+  return { phase, label: (d.label ?? "").trim() || "Working", since: at, tokens: phase && STREAMING_PHASES.has(phase) ? 0 : null };
+}
+
+/** One more streamed chunk of `kind` ("thinking" or "writing") in the current phase. */
+export function countChunk(p: WorkingPhase | null | undefined, kind: "thinking" | "writing"): WorkingPhase | null | undefined {
+  if (!p || p.phase !== kind || p.tokens === null) return p;
+  return { ...p, tokens: p.tokens + 1 };
+}
+
 export interface LiveAgent {
   id: string;
   letter: string;
@@ -200,6 +229,8 @@ export interface SessionState {
   tally: TurnTally;
   /** When the running turn started here (ms since epoch; 0 when not known). */
   turnStartedAt: number;
+  /** What the running turn is doing now (the server's `phase` events); null when it sends none. */
+  phase?: WorkingPhase | null;
 
   loadSnapshot: (s: LiveSnapshot) => void;
   applyEvents: (events: LiveEvent[]) => void;
@@ -246,6 +277,7 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
         queued: d.source && d.source !== "tui" ? Math.max(0, state.queued - 1) : state.queued,
         tally: emptyTally,
         turnStartedAt: Date.parse(ev.at) || Date.now(),
+        phase: null,
       };
     case "user":
       return { items: [...closeStreaming(state.items), { kind: "user", key: nextKey++, text: d.text ?? "", source: d.source ?? "" }] };
@@ -254,10 +286,12 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
       const kind = ev.type === "assistantDelta" ? "assistant" : "thinking";
       const items = state.items;
       const last = items[items.length - 1];
+      // One more chunk of the phase it belongs to (the working line's token count).
+      const phase = countChunk(state.phase, kind === "assistant" ? "writing" : "thinking");
       if (last && last.kind === kind && last.streaming) {
-        return { items: [...items.slice(0, -1), { ...last, text: last.text + (d.text ?? "") }] };
+        return { items: [...items.slice(0, -1), { ...last, text: last.text + (d.text ?? "") }], phase };
       }
-      return { items: [...closeStreaming(items), { kind, key: nextKey++, text: d.text ?? "", streaming: true }] };
+      return { items: [...closeStreaming(items), { kind, key: nextKey++, text: d.text ?? "", streaming: true }], phase };
     }
     case "assistantRetract":
       // A stream broke mid-reply and is asked again: drop the text it had shown (UTF-16 units,
@@ -318,9 +352,12 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
         fileEpoch: state.fileEpoch + 1,
         tally: emptyTally,
         turnStartedAt: 0,
+        phase: null,
       };
+    case "phase":
+      return { phase: phaseFromEvent(d, Date.parse(ev.at) || Date.now()) };
     case "busy":
-      return { busy: !!d.busy, queued: d.queued ?? 0 };
+      return d.busy ? { busy: true, queued: d.queued ?? 0 } : { busy: false, queued: d.queued ?? 0, phase: null };
     case "agents":
       return { agents: d.agents ?? [] };
     case "slots":
@@ -412,8 +449,12 @@ const makeSessionStore = () =>
       slots: s.slots,
       permissions: s.pendingPermissions ?? [],
       status: s.status ?? null,
+      phase: null,
     };
     for (const ev of s.currentTurn ?? []) state = { ...state, ...reduce(state, ev) };
+    // The replayed text is merged, so its chunks cannot be counted: the phase picked up
+    // part-way shows its time only.
+    if (state.phase) state = { ...state, phase: s.busy ? { ...state.phase, tokens: null } : null };
     // Still streaming if the turn is running.
     if (!s.busy) state = { ...state, items: closeStreaming(state.items) };
     state = { ...state, busy: s.busy, lastSeq: s.lastSeq, fileEpoch: get().fileEpoch + 1 };

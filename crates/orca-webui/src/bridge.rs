@@ -137,10 +137,39 @@ pub fn auth_of(id: &str, readiness: Option<&EngineReadiness>) -> Option<LiveEngi
 /// A bridge turn on the session's bus (what C#'s renderers publish while the REPL draws it).
 pub struct LiveBridgeView {
     pub bus: Arc<LiveEventBus>,
+    /// What the turn is doing now: a `phase` event goes out whenever it changes.
+    pub phase: orca_core::live::phase::PhaseTracker,
+}
+
+impl LiveBridgeView {
+    /// A view for a turn that was just handed to `engine`'s CLI (the first phase: waiting for
+    /// it).
+    pub fn new(bus: Arc<LiveEventBus>, engine: Option<&str>) -> Self {
+        let mut phase = orca_core::live::phase::PhaseTracker::new();
+        phase.set(orca_core::live::phase::TurnPhase::Waiting {
+            model: engine.map(str::to_string),
+        });
+        bus.publish(types::PHASE, phase.to_json());
+        Self { bus, phase }
+    }
 }
 
 impl BridgeView for LiveBridgeView {
     fn event(&mut self, event: &AgentEngineEvent, elapsed: Option<Duration>, _args: Option<&str>) {
+        // A tool's end shows after its result, everything else before its event.
+        let ended = matches!(event, AgentEngineEvent::ToolResult { .. });
+        if !ended && self.phase.bridge_event(event) {
+            self.bus.publish(types::PHASE, self.phase.to_json());
+        }
+        self.event_inner(event, elapsed);
+        if ended && self.phase.bridge_event(event) {
+            self.bus.publish(types::PHASE, self.phase.to_json());
+        }
+    }
+}
+
+impl LiveBridgeView {
+    fn event_inner(&mut self, event: &AgentEngineEvent, elapsed: Option<Duration>) {
         match event {
             AgentEngineEvent::TextDelta(t) if !t.is_empty() => {
                 self.bus.publish_text(types::ASSISTANT_DELTA, t);
@@ -189,6 +218,33 @@ mod tests {
             updated: 2,
             source: None,
         }
+    }
+
+    /// A bridge turn's phases: waiting for the engine's CLI, then what its events show.
+    #[test]
+    fn a_bridge_turn_is_published_as_phases() {
+        let bus = Arc::new(LiveEventBus::new());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let _sub = bus.subscribe(move |ev| {
+            if ev.kind == types::PHASE {
+                log.lock()
+                    .unwrap()
+                    .push(ev.data["label"].as_str().unwrap_or("?").to_string());
+            }
+        });
+        let mut view = LiveBridgeView::new(bus.clone(), Some("claude-code"));
+        view.event(&AgentEngineEvent::ThinkingDelta("hm".into()), None, None);
+        view.event(&AgentEngineEvent::TextDelta("Hi".into()), None, None);
+        view.event(&AgentEngineEvent::TextDelta(" there".into()), None, None);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "Waiting for claude-code to start",
+                "Thinking",
+                "Writing the reply"
+            ]
+        );
     }
 
     #[test]

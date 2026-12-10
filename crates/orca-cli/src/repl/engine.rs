@@ -33,6 +33,8 @@ pub struct ReplBridgeView {
     in_thinking: bool,
     batch_open: bool,
     open_calls: usize,
+    /// What the turn is doing now, for the status line.
+    phase: Option<super::status_line::SharedTracker>,
 }
 
 impl ReplBridgeView {
@@ -49,6 +51,23 @@ impl ReplBridgeView {
             in_thinking: false,
             batch_open: false,
             open_calls: 0,
+            phase: None,
+        }
+    }
+
+    /// Keep `tracker` up to date with what the bridge's turn is doing.
+    pub fn with_phase(mut self, tracker: Option<super::status_line::SharedTracker>) -> Self {
+        self.phase = tracker;
+        self
+    }
+
+    /// The bridge's events as phases: thinking, writing, a tool running, a tool done.
+    fn track(&self, event: &AgentEngineEvent) {
+        if let Some(tracker) = &self.phase {
+            tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bridge_event(event);
         }
     }
 
@@ -76,6 +95,7 @@ impl ReplBridgeView {
 
 impl BridgeView for ReplBridgeView {
     fn event(&mut self, event: &AgentEngineEvent, elapsed: Option<Duration>, args: Option<&str>) {
+        self.track(event);
         match event {
             AgentEngineEvent::ThinkingDelta(text) => {
                 if !self.state.show_thinking() {
@@ -171,11 +191,23 @@ impl Repl {
         let session_id = self.state.current_session_id.clone();
         let cancel = CancelToken::new();
         let watcher = self.interactive.then(KeyWatcher::start);
+        // What the turn is doing, on the line above the input bar, until it ends.
+        let status =
+            super::status_line::StatusLine::start(&self.panel, self.session.orchestrator.clone());
+        if let Some(s) = &status {
+            // The prompt is with the bridge's CLI now; its events say the rest.
+            s.tracker().lock().unwrap_or_else(|e| e.into_inner()).set(
+                orca_core::live::phase::TurnPhase::Waiting {
+                    model: EngineHost::footer_label(&config).map(str::to_string),
+                },
+            );
+        }
         let mut view = ReplBridgeView::new(
             self.console.clone(),
             self.state.clone(),
             self.session.registry.all(),
-        );
+        )
+        .with_phase(status.as_ref().map(|s| s.tracker()));
         let result = {
             let mut sink = SessionBridgeSink::new(&mut self.session, &mut view);
             let mut turn = Box::pin(self.engines.run_bridge_turn(
@@ -207,6 +239,7 @@ impl Repl {
         };
         view.end_turn();
         drop(watcher);
+        drop(status);
         self.state.engine = orca_core::session::EngineRef {
             engine: conversation.engine_id.clone(),
             engine_session_id: conversation.engine_session_id.clone(),
