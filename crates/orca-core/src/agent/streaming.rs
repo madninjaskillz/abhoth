@@ -78,6 +78,11 @@ impl AgentSession {
         let runaway_cap = i64::from(runaway_cap);
         let mut think = ThinkTagFilter::new();
         let mut c = Counters::default();
+        // The prompt's size for "Reading the prompt (48k tokens)": the last prompt the server
+        // reported plus an estimate of what was added since (or a calibrated estimate).
+        let prompt_tokens = u64::try_from(self.estimate_context_tokens())
+            .ok()
+            .filter(|n| *n > 0);
         // The request goes out now; the client reports when the server takes it.
         observer.on_phase(&TurnPhase::Sending {
             model: options
@@ -140,6 +145,13 @@ impl AgentSession {
                         });
                         observer.on_reconnecting(&status);
                     }
+                    StreamEvent::Phase(TurnPhase::ReadingPrompt {
+                        model,
+                        prompt_tokens: None,
+                    }) => observer.on_phase(&TurnPhase::ReadingPrompt {
+                        model,
+                        prompt_tokens,
+                    }),
                     StreamEvent::Phase(p) => observer.on_phase(&p),
                     StreamEvent::UpdateEnd { tool_call_delta } => {
                         let reasoning = std::mem::take(&mut c.update_reasoning);

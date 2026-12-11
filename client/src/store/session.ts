@@ -12,7 +12,7 @@ export interface LiveEvent {
 
 /** The running turn's phase as the session store keeps it. */
 export interface WorkingPhase {
-  /** The server's phase key ("sending", "waiting", "loading", "waitingForCard", "note",
+  /** The server's phase key ("sending", "readingPrompt", "loading", "waitingForCard", "note",
    *  "thinking", "writing", "callingTool", "runningTool", "retrying"); null between steps. */
   phase: string | null;
   /** The words to show (orca-core `PhaseTracker::label`). */

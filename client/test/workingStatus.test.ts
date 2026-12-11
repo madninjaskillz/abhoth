@@ -51,7 +51,7 @@ test("the phase goes with the turn", () => {
   s.getState().loadSnapshot(snapshot());
   s.getState().applyEvents([ev("turnStart", 0), phase("writing", "Writing the reply", 10), ev("turnEnd", 500, { reason: "completed" })]);
   assert.equal(s.getState().phase, null);
-  s.getState().applyEvents([ev("turnStart", 600), phase("waiting", "Waiting for qwen to start", 610), ev("busy", 700, { busy: false, queued: 0 })]);
+  s.getState().applyEvents([ev("turnStart", 600), phase("readingPrompt", "Reading the prompt (48k tokens)", 610), ev("busy", 700, { busy: false, queued: 0 })]);
   assert.equal(s.getState().phase, null);
   // A new turn starts without the last one's phase.
   s.getState().applyEvents([phase("thinking", "Thinking", 800), ev("turnStart", 900)]);
@@ -76,6 +76,11 @@ test("the line shows label, time, tokens and rate", () => {
   assert.equal(
     workingText({ ...base, phase: { phase: "loading", label: "Loading flash onto card A", since: T0, tokens: null } }),
     "Loading flash onto card A · 12.3s",
+  );
+  // The engine reading a long prompt (prefill): the server's words, timed, no token count.
+  assert.equal(
+    workingText({ ...base, phase: { phase: "readingPrompt", label: "Reading the prompt (48k tokens)", since: T0 + 300, tokens: null } }),
+    "Reading the prompt (48k tokens) · 12.0s",
   );
   assert.equal(
     workingText({ ...base, phase: { phase: "thinking", label: "Thinking", since: T0 + 2_300, tokens: 600 } }),

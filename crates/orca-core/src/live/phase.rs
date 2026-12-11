@@ -24,8 +24,13 @@ pub const ROUTER_STATUS_FIELD: &str = "abhoth_status";
 pub enum TurnPhase {
     /// The request is on its way: the server has not answered yet.
     Sending { model: Option<String> },
-    /// The server took the request (its response began); nothing of the reply has come yet.
-    Waiting { model: Option<String> },
+    /// The server took the request (its response began) and the engine is reading the prompt
+    /// (prefill); nothing of the reply has come yet. `prompt_tokens`: the prompt's size as the
+    /// client knows it (the last reported prompt plus an estimate of what was added since).
+    ReadingPrompt {
+        model: Option<String>,
+        prompt_tokens: Option<u64>,
+    },
     /// Sothoth is loading the model onto a card for this request.
     Loading { model: String, card: Option<String> },
     /// Sothoth has no card free to load the model yet (the request chose to wait).
@@ -52,7 +57,7 @@ impl TurnPhase {
     pub fn key(&self) -> &'static str {
         match self {
             TurnPhase::Sending { .. } => "sending",
-            TurnPhase::Waiting { .. } => "waiting",
+            TurnPhase::ReadingPrompt { .. } => "readingPrompt",
             TurnPhase::Loading { .. } => "loading",
             TurnPhase::WaitingForCard { .. } => "waitingForCard",
             TurnPhase::Note { .. } => "note",
@@ -80,9 +85,12 @@ impl TurnPhase {
                 Some(m) => format!("Sending to {m}"),
                 None => "Sending the request".into(),
             },
-            TurnPhase::Waiting { model } => match named(model) {
-                Some(m) => format!("Waiting for {m} to start"),
-                None => "Waiting for the first token".into(),
+            // Not "waiting for the model to start": the model is running and reading the
+            // prompt, which takes a while on a long conversation. Only the router's own
+            // `Loading` says a model is being loaded.
+            TurnPhase::ReadingPrompt { prompt_tokens, .. } => match prompt_tokens {
+                Some(n) if *n > 0 => format!("Reading the prompt ({} tokens)", prompt_size(*n)),
+                _ => "Reading the prompt".into(),
             },
             TurnPhase::Loading { model, card } => match card.as_deref().filter(|c| !c.is_empty()) {
                 Some(c) => format!("Loading {model} onto card {c}"),
@@ -120,8 +128,13 @@ impl TurnPhase {
     pub fn to_json(&self) -> Value {
         let mut v = json!({"phase": self.key(), "label": self.label()});
         match self {
-            TurnPhase::Sending { model } | TurnPhase::Waiting { model } => {
+            TurnPhase::Sending { model } => v["model"] = json!(model),
+            TurnPhase::ReadingPrompt {
+                model,
+                prompt_tokens,
+            } => {
                 v["model"] = json!(model);
+                v["promptTokens"] = json!(prompt_tokens);
             }
             TurnPhase::Loading { model, card } => {
                 v["model"] = json!(model);
@@ -178,7 +191,12 @@ impl TurnPhase {
                     reason: field("reason").unwrap_or_default(),
                 };
             }
-            Some("live") => return TurnPhase::Waiting { model: model() },
+            Some("live") => {
+                return TurnPhase::ReadingPrompt {
+                    model: model(),
+                    prompt_tokens: None,
+                };
+            }
             _ => {}
         }
         let t = text.trim().trim_end_matches('\u{2026}').trim();
@@ -198,14 +216,31 @@ impl TurnPhase {
             };
         }
         if let Some((target, _)) = t.split_once(" is live on card ") {
-            return TurnPhase::Waiting {
+            return TurnPhase::ReadingPrompt {
                 model: Some(target.trim().to_string()),
+                prompt_tokens: None,
             };
         }
         TurnPhase::Note {
             text: t.to_string(),
         }
     }
+}
+
+/// A prompt size, short: "850", "1.2k", "48k".
+pub fn prompt_size(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    let tenths = (n + 50) / 100;
+    if tenths < 100 {
+        return if tenths.is_multiple_of(10) {
+            format!("{}k", tenths / 10)
+        } else {
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        };
+    }
+    format!("{}k", (n + 500) / 1000)
 }
 
 fn one_line(s: &str) -> String {
@@ -417,7 +452,9 @@ impl PhaseTracker {
         };
         let base = p.label();
         match (&self.retry, p) {
-            (Some(r), TurnPhase::Sending { .. } | TurnPhase::Waiting { .. }) if !r.is_empty() => {
+            (Some(r), TurnPhase::Sending { .. } | TurnPhase::ReadingPrompt { .. })
+                if !r.is_empty() =>
+            {
                 format!("{base} (asked again: {r})")
             }
             _ => base,
@@ -492,16 +529,35 @@ mod tests {
             "Sending the request"
         );
         assert_eq!(
-            TurnPhase::Waiting {
-                model: Some("m".into())
+            TurnPhase::ReadingPrompt {
+                model: Some("m".into()),
+                prompt_tokens: Some(48_213)
             }
             .label(),
-            "Waiting for m to start"
+            "Reading the prompt (48k tokens)"
         );
         assert_eq!(
-            TurnPhase::Waiting { model: None }.label(),
-            "Waiting for the first token"
+            TurnPhase::ReadingPrompt {
+                model: Some("m".into()),
+                prompt_tokens: None
+            }
+            .label(),
+            "Reading the prompt"
         );
+        // Nothing before the reply suggests the model is starting; only the router's
+        // `Loading` says a model is being loaded.
+        for p in [
+            TurnPhase::Sending {
+                model: Some("m".into()),
+            },
+            TurnPhase::ReadingPrompt {
+                model: Some("m".into()),
+                prompt_tokens: Some(1),
+            },
+        ] {
+            let l = p.label().to_lowercase();
+            assert!(!l.contains("start") && !l.contains("load"), "{l}");
+        }
         assert_eq!(
             TurnPhase::Loading {
                 model: "flash-next".into(),
@@ -578,8 +634,9 @@ mod tests {
                 "flash-next is live on card A after 63 s.\n\n",
                 None
             ),
-            TurnPhase::Waiting {
-                model: Some("flash-next".into())
+            TurnPhase::ReadingPrompt {
+                model: Some("flash-next".into()),
+                prompt_tokens: None
             }
         );
         assert_eq!(
@@ -612,8 +669,9 @@ mod tests {
         let chunk = json!({ROUTER_STATUS_FIELD: {"state": "live", "model": "m", "card": "A"}});
         assert_eq!(
             TurnPhase::from_router_note(&chunk, "", None),
-            TurnPhase::Waiting {
-                model: Some("m".into())
+            TurnPhase::ReadingPrompt {
+                model: Some("m".into()),
+                prompt_tokens: None
             }
         );
     }
@@ -650,9 +708,11 @@ mod tests {
         assert!(!t.set(TurnPhase::Sending {
             model: Some("m".into())
         }));
-        assert!(t.set(TurnPhase::Waiting {
-            model: Some("m".into())
+        assert!(t.set(TurnPhase::ReadingPrompt {
+            model: Some("m".into()),
+            prompt_tokens: Some(1200),
         }));
+        assert_eq!(t.view().label, "Reading the prompt (1.2k tokens)");
         assert_eq!(t.view().tokens, None);
         assert!(t.reasoning());
         assert!(!t.reasoning());
@@ -691,7 +751,10 @@ mod tests {
             t.label(),
             "Sending the request (asked again: stream dropped)"
         );
-        t.set(TurnPhase::Waiting { model: None });
+        t.set(TurnPhase::ReadingPrompt {
+            model: None,
+            prompt_tokens: None,
+        });
         assert!(t.label().ends_with("(asked again: stream dropped)"));
         assert_eq!(t.to_json()["label"], t.label());
         t.text();
@@ -712,6 +775,25 @@ mod tests {
         assert_eq!(v["summary"], "ls");
         assert_eq!(v["label"], "Running bash \u{b7} ls");
         assert_eq!(PhaseTracker::new().to_json()["phase"], Value::Null);
+        let v = TurnPhase::ReadingPrompt {
+            model: Some("m".into()),
+            prompt_tokens: Some(950),
+        }
+        .to_json();
+        assert_eq!(v["phase"], "readingPrompt");
+        assert_eq!(v["promptTokens"], 950);
+        assert_eq!(v["label"], "Reading the prompt (950 tokens)");
+    }
+
+    #[test]
+    fn prompt_sizes_round_sensibly() {
+        assert_eq!(prompt_size(850), "850");
+        assert_eq!(prompt_size(1000), "1k");
+        assert_eq!(prompt_size(1234), "1.2k");
+        assert_eq!(prompt_size(9_949), "9.9k");
+        assert_eq!(prompt_size(9_960), "10k");
+        assert_eq!(prompt_size(48_213), "48k");
+        assert_eq!(prompt_size(131_072), "131k");
     }
 
     #[test]

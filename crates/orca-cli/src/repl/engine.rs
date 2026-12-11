@@ -197,8 +197,9 @@ impl Repl {
         if let Some(s) = &status {
             // The prompt is with the bridge's CLI now; its events say the rest.
             s.tracker().lock().unwrap_or_else(|e| e.into_inner()).set(
-                orca_core::live::phase::TurnPhase::Waiting {
+                orca_core::live::phase::TurnPhase::ReadingPrompt {
                     model: EngineHost::footer_label(&config).map(str::to_string),
+                    prompt_tokens: None,
                 },
             );
         }

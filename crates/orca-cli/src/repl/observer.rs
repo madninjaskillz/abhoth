@@ -291,10 +291,11 @@ mod tests {
             TurnObserver::new(console, ReplState::default(), &[]).with_phase(Some(tracker.clone()));
         let label = || tracker.lock().unwrap().view().label;
         assert_eq!(label(), "Working");
-        o.on_phase(&TurnPhase::Waiting {
+        o.on_phase(&TurnPhase::ReadingPrompt {
             model: Some("qwen".into()),
+            prompt_tokens: Some(48_213),
         });
-        assert_eq!(label(), "Waiting for qwen to start");
+        assert_eq!(label(), "Reading the prompt (48k tokens)");
         o.on_reasoning("hm");
         assert_eq!(label(), "Thinking");
         o.on_text("Hello");

@@ -142,12 +142,13 @@ pub struct LiveBridgeView {
 }
 
 impl LiveBridgeView {
-    /// A view for a turn that was just handed to `engine`'s CLI (the first phase: waiting for
-    /// it).
+    /// A view for a turn that was just handed to `engine`'s CLI (the first phase: it is reading
+    /// the prompt).
     pub fn new(bus: Arc<LiveEventBus>, engine: Option<&str>) -> Self {
         let mut phase = orca_core::live::phase::PhaseTracker::new();
-        phase.set(orca_core::live::phase::TurnPhase::Waiting {
+        phase.set(orca_core::live::phase::TurnPhase::ReadingPrompt {
             model: engine.map(str::to_string),
+            prompt_tokens: None,
         });
         bus.publish(types::PHASE, phase.to_json());
         Self { bus, phase }
@@ -239,11 +240,7 @@ mod tests {
         view.event(&AgentEngineEvent::TextDelta(" there".into()), None, None);
         assert_eq!(
             *seen.lock().unwrap(),
-            [
-                "Waiting for claude-code to start",
-                "Thinking",
-                "Writing the reply"
-            ]
+            ["Reading the prompt", "Thinking", "Writing the reply"]
         );
     }
 

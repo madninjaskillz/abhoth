@@ -656,10 +656,14 @@ impl OpenAiClient {
             self.send_reconnecting(body, retry, &mut notify).await?
         };
         self.note_header(actor, &response);
-        // The server took the request: from here it is the model's turn.
-        on_event(StreamEvent::Phase(crate::live::phase::TurnPhase::Waiting {
-            model: requested.map(str::to_string),
-        }));
+        // The server took the request: the engine reads the prompt before the first token
+        // (the agent fills in the prompt's size).
+        on_event(StreamEvent::Phase(
+            crate::live::phase::TurnPhase::ReadingPrompt {
+                model: requested.map(str::to_string),
+                prompt_tokens: None,
+            },
+        ));
         let mut seen = |e: StreamEvent| -> StreamControl {
             // (A phase is where the request is, not a piece of the reply.)
             if !matches!(
@@ -1276,8 +1280,9 @@ mod tests {
                     model: "flash-next".into(),
                     card: Some("A".into())
                 }),
-                StreamEvent::Phase(TurnPhase::Waiting {
-                    model: Some("flash-next".into())
+                StreamEvent::Phase(TurnPhase::ReadingPrompt {
+                    model: Some("flash-next".into()),
+                    prompt_tokens: None
                 }),
             ]
         );

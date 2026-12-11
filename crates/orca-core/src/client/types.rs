@@ -340,7 +340,7 @@ pub enum StreamEvent {
         status: String,
     },
     /// Where the request is, before anything of the reply: the server took it
-    /// (`TurnPhase::Waiting`), or Sothoth is loading its model or waiting for a card
+    /// (`TurnPhase::ReadingPrompt`), or Sothoth is loading its model or waiting for a card
     /// (`TurnPhase::Loading`, `WaitingForCard`). Not part of the response.
     Phase(crate::live::phase::TurnPhase),
 }
