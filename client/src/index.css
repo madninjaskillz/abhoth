@@ -93,9 +93,11 @@
 .mascot-working { animation: mascot-grow 0.25s ease-out; transform-origin: left center; }
 .mascot-glow-pulse { animation: mascot-breathe 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .mascot-working, .mascot-glow-pulse { animation: none; } }
-/* The big mascot in the chat's corner fades out while text covers it (reduced motion: no fade). */
+/* The mascot in the chat's input box fades out while the text reaches it (reduced motion: no
+   fade), and faces left, towards the text (the picture faces right). */
 .chat-mascot { opacity: 1; transition: opacity 250ms ease-out; }
 .chat-mascot-hidden { opacity: 0; }
+.chat-mascot-flip { transform: scaleX(-1); }
 @media (prefers-reduced-motion: reduce) { .chat-mascot { transition: none; } }
 
 .streaming-caret::after { content: "\258D"; color: hsl(var(--primary)); animation: caret-blink 1s steps(1) infinite; margin-left: 1px; }

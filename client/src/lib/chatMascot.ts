@@ -1,7 +1,7 @@
 /**
- * The large mascot in the chat's top-right corner (features/chat/ChatMascot.tsx): how big it is
- * for the transcript's size, and whether anything in the transcript covers it (then it fades
- * out). Pure (no DOM), so plain node can test it (test/chatMascot.test.ts).
+ * The mascot in the chat's input box (features/chat/ChatMascot.tsx): how big it is for the box,
+ * and whether the text in the box covers it (then it fades out). Pure (no DOM), so plain node can
+ * test it (test/chatMascot.test.ts).
  */
 
 /** A rectangle in viewport pixels (a DOMRect has these fields). */
@@ -12,14 +12,17 @@ export interface Box {
   bottom: number;
 }
 
-/** Content this close to the mascot counts as covering it (px). */
+/** Text this close to the mascot counts as covering it (px). */
 export const CHAT_MASCOT_PAD = 8;
 
-/** The mascot's gap from the transcript's top and right edges (px; the right clears a scrollbar). */
-export const CHAT_MASCOT_INSET = { top: 12, right: 24 };
+/** The mascot's gap from the text field's right edge and from its top and bottom (px). */
+export const CHAT_MASCOT_INSET = { right: 4, y: 2 };
 
-/** Below this transcript width the empty chat's text starts under the mascot instead of beside it. */
-export const CHAT_MASCOT_NARROW = 640;
+/** The mascot's size (px) never goes above this, however tall the input grows. */
+export const CHAT_MASCOT_MAX = 96;
+
+/** Below this size its face cannot be read: it is not shown. */
+export const CHAT_MASCOT_MIN = 24;
 
 /** An empty box (nothing drawn: a collapsed element, an empty text line) covers nothing. */
 export function isEmpty(b: Box): boolean {
@@ -43,46 +46,41 @@ export function grow(b: Box, pad: number): Box {
   return { left: b.left - pad, top: b.top - pad, right: b.right + pad, bottom: b.bottom + pad };
 }
 
-/**
- * The mascot's size (px) for a transcript `width` x `height`: big on a desktop, smaller on narrow
- * panels and phones; 0 (not shown) when the transcript is too short to hold it.
- */
-export function chatMascotSize(width: number, height: number): number {
-  if (width <= 0 || height <= 0) return 0;
-  let size = width >= 1000 ? 220 : width >= 720 ? 180 : width >= 480 ? 140 : 104;
-  const room = height - CHAT_MASCOT_INSET.top - 36;
-  if (room < size) size = room;
-  return size >= 72 ? Math.floor(size) : 0;
-}
-
-/** How far down the empty chat's text starts, so a narrow panel does not put it over the mascot. */
-export function emptyChatTop(width: number, size: number): string {
-  return size > 0 && width < CHAT_MASCOT_NARROW ? `${size + CHAT_MASCOT_INSET.top + 16}px` : "3rem";
+/** The part of `b` inside `clip` (an empty box when they do not meet). */
+export function clipTo(b: Box, clip: Box): Box {
+  return { left: Math.max(b.left, clip.left), top: Math.max(b.top, clip.top), right: Math.min(b.right, clip.right), bottom: Math.min(b.bottom, clip.bottom) };
 }
 
 /**
- * Room above the first message (px) so a short chat starts under the mascot (user messages sit on
- * the right, so the first one would cover it at once). It scrolls away with the chat; once the
- * chat is longer than the panel, messages pass over the corner and the mascot fades out.
+ * The mascot's size (px) for a text field `height` px tall: as tall as the field less its inset
+ * (one line of input gives a small mascot, a few lines a bigger one), never above
+ * CHAT_MASCOT_MAX; 0 (not shown) when the field is too short to hold it.
  */
-export function chatMascotSpace(size: number): number {
-  // The transcript's own top padding (16 px) is already there.
-  return size > 0 ? size + CHAT_MASCOT_INSET.top + CHAT_MASCOT_PAD - 16 + 4 : 0;
+export function chatMascotSize(height: number): number {
+  if (!(height > 0)) return 0;
+  const size = Math.min(CHAT_MASCOT_MAX, Math.floor(height - 2 * CHAT_MASCOT_INSET.y));
+  return size >= CHAT_MASCOT_MIN ? size : 0;
 }
 
-/** Whether a CSS colour draws anything ("transparent" and alpha 0 do not). */
-export function paints(color: string | null | undefined): boolean {
-  if (!color) return false;
-  const c = color.trim().toLowerCase();
-  if (c === "transparent" || c === "none" || c === "") return false;
-  const m = c.match(/^rgba?\(([^)]*)\)$/);
-  if (!m) return true;
-  // rgba(r, g, b, a) or rgb(r g b / a)
-  const parts = m[1].split(/[\s,/]+/).filter(Boolean);
-  if (parts.length < 4) return true;
-  const a = parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
-  return !(a <= 0);
+/**
+ * Whether the text in the input box covers the mascot. `lines`: each drawn line of the text (the
+ * typed text, or the placeholder while the box is empty), in viewport px as laid out, before
+ * scrolling; `scrollTop`: how far the field has scrolled; `field`: the field's own box (lines
+ * scrolled out of it are not drawn, so they cover nothing).
+ */
+export function textCovers(mascot: Box, lines: Iterable<Box>, field: Box, scrollTop = 0, pad = CHAT_MASCOT_PAD): boolean {
+  for (const l of lines) {
+    const shown = clipTo({ left: l.left, right: l.right, top: l.top - scrollTop, bottom: l.bottom - scrollTop }, field);
+    if (overlaps(mascot, shown, pad)) return true;
+  }
+  return false;
 }
 
-/** Elements that are drawn content wherever they sit (not just their text). */
-export const SOLID_TAGS = new Set(["IMG", "VIDEO", "CANVAS", "SVG", "PRE", "TABLE", "INPUT", "TEXTAREA", "IFRAME", "HR", "SELECT", "BUTTON"]);
+/**
+ * The input box's placeholder. A narrow box (a phone) gets a short one: the long one wraps there
+ * and runs under the mascot, which would then never show in an empty box.
+ */
+export function composerPlaceholder(busy: boolean, narrow: boolean, brand: string): string {
+  if (busy) return narrow ? "Queue a prompt…" : "Queue a prompt — it runs after the current turn…";
+  return narrow ? `Ask ${brand}…` : `Ask ${brand}…  (Enter to send, Shift+Enter for a new line)`;
+}
