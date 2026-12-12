@@ -157,6 +157,10 @@ pub struct RouterModel {
     /// `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`).
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub sampling: Map<String, Value>,
+    /// Other names requests may use for this same model (an engine's served id the router
+    /// also takes, `inkling-2-mini` for `inkling2-mini`), not listed as models of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// One GPU card, for the read-only view.

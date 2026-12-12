@@ -197,6 +197,8 @@ export interface RouterModel {
   /** The cards serving it now (live local models; routers from 0.16.86). */
   serving?: string[];
   sampling?: Record<string, number>;
+  /** Other names requests may use for it (an engine's served id), not listed on their own. */
+  aliases?: string[];
 }
 
 export interface RouterModelsDoc {

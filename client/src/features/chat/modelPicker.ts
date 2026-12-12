@@ -16,6 +16,8 @@ export interface PickerModel {
   serving?: string[];
   engine?: string;
   contextWindow?: number;
+  /** Other names requests may use for it (`inkling-2-mini` for `inkling2-mini`). */
+  aliases?: string[];
 }
 
 export interface PickerDoc {
@@ -51,6 +53,9 @@ export interface PickerGroup {
 
 const same = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
 
+/** `name` is model `m`: its id or one of its aliases. */
+const names = (m: PickerModel, name?: string | null) => same(m.id, name) || (m.aliases ?? []).some((a) => same(a, name));
+
 /** 65536 -> "64K", 200000 -> "195K", 1048576 -> "1M" (as Settings > Connection shows them). */
 export function windowLabel(n: number | null | undefined): string | null {
   if (!n || n <= 0) return null;
@@ -69,7 +74,7 @@ export function cardList(ids: string[]): string {
 /** The cards serving `m`: the router's own list, else the cards table (admin keys). */
 export function servingCards(m: PickerModel, doc: PickerDoc): string[] {
   if (m.serving?.length) return m.serving;
-  return (doc.cards ?? []).filter((c) => c.online && same(c.model, m.id)).map((c) => c.id);
+  return (doc.cards ?? []).filter((c) => c.online && names(m, c.model)).map((c) => c.id);
 }
 
 const isCloud = (m: PickerModel) => m.kind === "cloud";
@@ -112,11 +117,11 @@ export function loadedNow(doc: PickerDoc): string[] {
  * not list for this key gets its own row so it can be seen and left.
  */
 export function pickerGroups(doc: PickerDoc, current: string | null | undefined): PickerGroup[] {
-  const mk = (id: string, r: Pick<PickerRow, "state" | "detail" | "disabled">, window?: number): PickerRow => ({
+  const mk = (id: string, r: Pick<PickerRow, "state" | "detail" | "disabled">, window?: number, m?: PickerModel): PickerRow => ({
     id,
     ...r,
-    current: same(id, current),
-    isDefault: same(id, doc.chosen),
+    current: m ? names(m, current) : same(id, current),
+    isDefault: m ? names(m, doc.chosen) : same(id, doc.chosen),
     window: windowLabel(window),
   });
   const live = loadedNow(doc);
@@ -138,7 +143,7 @@ export function pickerGroups(doc: PickerDoc, current: string | null | undefined)
     if (same(m.id, "auto")) continue;
     const r = rowOf(m, doc);
     const b = r.state === "loaded" ? "loaded" : r.state === "cloud" ? "cloud" : r.state === "unavailable" ? "unavailable" : "load";
-    buckets[b].push(mk(m.id, r, m.contextWindow));
+    buckets[b].push(mk(m.id, r, m.contextWindow, m));
   }
   const byName = (a: PickerRow, b: PickerRow) => a.id.localeCompare(b.id);
   const add = (key: PickerGroup["key"], title: string, rows: PickerRow[]) => rows.length && groups.push({ key, title, rows: rows.sort(byName) });
@@ -146,7 +151,7 @@ export function pickerGroups(doc: PickerDoc, current: string | null | undefined)
   add("load", "Loads when you send", buckets.load);
   add("cloud", doc.claude ? "Claude (cloud)" : "Cloud", buckets.cloud);
   add("unavailable", "Not available now", buckets.unavailable);
-  if (current && !same(current, "auto") && !doc.models.some((m) => same(m.id, current)))
+  if (current && !same(current, "auto") && !doc.models.some((m) => names(m, current)))
     groups.push({
       key: "other",
       title: "Not offered to this key",

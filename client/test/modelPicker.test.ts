@@ -118,3 +118,19 @@ test("each row shows the window the router serves the model with, when it says",
   assert.equal(windowLabel(1048576), "1M");
   assert.equal(windowLabel(0), null);
 });
+
+test("a served-id alias is the same model: one row, auto names it once, a session on the alias marks that row", () => {
+  // Routers from this change fold `inkling-2-mini` (the engine's served id) into inkling2-mini.
+  const folded: PickerDoc = {
+    ...doc,
+    chosen: "inkling-2-mini",
+    models: doc.models.map((m) => (m.id === "inkling2-mini" ? { ...m, aliases: ["inkling-2-mini"] } : m)),
+  };
+  const groups = pickerGroups(folded, "inkling-2-mini");
+  assert.match(groups[0].rows[0].detail, /\(now inkling2-mini\)/);
+  const rows = groups.flatMap((g) => g.rows);
+  assert.equal(rows.filter((r) => r.id.startsWith("inkling")).length, 1);
+  const ink = rows.find((r) => r.id === "inkling2-mini")!;
+  assert.ok(ink.current && ink.isDefault);
+  assert.ok(!groups.some((g) => g.key === "other"), "the alias is not 'not offered'");
+});
