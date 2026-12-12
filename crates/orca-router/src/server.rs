@@ -156,7 +156,15 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
                 let c = st.bridges.get().expect("checked").config();
                 json_response(200, &crate::media::models(&c, &k))
             }
-            _ => json_response(200, &models(&snap)),
+            _ => {
+                // routes that only rename a listed model are listed once, under its name
+                let routes = st
+                    .control
+                    .get()
+                    .map(|cp| cp.backend.routes())
+                    .unwrap_or_default();
+                json_response(200, &models_with_routes(&snap, &routes))
+            }
         },
         (Method::GET, "/v1/model/info" | "/model/info") => json_response(200, &model_info(&snap)),
         // D149: what this server is, and the models with their metadata (read-only).
@@ -323,10 +331,32 @@ pub fn lb_target(snap: &Snapshot, path_q: &str) -> Option<(Vec<String>, String)>
 /// GET /v1/models, LiteLLM's shape: one entry per name, `owned_by: "openai"` (load-bearing for
 /// OpenOrca's ServerIdentity gateway detection).
 pub fn models(snap: &Snapshot) -> Value {
+    models_with_routes(snap, &[])
+}
+
+/// [`models`], with the control plane's routes: a route that only renames another listed
+/// model (`inkling-2-mini` for `inkling2-mini`, see `discovery::alias_targets`) is not listed,
+/// so each model shows once under its own name. The alias's deployment stays, so a request
+/// naming it is still served.
+pub fn models_with_routes(
+    snap: &Snapshot,
+    routes: &[crate::control_api::model::RouteView],
+) -> Value {
+    let names: Vec<&str> = snap
+        .config
+        .deployments
+        .iter()
+        .map(|d| d.name.as_str())
+        .collect();
+    let folded: Vec<String> = crate::discovery::alias_targets(routes)
+        .into_iter()
+        .filter(|(a, t)| a != t && names.contains(&t.as_str()))
+        .map(|(a, _)| a)
+        .collect();
     let mut seen: Vec<&str> = Vec::new();
     let mut data = Vec::new();
     for d in &snap.config.deployments {
-        if seen.contains(&d.name.as_str()) {
+        if seen.contains(&d.name.as_str()) || folded.contains(&d.name) {
             continue;
         }
         seen.push(&d.name);

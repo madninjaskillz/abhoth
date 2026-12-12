@@ -337,6 +337,15 @@ fn renames(r: &RouteView, routes: &[RouteView]) -> Option<String> {
         .then(|| t.to_string())
 }
 
+/// Each route that only renames another model ([`renames`]), with the model's name: the
+/// OpenAI-style `/v1/models` lists the model once, under that name (the alias still answers).
+pub(crate) fn alias_targets(routes: &[RouteView]) -> Vec<(String, String)> {
+    routes
+        .iter()
+        .filter_map(|r| renames(r, routes).map(|t| (r.name.clone(), t)))
+        .collect()
+}
+
 /// Folds the listed routes that only rename another listed model ([`renames`]) into that
 /// model's `aliases`. A name whose model this caller can't see stays listed.
 fn fold_aliases(models: &mut Vec<RouterModel>, routes: &[RouteView]) {
@@ -715,5 +724,84 @@ mod tests {
         let mut m = listed(&["nick", "two", "inkling2-mini"]);
         fold_aliases(&mut m, &routes);
         assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn alias_targets_names_only_routes_that_rename_a_listed_model() {
+        let mut same = route("nick", &["model:inkling2-mini"]);
+        same.same_as = Some("inkling2-mini".into());
+        let routes = vec![
+            route("flash-next", &["model:flash-next"]),
+            route("inkling-2-mini", &["model:inkling2-mini"]),
+            route("inkling2-mini", &["model:inkling2-mini"]),
+            route("qwen-alias", &["model:qwen4"]),
+            route("qwen4", &["model:qwen4"]),
+            route("orphan", &["model:not-a-route"]),
+            route("pinned", &["card:A"]),
+            same,
+            route("two", &["model:inkling2-mini", "model:other"]),
+        ];
+        assert_eq!(
+            alias_targets(&routes),
+            [
+                ("inkling-2-mini".to_string(), "inkling2-mini".to_string()),
+                ("qwen-alias".to_string(), "qwen4".to_string()),
+            ]
+        );
+    }
+
+    fn snap_with(names: &[&str]) -> crate::config::Snapshot {
+        let deployments: Vec<serde_json::Value> = names
+            .iter()
+            .map(|n| serde_json::json!({"name": n, "cards": ["A"], "servedId": "inkling-2-mini"}))
+            .collect();
+        let c: crate::config::RouterConfig = serde_json::from_value(serde_json::json!({
+            "upstreams": {"A": {"url": "http://e:1"}},
+            "deployments": deployments,
+        }))
+        .unwrap();
+        crate::config::Snapshot::build(c, None).unwrap()
+    }
+
+    fn v1_ids(v: &serde_json::Value) -> Vec<String> {
+        v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn v1_models_lists_a_renamed_model_once_under_its_own_name() {
+        let snap = snap_with(&["flash-next", "inkling-2-mini", "inkling2-mini"]);
+        let routes = vec![
+            route("flash-next", &["model:flash-next"]),
+            route("inkling-2-mini", &["model:inkling2-mini"]),
+            route("inkling2-mini", &["model:inkling2-mini"]),
+        ];
+        let ids = v1_ids(&crate::server::models_with_routes(&snap, &routes));
+        assert!(ids.contains(&"inkling2-mini".to_string()));
+        assert!(!ids.contains(&"inkling-2-mini".to_string()));
+        assert_eq!(ids.iter().filter(|i| i.contains("inkling")).count(), 1);
+        assert!(ids.contains(&"flash-next".to_string()));
+        // Without routes (no control plane) nothing is folded.
+        let ids = v1_ids(&crate::server::models(&snap));
+        assert!(ids.contains(&"inkling-2-mini".to_string()));
+        assert!(ids.contains(&"inkling2-mini".to_string()));
+        // The alias stays routable: its deployment is still in the config.
+        assert!(!snap.deployments_named("inkling-2-mini").is_empty());
+    }
+
+    #[test]
+    fn v1_models_keeps_an_alias_whose_model_is_not_listed() {
+        // Only the served-id name has a deployment: it is the one way to the model.
+        let snap = snap_with(&["inkling-2-mini"]);
+        let routes = vec![
+            route("inkling-2-mini", &["model:inkling2-mini"]),
+            route("inkling2-mini", &["model:inkling2-mini"]),
+        ];
+        let ids = v1_ids(&crate::server::models_with_routes(&snap, &routes));
+        assert!(ids.contains(&"inkling-2-mini".to_string()));
     }
 }
