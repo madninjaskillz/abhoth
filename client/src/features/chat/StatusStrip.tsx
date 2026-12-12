@@ -407,6 +407,11 @@ function ModelChip({ pid, view, asked }: { pid: string; view: ModelView; asked: 
                         <span className={cn("size-1.5 shrink-0 rounded-full", dot[r.state])} aria-hidden />
                         <span className="truncate font-mono">{r.id}</span>
                         {r.isDefault && <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">default</span>}
+                        {r.window && (
+                          <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground" title={`Context window ${r.window} tokens (prompt and reply), as the router serves it`}>
+                            {r.window}
+                          </span>
+                        )}
                         {saving === r.id && <Loader2 className="size-3 animate-spin" />}
                       </span>
                       <span className="block text-[11px] leading-snug text-muted-foreground">{r.detail}</span>

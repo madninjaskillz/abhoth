@@ -819,6 +819,8 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
     // A bridge selected at startup is checked first (`PrepareEngineAsync`): not usable, native
     // for now.
     rt.block_on(verify_engine(&mut session, &shared));
+    // Router mode: the router's metadata for the model, once the router answers.
+    rt.spawn(refresh_router_metadata(shared.clone()));
     let mut prepared = false;
     while let Some((text, source)) = shared.queue.wait() {
         // A restored conversation (restore tabs on launch) becomes the model's context.
@@ -899,19 +901,7 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
                     session.config.project = project;
                 }
                 // its values stay out of config.json when the session's settings are saved
-                let mut overlay = shared.overlay.lock().unwrap();
-                match overlay.as_mut() {
-                    Some(o) => {
-                        for p in paths {
-                            if !o.paths.contains(&p) {
-                                o.paths.push(p);
-                            }
-                        }
-                    }
-                    None => {
-                        *overlay = Some(schema::ProfileOverlay::new(schema::ROUTER_OVERLAY, paths))
-                    }
-                }
+                keep_out_of_config_json(&shared, paths);
             }
             if session.config.lm_studio.primary_model().is_some() {
                 session.client = factory(&session.config);
@@ -928,6 +918,84 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
         // have made a new client above (the router's model, a new key) or taken new settings.
         session.sync_agents();
         rt.block_on(run_one(&mut session, &shared, &text, &source));
+    }
+}
+
+/// Router paths over the session's config that config.json must not get when its settings are
+/// saved (the router overlay).
+fn keep_out_of_config_json(shared: &Shared, paths: Vec<String>) {
+    let mut overlay = shared.overlay.lock().unwrap();
+    match overlay.as_mut() {
+        Some(o) => {
+            for p in paths {
+                if !o.paths.contains(&p) {
+                    o.paths.push(p);
+                }
+            }
+        }
+        None => *overlay = Some(schema::ProfileOverlay::new(schema::ROUTER_OVERLAY, paths)),
+    }
+}
+
+/// How often, and how many times, a session made while the router could not be asked asks
+/// again for the model's metadata.
+const ROUTER_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+const ROUTER_TRIES: u32 = 90;
+
+/// Router mode, a model named: the router's metadata for it (its context window above all) over
+/// the session's settings, asked again until the router answers. The web host starts before the
+/// router in the same process, so the first ask at start fails and the session kept
+/// config.json's window (131072 where inkling2-mini serves 65536): the meter, the near-limit
+/// colours and auto-compaction all read that, and a long conversation got the router's 400
+/// `context_length_exceeded` before compacting. Applied to the session's config (the worker
+/// copies it before the next turn), kept out of config.json, and the meter is updated now.
+async fn refresh_router_metadata(shared: Arc<Shared>) {
+    let http = orca_core::router_mode::probe_client();
+    let mut tries = 0;
+    while tries < ROUTER_TRIES {
+        tries += 1;
+        let config = shared.config.lock().unwrap().clone();
+        if config.demo_mode
+            || !config.lm_studio.is_router()
+            || config.lm_studio.primary_model().is_none()
+        {
+            // (no model yet: the worker asks the router before the first turn)
+            return;
+        }
+        let Some((next, paths)) = orca_core::router_mode::refresh(&config, &http).await else {
+            // 1 s, 2 s, ... then every 10 s
+            tokio::time::sleep(ROUTER_RETRY.min(std::time::Duration::from_secs(tries.into())))
+                .await;
+            continue;
+        };
+        if next == config {
+            return;
+        }
+        {
+            let mut current = shared.config.lock().unwrap();
+            if *current != config {
+                // changed meanwhile (a setting saved): ask again over the new one
+                continue;
+            }
+            *current = next.clone();
+        }
+        keep_out_of_config_json(&shared, paths);
+        shared.config_dirty.store(true, Ordering::SeqCst);
+        let window = i64::from(next.context.context_window_size.max(0));
+        let status = shared.status.lock().unwrap().clone();
+        if let Some(mut status) = status
+            && status.context_window > 0
+            && status.context_window != window
+        {
+            tracing::info!(
+                "router metadata for {}: context window {} -> {window}",
+                next.lm_studio.primary_model().unwrap_or_default(),
+                status.context_window
+            );
+            status.context_window = window;
+            publish_status(&shared.bus, &shared.status, status);
+        }
+        return;
     }
 }
 

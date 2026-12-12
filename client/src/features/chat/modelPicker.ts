@@ -39,6 +39,8 @@ export interface PickerRow {
   current: boolean;
   /** The session's default (config.json lmStudio.models). */
   isDefault: boolean;
+  /** "64K": the context window the router serves it with (prompt and reply); null: not said. */
+  window: string | null;
 }
 
 export interface PickerGroup {
@@ -48,6 +50,14 @@ export interface PickerGroup {
 }
 
 const same = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCase() === b.toLowerCase();
+
+/** 65536 -> "64K", 200000 -> "195K", 1048576 -> "1M" (as Settings > Connection shows them). */
+export function windowLabel(n: number | null | undefined): string | null {
+  if (!n || n <= 0) return null;
+  if (n >= 1048576 && n % 1048576 === 0) return `${n / 1048576}M`;
+  if (n >= 1024) return `${Math.round(n / 1024)}K`;
+  return String(n);
+}
 
 /** "card A", "cards A and B", "cards A, B and C". */
 export function cardList(ids: string[]): string {
@@ -102,11 +112,12 @@ export function loadedNow(doc: PickerDoc): string[] {
  * not list for this key gets its own row so it can be seen and left.
  */
 export function pickerGroups(doc: PickerDoc, current: string | null | undefined): PickerGroup[] {
-  const mk = (id: string, r: Pick<PickerRow, "state" | "detail" | "disabled">): PickerRow => ({
+  const mk = (id: string, r: Pick<PickerRow, "state" | "detail" | "disabled">, window?: number): PickerRow => ({
     id,
     ...r,
     current: same(id, current),
     isDefault: same(id, doc.chosen),
+    window: windowLabel(window),
   });
   const live = loadedNow(doc);
   const groups: PickerGroup[] = [
@@ -127,7 +138,7 @@ export function pickerGroups(doc: PickerDoc, current: string | null | undefined)
     if (same(m.id, "auto")) continue;
     const r = rowOf(m, doc);
     const b = r.state === "loaded" ? "loaded" : r.state === "cloud" ? "cloud" : r.state === "unavailable" ? "unavailable" : "load";
-    buckets[b].push(mk(m.id, r));
+    buckets[b].push(mk(m.id, r, m.contextWindow));
   }
   const byName = (a: PickerRow, b: PickerRow) => a.id.localeCompare(b.id);
   const add = (key: PickerGroup["key"], title: string, rows: PickerRow[]) => rows.length && groups.push({ key, title, rows: rows.sort(byName) });

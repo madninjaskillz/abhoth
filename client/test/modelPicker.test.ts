@@ -1,18 +1,18 @@
 // The chat's model picker (modelPicker.ts has no imports): rows, groups and what choosing says.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardList, choiceNote, loadedNow, pickerGroups, rowOf, scopeNote, selectable, servingCards, type PickerDoc } from "../src/features/chat/modelPicker.ts";
+import { windowLabel, cardList, choiceNote, loadedNow, pickerGroups, rowOf, scopeNote, selectable, servingCards, type PickerDoc } from "../src/features/chat/modelPicker.ts";
 
 // The router's answer to the desktop's key on 12-12 (inkling on both cards), plus serving cards.
 const doc: PickerDoc = {
   claude: true,
   chosen: "inkling2-mini",
   models: [
-    { id: "claude-opus", kind: "cloud", engine: "claude-cli" },
+    { id: "claude-opus", kind: "cloud", engine: "claude-cli", contextWindow: 200000 },
     { id: "claude-sonnet", kind: "cloud", engine: "claude-cli" },
     { id: "flash-next", kind: "relay", status: "cold", cold: "on_demand" },
     { id: "qwen4-35b-a3b", kind: "relay", status: "cold", cold: "on_demand" },
-    { id: "inkling2-mini", kind: "local", status: "live", cold: "on_demand", serving: ["A", "B"] },
+    { id: "inkling2-mini", kind: "local", status: "live", cold: "on_demand", serving: ["A", "B"], contextWindow: 65536 },
     { id: "dense-pi-abl", kind: "local", status: "cold", cold: "reject" },
   ],
 };
@@ -105,4 +105,16 @@ test("the footer says it is this conversation only, and where the default is", (
   );
   assert.match(scopeNote(null), /router picks/);
   assert.equal(choiceNote(undefined), null);
+});
+
+test("each row shows the window the router serves the model with, when it says", () => {
+  const rows = pickerGroups(doc, null).flatMap((g) => g.rows);
+  const w = (id: string) => rows.find((r) => r.id === id)?.window;
+  assert.equal(w("inkling2-mini"), "64K");
+  assert.equal(w("claude-opus"), "195K");
+  assert.equal(w("flash-next"), null);
+  assert.equal(w("auto"), null);
+  assert.equal(windowLabel(131072), "128K");
+  assert.equal(windowLabel(1048576), "1M");
+  assert.equal(windowLabel(0), null);
 });

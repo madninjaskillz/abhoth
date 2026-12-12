@@ -732,5 +732,29 @@ pub async fn resolve_model(
     Some((m.config, paths))
 }
 
+/// The router's metadata (context window, vision, tools, sampling) over a router-mode config
+/// that already names its model, as [`apply`] puts it at start: for a session made while the
+/// router could not be asked (the web host starts before the in-process router, so the window
+/// stayed config.json's). `None`: not router mode, or the router still can't be asked.
+pub async fn refresh(
+    config: &OrcaConfig,
+    http: &reqwest::Client,
+) -> Option<(OrcaConfig, Vec<String>)> {
+    if !config.lm_studio.is_router() {
+        return None;
+    }
+    let key = config.lm_studio.resolve_api_key();
+    models_cached(&config.lm_studio.base_url, &key, http)
+        .await
+        .ok()?;
+    let mut m = crate::config::ConfigManager::new(None);
+    m.config = config.clone();
+    for n in apply(&mut m, http).await {
+        tracing::info!("{n}");
+    }
+    let paths = m.router_paths().to_vec();
+    Some((m.config, paths))
+}
+
 #[cfg(test)]
 mod tests;

@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{FakeSession, Host, Ws, native_session};
+use common::{FakeSession, Host, Ws, native_session, native_session_with};
 use orca_core::live::types;
-use orca_testkit::{FakeOpenAi, Reply};
+use orca_testkit::{FakeOpenAi, Reply, ServerOptions};
 use serde_json::{Value, json};
 
 fn kinds(events: &[Value]) -> Vec<String> {
@@ -305,4 +305,50 @@ async fn a_model_picked_in_the_chat_is_asked_for_from_the_next_prompt() {
         .await
         .unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+}
+
+/// Router mode, started before the router answers (the web host starts before the in-process
+/// router): the session kept config.json's window. Once the router answers, its window for the
+/// model replaces it: the meter now, the turn's compaction and colours with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_routers_context_window_is_taken_once_the_router_answers() {
+    let models = json!({"principal": "anyone", "claude": false, "models": [
+        {"id": "model-a", "kind": "local", "status": "live", "contextWindow": 65536}
+    ]});
+    let router = FakeOpenAi::start_with(
+        vec![Reply::text("ok.")],
+        ServerOptions::default().route("GET /v1/abhoth/models", 200, models.to_string()),
+    )
+    .await;
+    router.set_down(true);
+    let session = native_session_with(
+        &router.base_url(),
+        tempfile::tempdir().unwrap().keep().as_path(),
+        false,
+        |c| {
+            c.lm_studio.connection = Some("router".into());
+            c.lm_studio.api_key = String::new();
+            c.context.context_window_size = 131_072;
+        },
+    );
+    let host = Host::start(session).await;
+    let pid = host.primary();
+    let mut ws = host.connect().await;
+    let snap = ws.invoke("GetSnapshot", json!([pid])).await.unwrap();
+    assert_eq!(snap["status"]["contextWindow"], 131_072);
+
+    router.set_down(false);
+    let ev = ws
+        .events_until(|e| e["type"] == types::STATUS && e["data"]["contextWindow"] == 65_536)
+        .await;
+    assert!(!ev.is_empty());
+    // The turn runs with it too.
+    ws.invoke("SendPrompt", json!([pid, "hi"])).await.unwrap();
+    let ev = ws.events_until(|e| e["type"] == types::TURN_END).await;
+    let windows: Vec<i64> = ev
+        .iter()
+        .filter(|e| e["type"] == types::STATUS)
+        .filter_map(|e| e["data"]["contextWindow"].as_i64())
+        .collect();
+    assert!(windows.iter().all(|w| *w == 65_536), "{windows:?}");
 }
