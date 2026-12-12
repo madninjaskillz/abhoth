@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { brandName } from "@/lib/brand";
 import { MoodBadge, WorkingMascot, useMoods } from "@/components/Mascot";
 import { chatMascotMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, workingRow, LONG_TURN_MS, type Mood } from "@/lib/moods";
@@ -30,7 +30,7 @@ import { isApp } from "@/lib/app";
 import { promptSourceLabel } from "./promptSource";
 import { StatusStrip } from "./StatusStrip";
 import { ChatMascot } from "./ChatMascot";
-import { chatMascotSpace, emptyChatTop } from "@/lib/chatMascot";
+import { composerPlaceholder } from "@/lib/chatMascot";
 
 export function ChatPanel() {
   // In the tabs view, a sub-agent's tab shows its own conversation in place of the main chat.
@@ -112,21 +112,9 @@ function Transcript() {
   const items = useSession((s) => s.items);
   const busy = useSession((s) => s.busy);
   const working = useLiveMood();
-  const moodsOn = useMoods((s) => s.on);
-  const last = useMemo(() => lastMood(items), [items]);
-  const scroller = useRef<HTMLDivElement>(null);
-  // The big mascot in the corner (ChatMascot); while it shows, the working row leaves out its own.
-  const [cornerShown, setCornerShown] = useState(false);
-  const [emptyTop, setEmptyTop] = useState("3rem");
-  const [space, setSpace] = useState(0);
-  const onSize = useCallback((width: number, size: number) => {
-    setEmptyTop(emptyChatTop(width, size));
-    setSpace(chatMascotSpace(size));
-  }, []);
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden" style={{ ["--chat-empty-top" as string]: emptyTop }}>
-      <ChatMascot scroller={scroller} mood={chatMascotMood({ on: moodsOn, busy, live: working, last })} onShown={setCornerShown} onSize={onSize} />
-      <TranscriptList items={items} busy={busy} empty={<EmptyState />} workingMood={working} scrollerRef={scroller} cornerMascot={cornerShown} topSpace={space} />
+    <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <TranscriptList items={items} busy={busy} empty={<EmptyState />} workingMood={working} />
     </div>
   );
 }
@@ -188,22 +176,15 @@ function RemoteBanner() {
 
 /** A list of chat items as the main chat draws them (also a sub-agent's tab). */
 export function TranscriptList({
-  items, busy, empty, testId = "transcript", workingMood, scrollerRef, cornerMascot = false, topSpace = 0,
+  items, busy, empty, testId = "transcript", workingMood,
 }: {
   items: ChatItem[];
   busy: boolean;
   empty?: ReactNode;
   testId?: string;
   workingMood?: Mood | null;
-  /** The scrolling element, for the corner mascot (Transcript). */
-  scrollerRef?: RefObject<HTMLDivElement>;
-  /** The big corner mascot is showing the live face: the working row shows a spinner in its place. */
-  cornerMascot?: boolean;
-  /** Room left above the first message (px) so a short chat starts under the corner mascot; it scrolls away. */
-  topSpace?: number;
 }) {
-  const own = useRef<HTMLDivElement>(null);
-  const scroller = scrollerRef ?? own;
+  const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   // Each media file once per turn, outside the collapsible blocks (see planMedia).
   const media = useMemo(() => planMedia(items), [items]);
@@ -225,16 +206,14 @@ export function TranscriptList({
   return (
     <div ref={scroller} onScroll={onScroll} className="relative z-[1] flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:px-6" data-testid={testId}>
       {items.length === 0 && empty}
-      {items.length > 0 && topSpace > 0 && <div aria-hidden style={{ height: topSpace }} data-testid="chat-mascot-space" />}
       <div className="w-full space-y-3" data-transcript-items>
         {items.map((item) => (
           <Item key={item.key} item={item} media={media.get(item.key)?.join("\n")} mood={moods?.get(item.key)} />
         ))}
         {working.show && (
           <div className="flex items-center gap-3 pt-1 text-xs text-muted-foreground" data-testid="working">
-            {/* The same box either way, so the row (and what covers the corner) does not move. */}
             <span className="relative inline-flex shrink-0 items-center justify-center" style={{ width: working.size, height: working.size }}>
-              {cornerMascot ? <Loader2 className="size-5 animate-spin" data-testid="working-spinner" /> : <WorkingMascot mood={workingMood} size={working.size} />}
+              <WorkingMascot mood={workingMood} size={working.size} />
             </span>{" "}
             {testId === "transcript" ? <WorkingStatus fallback={working.label} /> : working.label}
           </div>
@@ -244,11 +223,11 @@ export function TranscriptList({
   );
 }
 
-/** The empty chat's words; the mascot is the big one in the corner (ChatMascot). */
+/** The empty chat's words; the mascot is the one in the input box (ChatMascot). */
 function EmptyState() {
   const mode = useSession((s) => s.mode);
   return (
-    <div className="mx-auto max-w-md text-center text-muted-foreground" style={{ marginTop: "var(--chat-empty-top, 3rem)" }} data-testid="chat-empty">
+    <div className="mx-auto mt-12 max-w-md text-center text-muted-foreground" data-testid="chat-empty">
       <div className="mb-2 text-lg font-semibold text-foreground">{brandName()}</div>
       <p className="text-sm">
         {mode === "tui"
@@ -465,6 +444,9 @@ function ComposerOrWatching() {
   );
 }
 
+/** Below this width (px) the input box shows its short placeholder. */
+const NARROW_FIELD = 480;
+
 function Composer() {
   const engineFlow = useEngineFlow();
   const busy = useSession((s) => s.busy);
@@ -476,13 +458,35 @@ function Composer() {
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const attachments = useAttachments(pid);
+  // A narrow field (a phone) gets the short placeholder: one line, clear of the mascot.
+  const [narrow, setNarrow] = useState(false);
+  // The mascot in the input box (ChatMascot): the live face while a turn runs, else the last turn's.
+  const live = useLiveMood();
+  const moodsOn = useMoods((s) => s.on);
+  const last = useSession((s) => lastMood(s.items));
+  const placeholder = composerPlaceholder(busy, narrow, brandName());
 
+  // The field is as tall as its text (up to a limit): fitted when the text or the
+  // placeholder changes, and when the field's width does (its lines break elsewhere; at first the panel has no width at all).
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = Math.min(240, el.scrollHeight) + "px";
-  }, [text]);
+    const fit = () => {
+      el.style.height = "auto";
+      el.style.height = Math.min(240, el.scrollHeight) + "px";
+    };
+    fit();
+    let width = el.clientWidth;
+    setNarrow(width > 0 && width < NARROW_FIELD);
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      setNarrow(width > 0 && width < NARROW_FIELD);
+      fit();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, narrow, busy]);
 
   const submit = async () => {
     const t = text.trim();
@@ -530,13 +534,16 @@ function Composer() {
         >
         <AttachmentChips items={attachments.items} onRemove={attachments.remove} />
         <div className="flex items-end gap-2">
+          {/* The field and, behind its text, the mascot at its right end. */}
+          <div className="relative min-w-0 flex-1">
+          <ChatMascot field={ref} text={text || placeholder} mood={chatMascotMood({ on: moodsOn, busy, live, last })} />
           <Textarea
             ref={ref}
             rows={1}
             value={text}
             data-testid="composer"
-            placeholder={busy ? "Queue a prompt — it runs after the current turn…" : `Ask ${brandName()}…  (Enter to send, Shift+Enter for a new line)`}
-            className="min-h-[36px] resize-none border-0 bg-transparent px-1 py-1.5 shadow-none focus-visible:ring-0"
+            placeholder={placeholder}
+            className="relative z-[1] min-h-[36px] resize-none border-0 bg-transparent px-1 py-1.5 shadow-none focus-visible:ring-0"
             onChange={(e) => setText(e.target.value)}
             onPaste={(e) => {
               const files = Array.from(e.clipboardData.files);
@@ -551,6 +558,7 @@ function Composer() {
               }
             }}
           />
+          </div>
           {isApp() && (
             <MicButton onText={(t) => setText((old) => (old.trim() ? `${old.trimEnd()} ${t}` : t))} onError={setError} />
           )}

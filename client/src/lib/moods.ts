@@ -123,7 +123,7 @@ export function emptyStateMood(last: Mood | null): Mood {
 }
 
 /**
- * The large mascot in the chat's corner: while a turn runs, the live face (none: the neutral
+ * The mascot in the chat's input box: while a turn runs, the live face (none: the neutral
  * mascot); idle, the last turn's face, or sleepy before any turn. Moods off: always neutral.
  */
 export function chatMascotMood(s: { on: boolean; busy: boolean; live: Mood | null; last: Mood | null }): Mood | null {
