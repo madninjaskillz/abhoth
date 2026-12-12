@@ -121,6 +121,12 @@ impl std::error::Error for GpuError {}
 pub trait GpuControl {
     fn apply(&mut self, uuid: &str, cmd: GpuCommand) -> Result<(), GpuError>;
     fn read(&mut self, uuid: &str) -> Result<GpuReading, GpuError>;
+    /// True (once) when the adapter did something that can drop the driver state of cards it
+    /// was not asked about, such as hostd restarting nvidia-persistenced: the caller re-asserts
+    /// every card ([`crate::Controller::driver_state_lost`]). Most adapters never do.
+    fn take_state_lost(&mut self) -> bool {
+        false
+    }
 }
 
 impl<T: GpuControl + ?Sized> GpuControl for &mut T {
@@ -129,6 +135,9 @@ impl<T: GpuControl + ?Sized> GpuControl for &mut T {
     }
     fn read(&mut self, uuid: &str) -> Result<GpuReading, GpuError> {
         (**self).read(uuid)
+    }
+    fn take_state_lost(&mut self) -> bool {
+        (**self).take_state_lost()
     }
 }
 

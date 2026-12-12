@@ -211,6 +211,33 @@ impl Sys for Fake {
     fn say(&mut self, line: &str) {
         self.said.push(line.into());
     }
+    fn persistence_lock(&mut self) -> Result<Option<crate::persistenced::PmLock>, String> {
+        self.ran.push("persistence lock".into());
+        Ok(None)
+    }
+}
+
+#[test]
+fn persistence_lock_covers_pm0_to_unbind() {
+    let mut f = Fake::on_host();
+    to_vm(&mut f, &card(), "900", false).unwrap();
+    let lock = f.ran.iter().position(|c| c == "persistence lock");
+    let pm0 = f.ran.iter().position(|c| c.ends_with("-pm 0"));
+    assert!(
+        lock.is_some() && lock < pm0,
+        "lock taken before -pm 0: {:?}",
+        f.ran
+    );
+    // The real lock: a second taker waits while a move holds it.
+    #[cfg(unix)]
+    {
+        let d = tempfile::tempdir().unwrap();
+        let mut sys = HostSys::new(d.path().join("hostd.sock"), Vec::new());
+        let held = sys.persistence_lock().unwrap().expect("a real lock");
+        assert!(crate::persistenced::PmLock::acquire(d.path(), Duration::ZERO).is_err());
+        drop(held);
+        assert!(crate::persistenced::PmLock::acquire(d.path(), Duration::ZERO).is_ok());
+    }
 }
 
 #[test]

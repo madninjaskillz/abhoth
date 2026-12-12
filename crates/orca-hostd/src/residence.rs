@@ -5,7 +5,8 @@
 //! lines follow the cards, and a move restarts it.
 //!
 //! ```text
-//! to-vm:   holders? ─▶ card.away ─▶ -pm 0 ─▶ unbind nvidia (30 s, hang = stranded)
+//! to-vm:   holders? ─▶ card.away ─▶ [persistence lock ─▶ -pm 0 ─▶ unbind nvidia (30 s, hang =
+//!          stranded) ─▶ unlock]
 //!          ─▶ driver_override=vfio-pci, bind vfio-pci ─▶ qm start ─▶ VM telemetry fresh (180 s)
 //!          (VM never reports: qm stop, then to-host)
 //! to-host: qm shutdown (120 s) / qm stop ─▶ /dev/vfio/<group> released ─▶ unbind vfio-pci,
@@ -95,6 +96,13 @@ pub trait Sys {
     fn wait_telemetry(&mut self, uuid: &str, timeout: Duration) -> Result<(), String>;
     fn sleep(&mut self, d: Duration);
     fn say(&mut self, line: &str);
+    /// Takes the GPU persistence lock ([`crate::persistenced::PmLock`]), held while the guard
+    /// lives: from a card's `-pm 0` to its nvidia unbind, so hostd does not restart
+    /// nvidia-persistenced (which re-opens every card) in between. `None` where there is no
+    /// lock to take.
+    fn persistence_lock(&mut self) -> Result<Option<crate::persistenced::PmLock>, String> {
+        Ok(None)
+    }
 }
 
 /// The result of a move: what happened, with timings.
@@ -388,6 +396,16 @@ fn onto_vfio<S: Sys + ?Sized>(
             "hostd: card.away {} (clock control paused)",
             card.label
         ));
+        // Held to the end of this block: past the unbind, or until the move gives up.
+        let _pm_lock = match st.sys.persistence_lock() {
+            Ok(l) => l,
+            Err(e) => {
+                st.sys.say(&format!(
+                    "  warning: going on without the persistence lock: {e}"
+                ));
+                None
+            }
+        };
         if let Err(e) = st.sys.run(&["nvidia-smi", "-i", &card.uuid, "-pm", "0"]) {
             st.sys.say(&format!("  warning: -pm 0: {e}"));
         }
@@ -1168,6 +1186,14 @@ impl Sys for HostSys {
 
     fn say(&mut self, line: &str) {
         println!("{line}");
+    }
+
+    fn persistence_lock(&mut self) -> Result<Option<crate::persistenced::PmLock>, String> {
+        let dir = self
+            .socket
+            .parent()
+            .ok_or_else(|| "hostd's socket has no run dir".to_string())?;
+        crate::persistenced::PmLock::acquire(dir, crate::persistenced::MOVE_LOCK_WAIT).map(Some)
     }
 }
 

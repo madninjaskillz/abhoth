@@ -330,6 +330,76 @@ fn periodic_warn_reports_without_touching() {
 }
 
 #[test]
+fn periodic_warn_still_fixes_a_card_that_lost_persistence() {
+    // 2026-12-12: B came back from the VM, its `-pm 1` did not take (nvidia-persistenced could
+    // not reopen it), the driver re-initialised the idle card and B ran at its 1230 default.
+    let (mut ctl, mut fake) = setup();
+    ctl.start(&mut fake, t(0));
+    fake.load(B, 90, 1380, 50);
+    run(&mut ctl, &mut fake, 1, 290, 10);
+    fake.card(B).reading.persistence = Some(false);
+    fake.card(B).reading.app_sm_mhz = Some(1230);
+    fake.card(B).reading.power_limit_w = Some(200.0);
+    fake.clear();
+    let ev = run(&mut ctl, &mut fake, 300, 300, 1);
+    let sent = fake.sent(B);
+    for cmd in [
+        GpuCommand::SetPersistence { on: true },
+        GpuCommand::SetPowerLimit { watts: 250 },
+        GpuCommand::SetAppClocks {
+            mem_mhz: 877,
+            sm_mhz: 1380,
+        },
+    ] {
+        assert!(sent.contains(&cmd), "{cmd:?} not in {sent:?}");
+    }
+    assert_eq!(
+        sent.last(),
+        Some(&GpuCommand::ResetGpuClocks),
+        "serving re-applied"
+    );
+    let b = ev
+        .iter()
+        .find_map(|e| match e {
+            ClockEvent::Asserted(o) if o.card == "B" => Some(o),
+            _ => None,
+        })
+        .expect("B asserted");
+    assert!(b.ok && b.summary.ends_with('✓'), "{b:?}");
+}
+
+#[test]
+fn driver_state_lost_reasserts_every_card_on_the_host() {
+    let (mut ctl, mut fake) = setup();
+    ctl.start(&mut fake, t(0));
+    run(&mut ctl, &mut fake, 60, 60, 1);
+    assert_eq!(ctl.lowered_uuids().len(), 3);
+    ctl.set_away(&mut fake, "C", true, t(61));
+    // The persistence daemon restarted: an idle B re-initialised and lost its app clocks.
+    fake.card(B).reading.app_sm_mhz = Some(1230);
+    fake.clear();
+    let ev = ctl.driver_state_lost(&mut fake, t(62));
+    let asserted: Vec<&str> = ev
+        .iter()
+        .filter_map(|e| match e {
+            ClockEvent::Asserted(o) => Some(o.card.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asserted, ["A", "B"], "C is away: not touched");
+    assert!(fake.sent(C).is_empty());
+    assert!(fake.sent(B).contains(&GpuCommand::SetAppClocks {
+        mem_mhz: 877,
+        sm_mhz: 1380
+    }));
+    assert_eq!(ctl.card("A").unwrap().phase, Phase::Serving);
+    assert_eq!(fake.sent(A).last(), Some(&GpuCommand::ResetGpuClocks));
+    // And they idle down again later.
+    let ev = run(&mut ctl, &mut fake, 130, 130, 1);
+    assert!(lowered(&ev, "A") && lowered(&ev, "B"));
+}
+
+#[test]
 fn drift_busy_and_cool_but_below_max_alerts_and_fixes() {
     let (mut ctl, mut fake) = setup();
     ctl.start(&mut fake, t(0));

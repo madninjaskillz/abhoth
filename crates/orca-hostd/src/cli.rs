@@ -837,8 +837,15 @@ async fn run(o: &Opts) -> Result<(), String> {
     std::fs::create_dir_all(&o.paths.state_dir)
         .map_err(|e| format!("{}: {e}", o.paths.state_dir.display()))?;
     let (etx, erx) = tokio::sync::mpsc::unbounded_channel();
+    // `-pm 1` is read back, and a stale nvidia-persistenced (one that cannot open a card back
+    // from a VM) is restarted under the GPU persistence lock.
     let (ctx, clocks_thread) = crate::clocks::spawn(
-        Box::new(smi(o)),
+        Box::new(crate::persistenced::RepairPersistence::new(
+            smi(o),
+            crate::persistenced::SystemdPersistenced {
+                run_dir: o.paths.run_dir.clone(),
+            },
+        )),
         limits.limits.gpu.clone(),
         o.clocks,
         Some(o.paths.clone()),

@@ -388,6 +388,33 @@ impl Controller {
         (Some(o), self.take())
     }
 
+    /// Something may have dropped the driver state of every card on the host (the driver
+    /// adapter restarted nvidia-persistenced, so a card with no other client re-initialised
+    /// and lost its app clocks, power limit and clock lock). Each card on the host goes back to
+    /// serving and gets a `DriverReload` assert, as on its return from a VM; idle cards lower
+    /// again after their idle time.
+    pub fn driver_state_lost(
+        &mut self,
+        gpu: &mut dyn GpuControl,
+        now: Duration,
+    ) -> Vec<ClockEvent> {
+        let ids: Vec<String> = self
+            .cards
+            .keys()
+            .filter(|id| !self.away.contains(*id))
+            .cloned()
+            .collect();
+        for id in ids {
+            let c = self.cards.get_mut(&id).expect("card");
+            c.phase = Phase::Serving;
+            c.applied_low = false;
+            c.low_since = None;
+            c.last_work = now;
+            self.assert_inner(gpu, &id, AssertReason::DriverReload, now);
+        }
+        self.take()
+    }
+
     /// Sends one command, honouring the mode. Returns whether it reached the hardware cleanly.
     fn send(&mut self, gpu: &mut dyn GpuControl, id: &str, cmd: GpuCommand) -> bool {
         if self.mode != Mode::On {
@@ -934,8 +961,6 @@ impl Controller {
         }
         let cfg = self.cards[id].cfg.clone();
         let uuid = self.cards[id].uuid.clone();
-        // Periodic checks follow on_mismatch; every other reason applies the policy.
-        let fix = reason != AssertReason::Periodic || cfg.on_mismatch() == OnMismatch::Fix;
         let forced = matches!(
             reason,
             AssertReason::Start | AssertReason::Boot | AssertReason::DriverReload
@@ -957,6 +982,14 @@ impl Controller {
             self.out.push(ClockEvent::Asserted(o.clone()));
             return o;
         };
+        // Periodic checks follow on_mismatch; every other reason applies the policy. Persistence
+        // off on a card whose policy wants it is never a deliberate setting: the driver dropped
+        // the card's state (a return from a VM whose `-pm 1` did not take), so app clocks and
+        // the power limit went back to the card's defaults with it. A periodic check fixes that
+        // whatever on_mismatch says.
+        let state_lost = cfg.persistence && r.persistence == Some(false);
+        let fix =
+            reason != AssertReason::Periodic || cfg.on_mismatch() == OnMismatch::Fix || state_lost;
         // (command, mismatch if any)
         let mut want: Vec<(GpuCommand, Option<String>)> = Vec::new();
         if cfg.persistence {

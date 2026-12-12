@@ -232,6 +232,9 @@ impl<G: GpuControl> GpuControl for LimitedControl<'_, G> {
     fn read(&mut self, uuid: &str) -> Result<GpuReading, GpuError> {
         self.inner.read(uuid)
     }
+    fn take_state_lost(&mut self) -> bool {
+        self.inner.take_state_lost()
+    }
 }
 
 mod dur {

@@ -261,6 +261,14 @@ fn run(
                 }
             },
         }
+        // The driver adapter restarted nvidia-persistenced: every card on the host may have
+        // re-initialised, so each gets its whole policy again.
+        if stop.is_none()
+            && g.take_state_lost()
+            && let Some(c) = ctl.as_mut()
+        {
+            out.extend(c.driver_state_lost(&mut g, now));
+        }
         for e in out {
             let _ = events.send(e);
         }
@@ -387,6 +395,112 @@ power_limit_w = [250, 350]
         }
         assert!(n > 0, "the controller reported what it applied");
         assert!(fake.lock().unwrap().log.iter().all(|(u, _)| u == "GPU-a"));
+    }
+
+    /// A driver that reports lost driver state once (as `RepairPersistence` does after
+    /// restarting nvidia-persistenced).
+    struct Losing {
+        fake: std::sync::Arc<std::sync::Mutex<FakeNvml>>,
+        lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl GpuControl for Losing {
+        fn apply(
+            &mut self,
+            uuid: &str,
+            cmd: GpuCommand,
+        ) -> Result<(), orca_gpuctl::nvml::GpuError> {
+            self.fake.lock().unwrap().apply(uuid, cmd)
+        }
+        fn read(&mut self, uuid: &str) -> Result<GpuReading, orca_gpuctl::nvml::GpuError> {
+            self.fake.lock().unwrap().read(uuid)
+        }
+        fn take_state_lost(&mut self) -> bool {
+            self.lost.swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_driver_state_reasserts_every_card() {
+        const TWO: &str = r#"
+[gpus."GPU-a"]
+label = "A"
+actions = ["persistence", "power_limit", "lock_clocks", "reset_clocks"]
+clock_mhz = [135, 1597]
+power_limit_w = [250, 350]
+[gpus."GPU-b"]
+label = "B"
+actions = ["persistence", "power_limit", "app_clocks", "lock_clocks", "reset_clocks"]
+clock_mhz = [135, 1380]
+power_limit_w = [150, 250]
+"#;
+        let fake = std::sync::Arc::new(std::sync::Mutex::new(
+            FakeNvml::default()
+                .with_card("GPU-a", 1597)
+                .with_card("GPU-b", 1380),
+        ));
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (etx, _erx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, h) = spawn(
+            Box::new(Losing {
+                fake: fake.clone(),
+                lost: lost.clone(),
+            }),
+            Limits::parse(TWO).unwrap(),
+            Mode::On,
+            None,
+            etx,
+        );
+        let a: CardPowerConfig =
+            toml::from_str("persistence = true\npower_limit_w = 350\nserving = \"unlocked\"")
+                .unwrap();
+        let b: CardPowerConfig = toml::from_str(
+            "persistence = true\npower_limit_w = 250\napp_clocks = [877, 1380]\nserving = \"unlocked\"",
+        )
+        .unwrap();
+        tx.send(ClockMsg::Configure(vec![
+            ("A".into(), "GPU-a".into(), a),
+            ("B".into(), "GPU-b".into(), b),
+        ]))
+        .unwrap();
+        // Card A comes back from the VM; repairing its persistence restarted the daemon, and
+        // B (idle, held by nothing else) lost its app clocks.
+        let (r, rr) = oneshot::channel();
+        tx.send(ClockMsg::Away {
+            card: "A".into(),
+            away: true,
+            reply: r,
+        })
+        .unwrap();
+        rr.await.unwrap();
+        fake.lock().unwrap().clear();
+        fake.lock().unwrap().card("GPU-b").reading.app_sm_mhz = Some(1230);
+        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (r, rr) = oneshot::channel();
+        tx.send(ClockMsg::Away {
+            card: "A".into(),
+            away: false,
+            reply: r,
+        })
+        .unwrap();
+        rr.await.unwrap().expect("A asserted on return");
+        // The re-assert runs in the same loop pass; a status round trip waits for it.
+        let (r, rr) = oneshot::channel();
+        tx.send(ClockMsg::Status { reply: r }).unwrap();
+        rr.await.unwrap();
+        assert!(
+            fake.lock()
+                .unwrap()
+                .sent("GPU-b")
+                .contains(&GpuCommand::SetAppClocks {
+                    mem_mhz: 877,
+                    sm_mhz: 1380
+                }),
+            "B re-asserted after the daemon restart"
+        );
+        let (r, rr) = oneshot::channel();
+        tx.send(ClockMsg::Shutdown { reply: r }).unwrap();
+        rr.await.unwrap();
+        h.join().unwrap();
     }
 
     #[test]
