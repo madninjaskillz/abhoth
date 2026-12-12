@@ -149,10 +149,18 @@ pub struct RouterModel {
     /// What a request does while it is cold: `reject`, `fallback` or `on_demand`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cold: Option<String>,
+    /// The cards that serve it now (`["A"]`), for a live local model. Card ids only, which the
+    /// router's `model_busy` refusal already tells any caller; empty when not known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub serving: Vec<String>,
     /// Sampling defaults the router applies when a request leaves them out (`temperature`,
     /// `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`).
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub sampling: Map<String, Value>,
+    /// Other names requests may use for this same model (an engine's served id the router
+    /// also takes, `inkling-2-mini` for `inkling2-mini`), not listed as models of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// One GPU card, for the read-only view.
@@ -724,6 +732,30 @@ pub async fn resolve_model(
         tracing::info!("{n}");
     }
     m.config.lm_studio.primary_model()?;
+    let paths = m.router_paths().to_vec();
+    Some((m.config, paths))
+}
+
+/// The router's metadata (context window, vision, tools, sampling) over a router-mode config
+/// that already names its model, as [`apply`] puts it at start: for a session made while the
+/// router could not be asked (the web host starts before the in-process router, so the window
+/// stayed config.json's). `None`: not router mode, or the router still can't be asked.
+pub async fn refresh(
+    config: &OrcaConfig,
+    http: &reqwest::Client,
+) -> Option<(OrcaConfig, Vec<String>)> {
+    if !config.lm_studio.is_router() {
+        return None;
+    }
+    let key = config.lm_studio.resolve_api_key();
+    models_cached(&config.lm_studio.base_url, &key, http)
+        .await
+        .ok()?;
+    let mut m = crate::config::ConfigManager::new(None);
+    m.config = config.clone();
+    for n in apply(&mut m, http).await {
+        tracing::info!("{n}");
+    }
     let paths = m.router_paths().to_vec();
     Some((m.config, paths))
 }

@@ -912,6 +912,8 @@ async fn one_user_cannot_reach_another_users_projects_through_any_api() {
             json!({"profile": "x"}),
         ),
         (Method::POST, format!("{p}/mode"), json!({"mode": "x"})),
+        (Method::POST, format!("{p}/model"), json!({"model": "x"})),
+        (Method::GET, format!("{p}/models"), Value::Null),
         (Method::DELETE, p.clone(), Value::Null),
     ];
     for (m, path, body) in attempts {

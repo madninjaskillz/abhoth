@@ -256,12 +256,23 @@ async fn read(socket: &mut Socket) -> Value {
 
 /// A native session against the fake model server, working in `cwd`.
 pub fn native_session(base_url: &str, cwd: &std::path::Path, tools: bool) -> Arc<AgentLiveSession> {
+    native_session_with(base_url, cwd, tools, |_| {})
+}
+
+/// [`native_session`] with its config changed by `edit` first.
+pub fn native_session_with(
+    base_url: &str,
+    cwd: &std::path::Path,
+    tools: bool,
+    edit: impl FnOnce(&mut OrcaConfig),
+) -> Arc<AgentLiveSession> {
     let mut config = OrcaConfig::default();
     config.lm_studio.base_url = base_url.to_string();
     config.lm_studio.api_key = "k".into();
     config.lm_studio.models = vec!["model-a".into()];
     config.lm_studio.native_tool_calling = true;
     config.agent.verification_mode = "off".into();
+    edit(&mut config);
     let client = client_from_config(&config, Arc::new(ServedModels::new())).unwrap();
     let mut registry = ToolRegistry::new();
     if tools {

@@ -549,6 +549,9 @@ struct Shared {
     saved: Mutex<Option<Keep>>,
     /// The status line as last sent (context use, model, mode).
     status: Arc<Mutex<Option<LiveStatus>>>,
+    /// The model picked in the chat for this session (`set_model`, as `/model <name>` in the
+    /// CLI): applied before the next turn, never saved; `None` = the config's default.
+    model_choice: Mutex<Option<String>>,
 }
 
 /// A kept conversation: its file, the restored messages the worker takes before the next
@@ -761,6 +764,7 @@ impl AgentLiveSession {
             agents,
             saved: Mutex::new(None),
             status: Arc::new(Mutex::new(Some(session.live_status()))),
+            model_choice: Mutex::new(None),
         });
         // The bridge CLI's progress.js bars show with the agents.
         let weak = Arc::downgrade(&shared);
@@ -815,6 +819,8 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
     // A bridge selected at startup is checked first (`PrepareEngineAsync`): not usable, native
     // for now.
     rt.block_on(verify_engine(&mut session, &shared));
+    // Router mode: the router's metadata for the model, once the router answers.
+    rt.spawn(refresh_router_metadata(shared.clone()));
     let mut prepared = false;
     while let Some((text, source)) = shared.queue.wait() {
         // A restored conversation (restore tabs on launch) becomes the model's context.
@@ -895,19 +901,7 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
                     session.config.project = project;
                 }
                 // its values stay out of config.json when the session's settings are saved
-                let mut overlay = shared.overlay.lock().unwrap();
-                match overlay.as_mut() {
-                    Some(o) => {
-                        for p in paths {
-                            if !o.paths.contains(&p) {
-                                o.paths.push(p);
-                            }
-                        }
-                    }
-                    None => {
-                        *overlay = Some(schema::ProfileOverlay::new(schema::ROUTER_OVERLAY, paths))
-                    }
-                }
+                keep_out_of_config_json(&shared, paths);
             }
             if session.config.lm_studio.primary_model().is_some() {
                 session.client = factory(&session.config);
@@ -919,11 +913,136 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
             session.set_system_prompt(system);
             prepared = true;
         }
+        apply_model_choice(&mut session, &shared, &rt);
         // The agents were wired with the client and settings the session started with; it may
         // have made a new client above (the router's model, a new key) or taken new settings.
         session.sync_agents();
         rt.block_on(run_one(&mut session, &shared, &text, &source));
     }
+}
+
+/// Router paths over the session's config that config.json must not get when its settings are
+/// saved (the router overlay).
+fn keep_out_of_config_json(shared: &Shared, paths: Vec<String>) {
+    let mut overlay = shared.overlay.lock().unwrap();
+    match overlay.as_mut() {
+        Some(o) => {
+            for p in paths {
+                if !o.paths.contains(&p) {
+                    o.paths.push(p);
+                }
+            }
+        }
+        None => *overlay = Some(schema::ProfileOverlay::new(schema::ROUTER_OVERLAY, paths)),
+    }
+}
+
+/// How often, and how many times, a session made while the router could not be asked asks
+/// again for the model's metadata.
+const ROUTER_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+const ROUTER_TRIES: u32 = 90;
+
+/// Router mode, a model named: the router's metadata for it (its context window above all) over
+/// the session's settings, asked again until the router answers. The web host starts before the
+/// router in the same process, so the first ask at start fails and the session kept
+/// config.json's window (131072 where inkling2-mini serves 65536): the meter, the near-limit
+/// colours and auto-compaction all read that, and a long conversation got the router's 400
+/// `context_length_exceeded` before compacting. Applied to the session's config (the worker
+/// copies it before the next turn), kept out of config.json, and the meter is updated now.
+async fn refresh_router_metadata(shared: Arc<Shared>) {
+    let http = orca_core::router_mode::probe_client();
+    let mut tries = 0;
+    while tries < ROUTER_TRIES {
+        tries += 1;
+        let config = shared.config.lock().unwrap().clone();
+        if config.demo_mode
+            || !config.lm_studio.is_router()
+            || config.lm_studio.primary_model().is_none()
+        {
+            // (no model yet: the worker asks the router before the first turn)
+            return;
+        }
+        let Some((next, paths)) = orca_core::router_mode::refresh(&config, &http).await else {
+            // 1 s, 2 s, ... then every 10 s
+            tokio::time::sleep(ROUTER_RETRY.min(std::time::Duration::from_secs(tries.into())))
+                .await;
+            continue;
+        };
+        if next == config {
+            return;
+        }
+        {
+            let mut current = shared.config.lock().unwrap();
+            if *current != config {
+                // changed meanwhile (a setting saved): ask again over the new one
+                continue;
+            }
+            *current = next.clone();
+        }
+        keep_out_of_config_json(&shared, paths);
+        shared.config_dirty.store(true, Ordering::SeqCst);
+        let window = i64::from(next.context.context_window_size.max(0));
+        let status = shared.status.lock().unwrap().clone();
+        if let Some(mut status) = status
+            && status.context_window > 0
+            && status.context_window != window
+        {
+            tracing::info!(
+                "router metadata for {}: context window {} -> {window}",
+                next.lm_studio.primary_model().unwrap_or_default(),
+                status.context_window
+            );
+            status.context_window = window;
+            publish_status(&shared.bus, &shared.status, status);
+        }
+        return;
+    }
+}
+
+/// The model picked in the chat (`set_model`) onto the session, as `/model <name>` does in the
+/// CLI: `lmStudio.models` and the request's model for this session only (config.json keeps the
+/// default). In router mode the router's metadata for that model (its context window, ...) is
+/// read again (a cached read-only GET: nothing is loaded; the next request does that). `None`
+/// after a pick goes back to the session's own settings.
+fn apply_model_choice(session: &mut AgentSession, shared: &Shared, rt: &tokio::runtime::Runtime) {
+    let chosen = shared.model_choice.lock().unwrap().clone();
+    let Some(model) = chosen else {
+        if session.primary_model_override.take().is_some() {
+            session.config = shared.config.lock().unwrap().clone();
+            session.client.settings_mut().default_model =
+                session.config.lm_studio.primary_model().map(str::to_string);
+        }
+        return;
+    };
+    if session.primary_model_override.as_deref() == Some(model.as_str())
+        && session.config.lm_studio.primary_model() == Some(model.as_str())
+    {
+        return;
+    }
+    session.config.lm_studio.models = vec![model.clone()];
+    if !session.config.demo_mode && session.config.lm_studio.is_router() {
+        let mut manager = ConfigManager::new(None);
+        manager.config = session.config.clone();
+        for n in rt.block_on(orca_core::router_mode::apply(
+            &mut manager,
+            &orca_core::router_mode::probe_client(),
+        )) {
+            tracing::info!("{n}");
+        }
+        let project = session.config.project.clone();
+        session.config = manager.config;
+        session.config.project = project;
+    }
+    session.primary_model_override = Some(model.clone());
+    session.client.settings_mut().default_model = Some(model);
+}
+
+/// The model the status line names for `choice` before the next turn runs: the pick, else the
+/// config's default.
+fn chosen_or_default(choice: Option<&str>, config: &OrcaConfig) -> Option<String> {
+    choice
+        .map(str::to_string)
+        .or_else(|| config.lm_studio.primary_model().map(str::to_string))
 }
 
 /// Router mode: the key in config.json when it is not the session's (saved since the session
@@ -1207,8 +1326,9 @@ impl LiveSession for AgentLiveSession {
         };
         let (model, uncensored) = {
             let config = self.shared.config.lock().unwrap();
+            let choice = self.shared.model_choice.lock().unwrap().clone();
             (
-                config.lm_studio.primary_model().map(str::to_string),
+                chosen_or_default(choice.as_deref(), &config),
                 config.agent.uncensored.is_on(),
             )
         };
@@ -1424,6 +1544,32 @@ impl LiveSession for AgentLiveSession {
         c.mode = mode.map(str::to_string);
         c.pending = true;
         engine_result(true, mode.unwrap_or(""), None)
+    }
+
+    async fn set_model(&self, model: Option<&str>) -> LiveEngineResult {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        let config = self.shared.config.lock().unwrap().clone();
+        if EngineHost::is_bridge(&config) {
+            return engine_result(
+                false,
+                "",
+                Some(
+                    "Turns run on a bridge engine (Claude Code, Codex), which uses its own model.",
+                ),
+            );
+        }
+        *self.shared.model_choice.lock().unwrap() = model.map(str::to_string);
+        // The strip names it now; the next turn's status says what answered.
+        let mut status = self
+            .shared
+            .status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        status.model = chosen_or_default(model, &config);
+        publish_status(&self.shared.bus, &self.shared.status, status);
+        engine_result(true, model.unwrap_or(""), None)
     }
 
     fn reload_tools(&self) {

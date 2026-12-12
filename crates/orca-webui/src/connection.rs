@@ -20,6 +20,13 @@
 //! running session (the settings page's Project scope): its config, changed as /config in its
 //! terminal would (`LiveSession::set_setting`, saved to config.json too).
 //!
+//! The chat's model picker (any signed-in user of the project, not only admins):
+//! - `GET /api/projects/{pid}/models`: the router's models as the project's session sees them
+//!   (the same document as `…/settings/connection/models`; `chosen` is the session's default);
+//! - `POST /api/projects/{pid}/model` `{model}`: the model the session asks for from its next
+//!   request (`null`: back to the default), as `/model <name>` in the CLI. Never saved, and
+//!   nothing goes to the router: the next prompt loads a cold model.
+//!
 //! Every request to a router is a read-only GET with `x-abhoth-no-switch: 1` and no redirects.
 
 use std::sync::Arc;
@@ -93,6 +100,8 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/api/projects/{pid}/settings/connection/models",
             get(project_models),
         )
+        .route("/api/projects/{pid}/models", get(project_models))
+        .route("/api/projects/{pid}/model", post(project_model))
         .route(
             "/api/projects/{pid}/settings/connection/use",
             post(project_use),
@@ -281,6 +290,58 @@ async fn models_for(lm: &LmStudioConfig) -> Response {
         }
         Err(e) => bad(StatusCode::BAD_GATEWAY, e),
     }
+}
+
+#[derive(Deserialize)]
+struct ModelBody {
+    /// The model to ask for; null or "" goes back to the default.
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// The chat's model picker: the model this project's session asks for from its next request.
+async fn project_model(
+    State(state): State<Arc<AppState>>,
+    Path(pid): Path<String>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    principal: Option<axum::Extension<crate::login::Principal>>,
+    axum::Json(b): axum::Json<ModelBody>,
+) -> Response {
+    let Some(rt) = state.projects.get(&pid) else {
+        return bad(StatusCode::NOT_FOUND, "No such project.");
+    };
+    if rt.read_only {
+        return bad(
+            StatusCode::BAD_REQUEST,
+            "This is a bench run: it can be watched, not driven.",
+        );
+    }
+    let model = b.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    if model.is_some_and(|m| m.len() > 200 || m.chars().any(char::is_control)) {
+        return bad(StatusCode::BAD_REQUEST, "Not a model name.");
+    }
+    let result = rt.session.set_model(model).await;
+    let caller = Caller {
+        ip: Some(addr.ip().to_string()),
+        user: principal.as_ref().map(|p| p.username.clone()),
+        admin: principal.as_ref().is_some_and(|p| p.admin),
+        ..Default::default()
+    };
+    state.audit.write(
+        Some(&caller),
+        "model.project",
+        json!({"project": pid, "model": model, "ok": result.ok}),
+    );
+    let status = if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::CONFLICT
+    };
+    (
+        status,
+        axum::Json(json!({"ok": result.ok, "model": model, "message": result.message})),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]

@@ -35,6 +35,7 @@ use serde_json::{Map, Value};
 
 use crate::access::{AuthError, Perm, Principal};
 use crate::config::{Deployment, Snapshot};
+use crate::control_api::model::RouteView;
 use crate::proxy::json_response;
 use crate::state::AppState;
 
@@ -303,6 +304,7 @@ pub fn model_of(
             Some(if online { "live" } else { "cold" }.into())
         },
         cold: None,
+        serving: Vec::new(),
         sampling: SAMPLING_KEYS
             .iter()
             .filter_map(|k| {
@@ -313,6 +315,48 @@ pub fn model_of(
             })
             .collect(),
         engine,
+        aliases: Vec::new(),
+    }
+}
+
+/// The model route `r` only renames: a route whose one target is catalog model `T`, under
+/// another name, while a route named `T` that targets `T` is listed too. Such routes exist so
+/// that requests naming the engine's served id (`inkling-2-mini` for `inkling2-mini`) are taken;
+/// the listing names the model once.
+fn renames(r: &RouteView, routes: &[RouteView]) -> Option<String> {
+    if r.same_as.is_some() || r.targets.len() != 1 {
+        return None;
+    }
+    let t = r.targets[0].strip_prefix("model:")?;
+    if t.eq_ignore_ascii_case(&r.name) {
+        return None;
+    }
+    routes
+        .iter()
+        .any(|o| o.name == t && o.model.as_deref() == Some(t))
+        .then(|| t.to_string())
+}
+
+/// Folds the listed routes that only rename another listed model ([`renames`]) into that
+/// model's `aliases`. A name whose model this caller can't see stays listed.
+fn fold_aliases(models: &mut Vec<RouterModel>, routes: &[RouteView]) {
+    let listed: Vec<String> = models.iter().map(|m| m.id.clone()).collect();
+    let mut moved: Vec<(String, String)> = Vec::new();
+    for id in &listed {
+        if let Some(r) = routes.iter().find(|r| &r.name == id)
+            && let Some(t) = renames(r, routes)
+            && listed.contains(&t)
+        {
+            moved.push((id.clone(), t));
+        }
+    }
+    models.retain(|m| !moved.iter().any(|(a, _)| *a == m.id));
+    for (alias, t) in moved {
+        if let Some(m) = models.iter_mut().find(|m| m.id == t)
+            && !m.aliases.contains(&alias)
+        {
+            m.aliases.push(alias);
+        }
     }
 }
 
@@ -396,6 +440,20 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
                     }
                 }
                 let live = !r.serving_now.is_empty() || !serving.is_empty();
+                // Which cards: the client's model picker says "loaded on card A".
+                m.serving = if !live {
+                    Vec::new()
+                } else if !serving.is_empty() {
+                    serving.clone()
+                } else {
+                    // "card A (ninfer)" -> "A"
+                    r.serving_now
+                        .iter()
+                        .filter_map(|s| s.strip_prefix("card "))
+                        .filter_map(|s| s.split_whitespace().next())
+                        .map(str::to_string)
+                        .collect()
+                };
                 m.status = Some(
                     if live {
                         "live"
@@ -410,6 +468,7 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
             }
             true
         });
+        fold_aliases(&mut by_name, &routes);
         if !cp.access.allows(p, Perm::Models) {
             by_name.clear();
         }
@@ -564,5 +623,97 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(display_name(Some(&d)), "Lab box");
+    }
+
+    fn route(name: &str, targets: &[&str]) -> RouteView {
+        RouteView {
+            name: name.into(),
+            targets: targets.iter().map(|s| s.to_string()).collect(),
+            model: targets
+                .first()
+                .and_then(|t| t.strip_prefix("model:"))
+                .map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    fn listed(ids: &[&str]) -> Vec<RouterModel> {
+        ids.iter()
+            .map(|id| RouterModel {
+                id: id.to_string(),
+                kind: "local".into(),
+                status: Some("live".into()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_served_id_route_is_listed_once_under_the_model_name() {
+        // The live config: `routes.inkling-2-mini` (the engine's served id) targets
+        // `model = "inkling2-mini"`, which has its own route.
+        let routes = vec![
+            route("flash-next", &["model:flash-next"]),
+            route("inkling-2-mini", &["model:inkling2-mini"]),
+            route("inkling2-mini", &["model:inkling2-mini"]),
+            route("qwen3.8-27b", &["pool:live"]),
+            route("pinned", &["card:A"]),
+        ];
+        let mut m = listed(&[
+            "flash-next",
+            "inkling-2-mini",
+            "inkling2-mini",
+            "qwen3.8-27b",
+            "pinned",
+        ]);
+        fold_aliases(&mut m, &routes);
+        let ids: Vec<&str> = m.iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["flash-next", "inkling2-mini", "qwen3.8-27b", "pinned"]
+        );
+        let ink = m.iter().find(|x| x.id == "inkling2-mini").unwrap();
+        assert_eq!(ink.aliases, ["inkling-2-mini"]);
+        assert!(
+            m.iter()
+                .filter(|x| x.id != "inkling2-mini")
+                .all(|x| x.aliases.is_empty())
+        );
+        // "auto" names each live model once.
+        let live: Vec<&str> = m
+            .iter()
+            .filter(|x| x.status.as_deref() == Some("live"))
+            .map(|x| x.id.as_str())
+            .collect();
+        assert_eq!(live.iter().filter(|x| x.contains("inkling")).count(), 1);
+    }
+
+    #[test]
+    fn a_served_id_route_stays_when_it_is_the_only_name() {
+        // No `inkling2-mini` route (the demo config), or one this caller can't see: the
+        // served-id name is the only way to the model, so it stays.
+        let routes = vec![route("inkling-2-mini", &["model:inkling2-mini"])];
+        let mut m = listed(&["inkling-2-mini"]);
+        fold_aliases(&mut m, &routes);
+        assert_eq!(m[0].id, "inkling-2-mini");
+        let routes = vec![
+            route("inkling-2-mini", &["model:inkling2-mini"]),
+            route("inkling2-mini", &["model:inkling2-mini"]),
+        ];
+        let mut m = listed(&["inkling-2-mini"]);
+        fold_aliases(&mut m, &routes);
+        assert_eq!(m.len(), 1);
+        assert!(m[0].aliases.is_empty());
+        // `same_as` routes and routes with several targets are names of their own.
+        let mut same = route("nick", &["model:inkling2-mini"]);
+        same.same_as = Some("inkling2-mini".into());
+        let routes = vec![
+            same,
+            route("two", &["model:inkling2-mini", "model:other"]),
+            route("inkling2-mini", &["model:inkling2-mini"]),
+        ];
+        let mut m = listed(&["nick", "two", "inkling2-mini"]);
+        fold_aliases(&mut m, &routes);
+        assert_eq!(m.len(), 3);
     }
 }

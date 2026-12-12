@@ -3,9 +3,9 @@
 
 mod common;
 
-use common::{FakeSession, Host, Ws, native_session};
+use common::{FakeSession, Host, Ws, native_session, native_session_with};
 use orca_core::live::types;
-use orca_testkit::{FakeOpenAi, Reply};
+use orca_testkit::{FakeOpenAi, Reply, ServerOptions};
 use serde_json::{Value, json};
 
 fn kinds(events: &[Value]) -> Vec<String> {
@@ -235,4 +235,120 @@ async fn a_closed_connection_is_forgotten_at_once() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let again = Ws::connect(port, Some((&id, 0))).await;
     assert!(!again.resumed);
+}
+
+/// The chat's model picker: `POST …/model` changes the model the session asks for from the
+/// next request (not before: nothing is sent when it is chosen), and `null` goes back to the
+/// config's default. It is never saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_picked_in_the_chat_is_asked_for_from_the_next_prompt() {
+    let model = FakeOpenAi::start(vec![Reply::text("one."), Reply::text("two.")]).await;
+    let work = tempfile::tempdir().unwrap();
+    let host = Host::start(native_session(&model.base_url(), work.path(), false)).await;
+    let pid = host.primary();
+    let mut ws = host.connect().await;
+
+    let r = host
+        .api(reqwest::Method::POST, &format!("/api/projects/{pid}/model"))
+        .json(&json!({"model": "model-b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        (body["ok"].as_bool(), body["model"].as_str()),
+        (Some(true), Some("model-b"))
+    );
+    // Choosing sends nothing to the model server.
+    assert!(model.requests().is_empty());
+    let snap = ws.invoke("GetSnapshot", json!([pid])).await.unwrap();
+    assert_eq!(snap["model"], "model-b");
+    assert_eq!(snap["status"]["model"], "model-b");
+
+    ws.invoke("SendPrompt", json!([pid, "hi"])).await.unwrap();
+    ws.events_until(|e| e["type"] == types::TURN_END).await;
+    assert_eq!(model.requests()[0].body["model"], "model-b");
+
+    // Back to the default.
+    let r = host
+        .api(reqwest::Method::POST, &format!("/api/projects/{pid}/model"))
+        .json(&json!({"model": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    ws.events_until(|e| e["type"] == types::BUSY && e["data"]["busy"] == false)
+        .await;
+    ws.invoke("SendPrompt", json!([pid, "again"]))
+        .await
+        .unwrap();
+    ws.events_until(|e| e["type"] == types::TURN_END).await;
+    assert_eq!(model.requests().last().unwrap().body["model"], "model-a");
+
+    // A name with control characters is refused; a session that can't switch says why.
+    let r = host
+        .api(reqwest::Method::POST, &format!("/api/projects/{pid}/model"))
+        .json(&json!({"model": "a\nb"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    let fake = Host::start(FakeSession::new(work.path())).await;
+    let r = fake
+        .api(
+            reqwest::Method::POST,
+            &format!("/api/projects/{}/model", fake.primary()),
+        )
+        .json(&json!({"model": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+}
+
+/// Router mode, started before the router answers (the web host starts before the in-process
+/// router): the session kept config.json's window. Once the router answers, its window for the
+/// model replaces it: the meter now, the turn's compaction and colours with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_routers_context_window_is_taken_once_the_router_answers() {
+    let models = json!({"principal": "anyone", "claude": false, "models": [
+        {"id": "model-a", "kind": "local", "status": "live", "contextWindow": 65536}
+    ]});
+    let router = FakeOpenAi::start_with(
+        vec![Reply::text("ok.")],
+        ServerOptions::default().route("GET /v1/abhoth/models", 200, models.to_string()),
+    )
+    .await;
+    router.set_down(true);
+    let session = native_session_with(
+        &router.base_url(),
+        tempfile::tempdir().unwrap().keep().as_path(),
+        false,
+        |c| {
+            c.lm_studio.connection = Some("router".into());
+            c.lm_studio.api_key = String::new();
+            c.context.context_window_size = 131_072;
+        },
+    );
+    let host = Host::start(session).await;
+    let pid = host.primary();
+    let mut ws = host.connect().await;
+    let snap = ws.invoke("GetSnapshot", json!([pid])).await.unwrap();
+    assert_eq!(snap["status"]["contextWindow"], 131_072);
+
+    router.set_down(false);
+    let ev = ws
+        .events_until(|e| e["type"] == types::STATUS && e["data"]["contextWindow"] == 65_536)
+        .await;
+    assert!(!ev.is_empty());
+    // The turn runs with it too.
+    ws.invoke("SendPrompt", json!([pid, "hi"])).await.unwrap();
+    let ev = ws.events_until(|e| e["type"] == types::TURN_END).await;
+    let windows: Vec<i64> = ev
+        .iter()
+        .filter(|e| e["type"] == types::STATUS)
+        .filter_map(|e| e["data"]["contextWindow"].as_i64())
+        .collect();
+    assert!(windows.iter().all(|w| *w == 65_536), "{windows:?}");
 }

@@ -188,6 +188,17 @@ pub trait LiveSession: Send + Sync {
 
     fn set_preferred_mode(&self, _mode: Option<&str>) {}
 
+    /// The model this session asks for from its next request, as `/model <name>` in the CLI
+    /// does: this session only, never saved to config.json (`lmStudio.models` stays the
+    /// default). `None` goes back to the default. Nothing is sent to the model server here.
+    async fn set_model(&self, _model: Option<&str>) -> LiveEngineResult {
+        engine_result(
+            false,
+            "",
+            Some("This session's model is changed in its own terminal (/model)."),
+        )
+    }
+
     /// The project's overridden config settings (D157), on top of the global config: the whole
     /// set, so a key left out goes back to config.json's value. Never saved to config.json.
     fn set_overrides(&self, _overrides: std::collections::BTreeMap<String, Value>) {}
