@@ -115,12 +115,12 @@ test("the working mascot is large while a turn runs and gone when idle", () => {
   assert.ok(WORKING_MASCOT_SIZE >= 48, "big enough to read the face");
   assert.ok(WORKING_MASCOT_SIZE > BAR_MASCOT_SIZE * 2);
   assert.deepEqual(workingRow(false, []), { show: false, size: 0, label: "" });
-  assert.deepEqual(workingRow(true, []), { show: true, size: WORKING_MASCOT_SIZE, label: "working…" });
+  assert.deepEqual(workingRow(true, []), { show: true, size: WORKING_MASCOT_SIZE, label: "Working" });
   const streaming = (kind: "assistant" | "thinking"): ChatItem => ({ kind, key: 1, text: "x", streaming: true });
   // Shown for the whole turn, including while the reply streams.
-  assert.equal(workingRow(true, [streaming("assistant")]).label, "writing…");
-  assert.equal(workingRow(true, [streaming("thinking")]).label, "thinking…");
+  assert.equal(workingRow(true, [streaming("assistant")]).label, "Writing the reply");
+  assert.equal(workingRow(true, [streaming("thinking")]).label, "Thinking");
   assert.equal(workingRow(true, [streaming("assistant")]).size, WORKING_MASCOT_SIZE);
   const done: ChatItem = { kind: "assistant", key: 2, text: "x", streaming: false };
-  assert.equal(workingRow(true, [done]).label, "working…");
+  assert.equal(workingRow(true, [done]).label, "Working");
 });

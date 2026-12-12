@@ -2186,7 +2186,8 @@ impl AgentOrchestrator {
                 StreamEvent::Reasoning(r) => update_reasoning.push_str(&r),
                 StreamEvent::ToolCallStarted { .. }
                 | StreamEvent::Usage(_)
-                | StreamEvent::Reconnecting { .. } => {}
+                | StreamEvent::Reconnecting { .. }
+                | StreamEvent::Phase(_) => {}
                 StreamEvent::UpdateEnd { tool_call_delta } => {
                     let text = std::mem::take(&mut update_text);
                     let reasoning = std::mem::take(&mut update_reasoning);

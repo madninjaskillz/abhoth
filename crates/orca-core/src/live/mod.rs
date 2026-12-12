@@ -2,6 +2,8 @@
 //! renders from, and the records it carries. `ILiveSession` itself is implemented by the CLI host
 //! (phase 5); its snapshot and payload records live here so both sides share them.
 
+pub mod phase;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -52,6 +54,10 @@ pub mod types {
     /// The session's status line ([`super::LiveStatus`]): context use, the model that answered
     /// and the Lead's mode. Sent when a turn starts, after each model response and when it ends.
     pub const STATUS: &str = "status";
+    /// What the running turn is doing now ([`super::phase::TurnPhase::to_json`]): `phase` (its
+    /// key, or null between steps), `label` (the words to show) and the phase's fields. Sent
+    /// when it changes; the client times it from the event's `at`.
+    pub const PHASE: &str = "phase";
 }
 
 /// Why a turn ended, beyond its `outcome` ("done", "error", "cancelled"): the `reason` of a
@@ -404,6 +410,10 @@ fn remember(s: &mut BusState, ev: &LiveEvent, is_text: bool) {
         retract(s, ev);
         return;
     }
+    // Only the phase the turn is in now matters to a browser that connects part-way.
+    if ev.kind == types::PHASE {
+        s.turn.retain(|(e, _)| e.kind != types::PHASE);
+    }
     if is_text
         && let Some((last, true)) = s.turn.back_mut()
         && last.kind == ev.kind
@@ -431,6 +441,17 @@ fn retract(s: &mut BusState, ev: &LiveEvent) {
         (types::ASSISTANT_DELTA, units("assistant")),
         (types::THINKING_DELTA, units("thinking")),
     ];
+    // The phase is not transcript: it is lifted out of the way of the text and put back last.
+    let phase = s
+        .turn
+        .iter()
+        .position(|(e, _)| e.kind == types::PHASE)
+        .and_then(|i| s.turn.remove(i));
+    retract_text(s, &mut left);
+    s.turn.extend(phase);
+}
+
+fn retract_text(s: &mut BusState, left: &mut [(&str, usize); 2]) {
     while let Some((last, _)) = s.turn.back_mut() {
         let Some(slot) = left.iter_mut().find(|(k, _)| *k == last.kind) else {
             break;
@@ -684,6 +705,34 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == types::ASSISTANT_RETRACT && e.data["assistant"] == 10)
         );
+    }
+
+    /// The replay buffer holds the phase the turn is in now, once, and a retract reaches the
+    /// text on both sides of it.
+    #[test]
+    fn the_replay_keeps_one_phase_and_a_retract_passes_it() {
+        let bus = Arc::new(LiveEventBus::new());
+        let (_sub, _seen) = collecting(&bus);
+        bus.publish_turn_start(0, "web");
+        bus.publish(
+            types::PHASE,
+            json!({"phase": "thinking", "label": "Thinking"}),
+        );
+        bus.publish_text(types::THINKING_DELTA, "hmm");
+        bus.publish(
+            types::PHASE,
+            json!({"phase": "writing", "label": "Writing the reply"}),
+        );
+        bus.publish_text(types::ASSISTANT_DELTA, "Broken");
+        bus.publish(
+            types::PHASE,
+            json!({"phase": "retrying", "label": "Retrying"}),
+        );
+        bus.publish_retract(6, 3);
+        let turn = bus.current_turn_events();
+        let kinds: Vec<&str> = turn.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, [types::TURN_START, types::PHASE]);
+        assert_eq!(turn[1].data["phase"], "retrying");
     }
 
     #[test]

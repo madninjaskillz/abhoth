@@ -339,6 +339,10 @@ pub enum StreamEvent {
         waited: std::time::Duration,
         status: String,
     },
+    /// Where the request is, before anything of the reply: the server took it
+    /// (`TurnPhase::ReadingPrompt`), or Sothoth is loading its model or waiting for a card
+    /// (`TurnPhase::Loading`, `WaitingForCard`). Not part of the response.
+    Phase(crate::live::phase::TurnPhase),
 }
 
 /// One raw tool-call fragment of a streamed update, as the server sent it (the C# client's

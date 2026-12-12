@@ -329,6 +329,88 @@ struct LiveObserver {
     bus: Arc<LiveEventBus>,
     started: HashMap<String, Instant>,
     status: Arc<Mutex<Option<LiveStatus>>>,
+    /// What the turn is doing now: a `phase` event goes out whenever it changes.
+    phase: orca_core::live::phase::PhaseTracker,
+}
+
+impl LiveObserver {
+    /// Tell the browser the phase when `changed` (before the event that caused it).
+    fn phase_changed(&self, changed: bool) {
+        if changed {
+            self.bus.publish(types::PHASE, self.phase.to_json());
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use orca_core::live::phase::TurnPhase;
+
+    /// The observer's callbacks as the browser sees them: a `phase` event at each change (and
+    /// only then), ahead of the text or tool event that caused it.
+    #[test]
+    fn the_turn_is_published_as_phases() {
+        let bus = Arc::new(LiveEventBus::new());
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let _sub = bus.subscribe(move |ev| {
+            let what = match ev.kind.as_str() {
+                types::PHASE => format!("phase:{}", ev.data["label"].as_str().unwrap_or("?")),
+                other => other.to_string(),
+            };
+            log.lock().unwrap().push(what);
+        });
+        let mut o = LiveObserver {
+            bus: bus.clone(),
+            started: HashMap::new(),
+            status: Arc::new(Mutex::new(None)),
+            phase: orca_core::live::phase::PhaseTracker::new(),
+        };
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo test"}"#.into(),
+        };
+        o.on_phase(&TurnPhase::Sending {
+            model: Some("qwen".into()),
+        });
+        o.on_phase(&TurnPhase::Loading {
+            model: "flash".into(),
+            card: Some("A".into()),
+        });
+        o.on_reasoning("hm");
+        o.on_reasoning("mm");
+        o.on_text("Hello");
+        o.on_text(" there");
+        o.on_tool_start(&call);
+        o.on_tool_end(&call, &ToolResult::success("ok"));
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            [
+                "phase:Sending to qwen",
+                "phase:Loading flash onto card A",
+                "phase:Thinking",
+                types::THINKING_DELTA,
+                types::THINKING_DELTA,
+                "phase:Writing the reply",
+                types::ASSISTANT_DELTA,
+                types::ASSISTANT_DELTA,
+                "phase:Running bash \u{b7} cargo test",
+                types::TOOL_CALL,
+                types::TOOL_RESULT,
+                "phase:Working",
+            ]
+        );
+        // A browser that connects now is replayed the current phase only.
+        let phases = bus
+            .current_turn_events()
+            .into_iter()
+            .filter(|e| e.kind == types::PHASE)
+            .count();
+        assert!(phases <= 1, "{phases}");
+    }
 }
 
 /// Keep the status line for snapshots and send it to the browser.
@@ -344,20 +426,33 @@ fn publish_status(bus: &LiveEventBus, keep: &Mutex<Option<LiveStatus>>, status: 
 }
 
 impl AgentObserver for LiveObserver {
+    fn on_phase(&mut self, phase: &orca_core::live::phase::TurnPhase) {
+        let changed = self.phase.set(phase.clone());
+        self.phase_changed(changed);
+    }
+
     fn on_text(&mut self, text: &str) {
         if !text.is_empty() {
+            let changed = self.phase.text();
+            self.phase_changed(changed);
             self.bus.publish_text(types::ASSISTANT_DELTA, text);
         }
     }
 
     fn on_reasoning(&mut self, text: &str) {
         if !text.is_empty() {
+            let changed = self.phase.reasoning();
+            self.phase_changed(changed);
             self.bus.publish_text(types::THINKING_DELTA, text);
         }
     }
 
     fn on_tool_start(&mut self, call: &ToolCall) {
         self.started.insert(call.id.clone(), Instant::now());
+        let changed = self
+            .phase
+            .tool_started(&call.id, &call.name, &call.arguments);
+        self.phase_changed(changed);
         self.bus.publish_tool_call(&call.name, &call.arguments);
     }
 
@@ -368,6 +463,8 @@ impl AgentObserver for LiveObserver {
             .map(|t| t.elapsed().as_millis() as i64);
         self.bus
             .publish_tool_result(&call.name, &result.content, result.is_error, ms);
+        let changed = self.phase.tool_ended(&call.id);
+        self.phase_changed(changed);
     }
 
     fn on_notice(&mut self, message: &str) {
@@ -936,9 +1033,7 @@ async fn run_bridge(
     let config = session.config.clone();
     let cwd = session.ctx.cwd.clone();
     let cancel = CancelToken::new();
-    let mut view = LiveBridgeView {
-        bus: shared.bus.clone(),
-    };
+    let mut view = LiveBridgeView::new(shared.bus.clone(), EngineHost::footer_label(&config));
     let result = {
         let mut engines = shared.engines.lock().await;
         let mut sink = SessionBridgeSink::new(session, &mut view);
@@ -1043,6 +1138,7 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
         bus: bus.clone(),
         started: HashMap::new(),
         status: shared.status.clone(),
+        phase: orca_core::live::phase::PhaseTracker::new(),
     };
     // The model, mode and window this turn runs with (a profile or mode change applies now).
     publish_status(&bus, &shared.status, session.live_status());

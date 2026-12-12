@@ -24,6 +24,7 @@ import { Badge, Textarea } from "@/components/ui/misc";
 import { cn, formatMs } from "@/lib/utils";
 import { AgentBars, useViewedAgent } from "@/features/agents/AgentBars";
 import { AgentChat } from "@/features/agents/AgentChat";
+import { WorkingStatus } from "./WorkingStatus";
 import { MicButton } from "@/features/mobile/MicButton";
 import { isApp } from "@/lib/app";
 import { promptSourceLabel } from "./promptSource";
@@ -214,7 +215,7 @@ export function TranscriptList({
             <span className="relative inline-flex shrink-0 items-center justify-center" style={{ width: working.size, height: working.size }}>
               <WorkingMascot mood={workingMood} size={working.size} />
             </span>{" "}
-            {working.label}
+            {testId === "transcript" ? <WorkingStatus fallback={working.label} /> : working.label}
           </div>
         )}
       </div>

@@ -161,14 +161,26 @@ export const WORKING_MASCOT_SIZE = 56;
 /** In an agent bar the working mascot stays a small badge. */
 export const BAR_MASCOT_SIZE = 16;
 
+/** What the transcript alone says the turn is doing (the same words as the server's phases). */
+export function phaseFromItems(items: ChatItem[]): string {
+  const last = items[items.length - 1];
+  if (last?.kind === "thinking" && last.streaming) return "Thinking";
+  if (last?.kind === "assistant" && last.streaming) return "Writing the reply";
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (it.kind === "user" || it.kind === "turnEnd") break;
+    if (it.kind === "tool" && !it.done) return `Running ${it.name}`;
+  }
+  return "Working";
+}
+
 /**
  * The chat's working row: shown for the whole running turn with the large mascot (its face is
- * the live mood), labelled by what the turn is doing; gone when idle, where the reply's small
- * face takes over.
+ * the live mood), labelled by what the transcript shows the turn doing (the main chat's row
+ * says more: features/chat/WorkingStatus); gone when idle, where the reply's small face takes
+ * over.
  */
 export function workingRow(busy: boolean, items: ChatItem[]): { show: boolean; size: number; label: string } {
   if (!busy) return { show: false, size: 0, label: "" };
-  const last = items[items.length - 1];
-  const streaming = last && (last.kind === "assistant" || last.kind === "thinking") && last.streaming ? last.kind : null;
-  return { show: true, size: WORKING_MASCOT_SIZE, label: streaming === "assistant" ? "writing…" : streaming === "thinking" ? "thinking…" : "working…" };
+  return { show: true, size: WORKING_MASCOT_SIZE, label: phaseFromItems(items) };
 }

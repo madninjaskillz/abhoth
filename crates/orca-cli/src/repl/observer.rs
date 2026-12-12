@@ -16,6 +16,7 @@ use crate::ui::Console;
 use crate::ui::markup::escape;
 
 use super::state::ReplState;
+use super::status_line::SharedTracker;
 
 pub struct TurnObserver {
     console: Console,
@@ -38,6 +39,8 @@ pub struct TurnObserver {
     /// at the end of the turn (C# `ToolsExecuted` / `SummaryBuffer` / `RenderFinalSummary`).
     tools_ran: bool,
     wrap_up: String,
+    /// What the turn is doing now, for the status line (none: nothing draws it).
+    phase: Option<SharedTracker>,
 }
 
 impl TurnObserver {
@@ -60,6 +63,19 @@ impl TurnObserver {
             suppressed: false,
             tools_ran: false,
             wrap_up: String::new(),
+            phase: None,
+        }
+    }
+
+    /// Keep `tracker` up to date with what the turn is doing (the status line reads it).
+    pub fn with_phase(mut self, tracker: Option<SharedTracker>) -> Self {
+        self.phase = tracker;
+        self
+    }
+
+    fn track(&self, f: impl FnOnce(&mut orca_core::live::phase::PhaseTracker)) {
+        if let Some(t) = &self.phase {
+            f(&mut t.lock().unwrap_or_else(|e| e.into_inner()));
         }
     }
 
@@ -119,6 +135,11 @@ impl AgentObserver for TurnObserver {
             self.end_line();
         }
         let (thinking, visible) = self.think.process(text);
+        if !visible.is_empty() {
+            self.track(|t| {
+                t.text();
+            });
+        }
         if !thinking.is_empty() {
             self.on_reasoning(&thinking);
             if self.in_reasoning {
@@ -138,6 +159,11 @@ impl AgentObserver for TurnObserver {
     }
 
     fn on_reasoning(&mut self, text: &str) {
+        if !text.is_empty() {
+            self.track(|t| {
+                t.reasoning();
+            });
+        }
         if self.suppressed || !self.state.show_thinking() {
             return;
         }
@@ -150,7 +176,16 @@ impl AgentObserver for TurnObserver {
         self.mid_line = !text.ends_with('\n');
     }
 
+    fn on_phase(&mut self, phase: &orca_core::live::phase::TurnPhase) {
+        self.track(|t| {
+            t.set(phase.clone());
+        });
+    }
+
     fn on_tool_start(&mut self, call: &ToolCall) {
+        self.track(|t| {
+            t.tool_started(&call.id, &call.name, &call.arguments);
+        });
         self.end_line();
         self.started.insert(call.id.clone(), Instant::now());
         let tool = self.registry.get(&call.name).cloned();
@@ -173,6 +208,9 @@ impl AgentObserver for TurnObserver {
     }
 
     fn on_tool_end(&mut self, call: &ToolCall, result: &ToolResult) {
+        self.track(|t| {
+            t.tool_ended(&call.id);
+        });
         self.tools_ran = true;
         let elapsed = self.started.remove(&call.id).map(|t| t.elapsed());
         let tool = self.registry.get(&call.name).cloned();
@@ -238,6 +276,44 @@ mod tests {
         let after = Console::buffer_text(&buf);
         assert!(after.contains("Reading.") && !after.contains("Wrap-up one."));
         assert_eq!(after.matches("Summary two.").count(), 1);
+    }
+
+    /// The status line's tracker follows the turn: the phases the core reports, reasoning
+    /// (also when it is not shown, and when it arrives as `<think>` text), the reply, a tool
+    /// while it runs, and nothing known between steps.
+    #[test]
+    fn the_tracker_follows_the_turn() {
+        use orca_core::live::phase::{PhaseTracker, TurnPhase};
+        use std::sync::{Arc, Mutex};
+        let (console, _buf) = Console::buffer();
+        let tracker = Arc::new(Mutex::new(PhaseTracker::new()));
+        let mut o =
+            TurnObserver::new(console, ReplState::default(), &[]).with_phase(Some(tracker.clone()));
+        let label = || tracker.lock().unwrap().view().label;
+        assert_eq!(label(), "Working");
+        o.on_phase(&TurnPhase::ReadingPrompt {
+            model: Some("qwen".into()),
+            prompt_tokens: Some(48_213),
+        });
+        assert_eq!(label(), "Reading the prompt (48k tokens)");
+        o.on_reasoning("hm");
+        assert_eq!(label(), "Thinking");
+        o.on_text("Hello");
+        assert_eq!(label(), "Writing the reply");
+        o.on_text("<think>more");
+        assert_eq!(label(), "Thinking");
+        o.on_text("</think>Done.");
+        assert_eq!(label(), "Writing the reply");
+        let bash = ToolCall {
+            id: "c2".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"cargo test"}"#.into(),
+        };
+        o.on_tool_start(&bash);
+        assert_eq!(label(), "Running bash \u{b7} cargo test");
+        o.on_tool_end(&bash, &ToolResult::success("ok"));
+        assert_eq!(label(), "Working");
+        assert_eq!(tracker.lock().unwrap().view().phase, None);
     }
 
     #[test]

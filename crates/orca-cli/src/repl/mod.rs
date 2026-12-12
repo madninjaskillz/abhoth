@@ -11,6 +11,7 @@ pub mod panel;
 pub mod permission;
 pub mod shell;
 pub mod state;
+pub mod status_line;
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -453,11 +454,14 @@ impl Repl {
         };
         let started = Instant::now();
         let tokens_before = self.session.total_output_tokens;
+        // What the turn is doing, on the line above the input bar, until it ends.
+        let status = status_line::StatusLine::start(&self.panel, self.session.orchestrator.clone());
         let mut observer = observer::TurnObserver::new(
             self.console.clone(),
             self.state.clone(),
             self.session.registry.all(),
-        );
+        )
+        .with_phase(status.as_ref().map(|s| s.tracker()));
         // Ctrl+C cancels the turn: a key in raw mode at a terminal (the watcher), or the
         // console signal.
         let watcher = self.interactive.then(KeyWatcher::start);
@@ -476,6 +480,7 @@ impl Repl {
             }
         };
         drop(watcher);
+        drop(status);
         let suggestion = if result.is_some() {
             observer.finish()
         } else {

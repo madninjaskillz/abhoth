@@ -656,8 +656,20 @@ impl OpenAiClient {
             self.send_reconnecting(body, retry, &mut notify).await?
         };
         self.note_header(actor, &response);
+        // The server took the request: the engine reads the prompt before the first token
+        // (the agent fills in the prompt's size).
+        on_event(StreamEvent::Phase(
+            crate::live::phase::TurnPhase::ReadingPrompt {
+                model: requested.map(str::to_string),
+                prompt_tokens: None,
+            },
+        ));
         let mut seen = |e: StreamEvent| -> StreamControl {
-            if !matches!(e, StreamEvent::UpdateEnd { .. } | StreamEvent::Usage(_)) {
+            // (A phase is where the request is, not a piece of the reply.)
+            if !matches!(
+                e,
+                StreamEvent::UpdateEnd { .. } | StreamEvent::Usage(_) | StreamEvent::Phase(_)
+            ) {
                 delivered.store(true, Ordering::SeqCst);
             }
             on_event(e)
@@ -1044,6 +1056,17 @@ impl Accumulator {
         if let Some(err) = v.get("error") {
             return Err(ChatError::Protocol(format!("error in stream: {err}")));
         }
+        // Sothoth's notes while the request waits for its model (a card is switching, none is
+        // free yet) are where the request is, not reasoning of the reply.
+        if v["id"].as_str() == Some(crate::live::phase::ROUTER_NOTE_ID) {
+            let delta = &v["choices"][0]["delta"];
+            let text = delta["reasoning_content"]
+                .as_str()
+                .or(delta["reasoning"].as_str())
+                .unwrap_or_default();
+            let phase = crate::live::phase::TurnPhase::from_router_note(&v, text, None);
+            return Ok(on_event(StreamEvent::Phase(phase)));
+        }
         self.updates += 1;
         let mut stop = false;
         let mut emit = |e: StreamEvent| {
@@ -1226,5 +1249,47 @@ mod tests {
             index: 1,
             name: "glob".into()
         }));
+    }
+
+    /// Sothoth's on-demand notes are where the request is, not reasoning of the reply.
+    #[test]
+    fn router_notes_become_phases_and_leave_the_reply_alone() {
+        use crate::live::phase::TurnPhase;
+        let mut acc = Accumulator::default();
+        let mut events = Vec::new();
+        let mut sink = |e: StreamEvent| {
+            events.push(e);
+            StreamControl::Continue
+        };
+        for d in [
+            r#"{"id":"chatcmpl-ondemand","object":"chat.completion.chunk","model":"flash-next","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Switching card A to flash-next…\n"},"finish_reason":null}]}"#,
+            r#"{"id":"chatcmpl-ondemand","model":"flash-next","choices":[{"index":0,"delta":{"reasoning_content":"flash-next is live on card A after 63 s.\n\n"}}]}"#,
+            r#"{"id":"chatcmpl-1","model":"served-id","choices":[{"index":0,"delta":{"content":"Hi"}}]}"#,
+        ] {
+            acc.apply(d, &mut sink).unwrap();
+        }
+        let r = acc.finish(true);
+        assert_eq!(r.reasoning, "");
+        assert_eq!(r.text, "Hi");
+        assert_eq!(r.updates, 1);
+        assert_eq!(r.model.as_deref(), Some("served-id"));
+        assert_eq!(
+            events[..2],
+            [
+                StreamEvent::Phase(TurnPhase::Loading {
+                    model: "flash-next".into(),
+                    card: Some("A".into())
+                }),
+                StreamEvent::Phase(TurnPhase::ReadingPrompt {
+                    model: Some("flash-next".into()),
+                    prompt_tokens: None
+                }),
+            ]
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Reasoning(_)))
+        );
     }
 }
