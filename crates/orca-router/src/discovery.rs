@@ -303,6 +303,7 @@ pub fn model_of(
             Some(if online { "live" } else { "cold" }.into())
         },
         cold: None,
+        serving: Vec::new(),
         sampling: SAMPLING_KEYS
             .iter()
             .filter_map(|k| {
@@ -396,6 +397,20 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
                     }
                 }
                 let live = !r.serving_now.is_empty() || !serving.is_empty();
+                // Which cards: the client's model picker says "loaded on card A".
+                m.serving = if !live {
+                    Vec::new()
+                } else if !serving.is_empty() {
+                    serving.clone()
+                } else {
+                    // "card A (ninfer)" -> "A"
+                    r.serving_now
+                        .iter()
+                        .filter_map(|s| s.strip_prefix("card "))
+                        .filter_map(|s| s.split_whitespace().next())
+                        .map(str::to_string)
+                        .collect()
+                };
                 m.status = Some(
                     if live {
                         "live"

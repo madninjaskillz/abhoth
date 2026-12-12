@@ -149,6 +149,10 @@ pub struct RouterModel {
     /// What a request does while it is cold: `reject`, `fallback` or `on_demand`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cold: Option<String>,
+    /// The cards that serve it now (`["A"]`), for a live local model. Card ids only, which the
+    /// router's `model_busy` refusal already tells any caller; empty when not known.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub serving: Vec<String>,
     /// Sampling defaults the router applies when a request leaves them out (`temperature`,
     /// `top_p`, `top_k`, `min_p`, `presence_penalty`, `repetition_penalty`).
     #[serde(skip_serializing_if = "Map::is_empty")]

@@ -1,14 +1,15 @@
 // The chat's status strip, above the prompt box: the Lead's mode (switchable where the profile
 // picker allows it), the model that answered, and how full the context is. Values come from the
 // session's `status` events (orca-core live::LiveStatus), so remote tabs show the server's.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Cpu, FoldVertical, Loader2, Users } from "lucide-react";
+import { Check, ChevronDown, Cpu, FoldVertical, Loader2, Users } from "lucide-react";
 import { api } from "@/lib/api";
 import { useProject, useSession } from "@/store/session";
 import { cn } from "@/lib/utils";
 import { MODE_HELP, useProfiles } from "@/features/profiles/Profiles";
-import { contextView, modeView, modelView, type Level } from "./statusModel";
+import { contextView, isBridgeEngine, modeView, modelView, type Level, type ModelView } from "./statusModel";
+import { choiceNote, pickerGroups, scopeNote, selectable, type PickerRow } from "./modelPicker";
 
 const barColour: Record<Level, string> = { ok: "bg-success", warn: "bg-warning", full: "bg-destructive" };
 const textColour: Record<Level, string> = { ok: "", warn: "text-warning", full: "text-destructive" };
@@ -49,7 +50,8 @@ export function StatusStrip() {
           disabledWhy={why}
         />
       )}
-      {model && (
+      {model && !remote && !isBridgeEngine(status?.engine) && <ModelChip pid={pid} view={model} asked={status?.model ?? null} />}
+      {model && (remote || isBridgeEngine(status?.engine)) && (
         <Pop
           testId="status-model"
           className="min-w-0 flex-1"
@@ -234,3 +236,215 @@ function ModeChip({
     </span>
   );
 }
+
+/**
+ * The model, as a control: a tap (or Enter) opens the router's models for this session, grouped
+ * by what choosing one does. Choosing asks for it from the next message (POST …/model, as
+ * `/model <name>` in the CLI); it is not saved, and nothing is loaded until a message is sent.
+ */
+function ModelChip({ pid, view, asked }: { pid: string; view: ModelView; asked: string | null }) {
+  const qc = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [saving, setSaving] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const close = (focus = true) => {
+    setOpen(false);
+    if (focus) button.current?.focus();
+  };
+  const ref = useDismiss(open, () => close(false));
+  // Escape (closed by useDismiss) gives the focus back to the chip, for the keyboard.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setTimeout(() => button.current?.focus());
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [open]);
+  // Read only while open (a cached read-only GET through this server: it loads nothing).
+  const models = useQuery({
+    queryKey: ["project-models", pid],
+    queryFn: () => api.projectModels(pid),
+    enabled: open,
+    staleTime: 10000,
+    retry: false,
+  });
+  const groups = models.data ? pickerGroups(models.data, asked) : [];
+  const rows = selectable(groups);
+
+  // Focus the current model's row (else the first) when the list arrives.
+  useEffect(() => {
+    if (!open || !rows.length) return;
+    const el = list.current;
+    if (!el || el.contains(document.activeElement)) return;
+    const at = Math.max(0, rows.findIndex((r) => r.current));
+    el.querySelectorAll<HTMLButtonElement>("[data-model-row]:not([disabled])")[at]?.focus();
+  }, [open, rows.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pick = async (row: PickerRow | null) => {
+    setSaving(row?.id ?? "");
+    setError(null);
+    try {
+      const r = await api.setProjectModel(pid, row?.id ?? null);
+      if (!r.ok) {
+        setError(r.message ?? "Not changed.");
+        return;
+      }
+      setNote(choiceNote(row ?? undefined));
+      close();
+      void qc.invalidateQueries({ queryKey: ["project-models", pid] });
+    } catch (e) {
+      setError((e as { data?: { error?: string; message?: string } }).data?.error ?? (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setSaving(null);
+    }
+  };
+
+  /** Arrow keys walk the rows; Home/End jump; Escape closes (useDismiss), Tab leaves. */
+  const onKey = (e: ReactKeyboardEvent) => {
+    const items = [...(list.current?.querySelectorAll<HTMLButtonElement>("[data-model-row]:not([disabled])") ?? [])];
+    if (!items.length) return;
+    const i = items.indexOf(document.activeElement as HTMLButtonElement);
+    const go = (n: number) => {
+      e.preventDefault();
+      items[(n + items.length) % items.length]?.focus();
+    };
+    if (e.key === "ArrowDown") go(i + 1);
+    else if (e.key === "ArrowUp") go(i < 0 ? items.length - 1 : i - 1);
+    else if (e.key === "Home") go(0);
+    else if (e.key === "End") go(items.length - 1);
+    else if (e.key === "Tab") close(false);
+  };
+
+  const defaultModel = models.data?.chosen ?? null;
+  const onDefault = !asked || !defaultModel || asked.toLowerCase() === defaultModel.toLowerCase();
+  return (
+    <span ref={ref} className="relative flex min-w-0 flex-1">
+      <button
+        ref={button}
+        type="button"
+        className={cn(
+          "flex min-w-0 max-w-full items-center gap-1 rounded-full border border-border bg-background/40 px-1.5 py-0.5 text-foreground/80 hover:border-primary/50 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
+          open && "border-primary/50 bg-accent text-foreground",
+        )}
+        title={open ? undefined : `${view.title}\nClick to change the model.`}
+        aria-label={`Model: ${view.main}. Change model`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => {
+          setNote(null);
+          setOpen((o) => !o);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+        data-testid="status-model"
+      >
+        <Cpu className="size-3 shrink-0" aria-hidden />
+        <span className="truncate font-mono" data-testid="status-model-text">
+          {view.asked && <span className="hidden sm:inline">{view.asked} → </span>}
+          {view.main}
+        </span>
+        <ChevronDown className={cn("size-3 shrink-0 opacity-70 transition-transform", open && "rotate-180")} aria-hidden />
+      </button>
+      {note && !open && (
+        <span className="ml-2 hidden min-w-0 truncate self-center text-[10px] text-warning md:inline" title={note} data-testid="status-model-note">
+          {note}
+        </span>
+      )}
+      {open && (
+        <div
+          ref={list}
+          className="absolute bottom-full left-0 z-50 mb-1 flex max-h-[min(70vh,28rem)] w-[22rem] max-w-[calc(100vw-2rem)] flex-col rounded-md border bg-panel text-xs text-foreground shadow-lg"
+          role="listbox"
+          aria-label="Models"
+          onKeyDown={onKey}
+          data-testid="status-model-menu"
+        >
+          <div className="border-b px-2.5 py-1.5">
+            <div className="font-medium">Model for this conversation</div>
+            <div className="text-[11px] leading-snug text-muted-foreground">
+              {view.title.split("\n").map((l) => (
+                <div key={l}>{l}</div>
+              ))}
+            </div>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto p-1">
+            {models.isLoading && (
+              <div className="flex items-center gap-2 px-2 py-2 text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" /> Asking the router for its models…
+              </div>
+            )}
+            {models.isError && (
+              <div className="px-2 py-2 text-destructive" data-testid="status-model-error">
+                The model list: {(models.error as { data?: { error?: string } }).data?.error ?? (models.error as Error).message}
+              </div>
+            )}
+            {groups.map((g) => (
+              <div key={g.key} role="group" aria-label={g.title || "auto"} data-testid={`status-model-group-${g.key}`}>
+                {g.title && <div className="px-2 pb-0.5 pt-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{g.title}</div>}
+                {g.rows.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    role="option"
+                    aria-selected={r.current}
+                    aria-disabled={r.disabled || undefined}
+                    disabled={r.disabled || saving !== null}
+                    data-model-row
+                    data-state={r.state}
+                    className="flex w-full items-start gap-2 rounded px-2 py-1.5 text-left hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() => (r.current ? close() : void pick(r))}
+                    data-testid={`status-model-row-${r.id}`}
+                  >
+                    <Check className={cn("mt-0.5 size-3.5 shrink-0 text-primary", !r.current && "invisible")} aria-hidden />
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5">
+                        <span className={cn("size-1.5 shrink-0 rounded-full", dot[r.state])} aria-hidden />
+                        <span className="truncate font-mono">{r.id}</span>
+                        {r.isDefault && <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">default</span>}
+                        {saving === r.id && <Loader2 className="size-3 animate-spin" />}
+                      </span>
+                      <span className="block text-[11px] leading-snug text-muted-foreground">{r.detail}</span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+          <div className="space-y-1 border-t px-2.5 py-1.5 text-[11px] leading-snug text-muted-foreground">
+            {!onDefault && defaultModel && (
+              <button
+                type="button"
+                data-model-row
+                className="rounded px-1 text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                disabled={saving !== null}
+                onClick={() => void pick(null)}
+                data-testid="status-model-reset"
+              >
+                Back to the default ({defaultModel})
+              </button>
+            )}
+            <div data-testid="status-model-scope">{scopeNote(defaultModel)}</div>
+            {error && <div className="text-destructive">{error}</div>}
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
+const dot: Record<PickerRow["state"], string> = {
+  auto: "bg-primary",
+  loaded: "bg-success",
+  switching: "bg-warning",
+  load: "bg-muted-foreground/60",
+  fallback: "bg-muted-foreground/60",
+  cloud: "bg-sky-400",
+  unavailable: "bg-destructive/70",
+  unknown: "bg-muted-foreground/40",
+};

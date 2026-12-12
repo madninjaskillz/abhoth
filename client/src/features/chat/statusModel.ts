@@ -86,6 +86,11 @@ const same = (a?: string | null, b?: string | null) => !!a && !!b && a.toLowerCa
 /** A bridge's name in place of a model. */
 const ENGINE_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
 
+/** A bridge engine runs the turns on another CLI with its own model (no model to pick here). */
+export function isBridgeEngine(engine: string | null | undefined): boolean {
+  return !!engine && engine in ENGINE_NAMES;
+}
+
 export interface ModelView {
   /** "qwen3.8-27b", or "auto → qwen3.8-27b" when the router chose. */
   text: string;

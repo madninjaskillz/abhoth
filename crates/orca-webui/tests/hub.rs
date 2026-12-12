@@ -236,3 +236,73 @@ async fn a_closed_connection_is_forgotten_at_once() {
     let again = Ws::connect(port, Some((&id, 0))).await;
     assert!(!again.resumed);
 }
+
+/// The chat's model picker: `POST …/model` changes the model the session asks for from the
+/// next request (not before: nothing is sent when it is chosen), and `null` goes back to the
+/// config's default. It is never saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_picked_in_the_chat_is_asked_for_from_the_next_prompt() {
+    let model = FakeOpenAi::start(vec![Reply::text("one."), Reply::text("two.")]).await;
+    let work = tempfile::tempdir().unwrap();
+    let host = Host::start(native_session(&model.base_url(), work.path(), false)).await;
+    let pid = host.primary();
+    let mut ws = host.connect().await;
+
+    let r = host
+        .api(reqwest::Method::POST, &format!("/api/projects/{pid}/model"))
+        .json(&json!({"model": "model-b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        (body["ok"].as_bool(), body["model"].as_str()),
+        (Some(true), Some("model-b"))
+    );
+    // Choosing sends nothing to the model server.
+    assert!(model.requests().is_empty());
+    let snap = ws.invoke("GetSnapshot", json!([pid])).await.unwrap();
+    assert_eq!(snap["model"], "model-b");
+    assert_eq!(snap["status"]["model"], "model-b");
+
+    ws.invoke("SendPrompt", json!([pid, "hi"])).await.unwrap();
+    ws.events_until(|e| e["type"] == types::TURN_END).await;
+    assert_eq!(model.requests()[0].body["model"], "model-b");
+
+    // Back to the default.
+    let r = host
+        .api(reqwest::Method::POST, &format!("/api/projects/{pid}/model"))
+        .json(&json!({"model": null}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    ws.events_until(|e| e["type"] == types::BUSY && e["data"]["busy"] == false)
+        .await;
+    ws.invoke("SendPrompt", json!([pid, "again"]))
+        .await
+        .unwrap();
+    ws.events_until(|e| e["type"] == types::TURN_END).await;
+    assert_eq!(model.requests().last().unwrap().body["model"], "model-a");
+
+    // A name with control characters is refused; a session that can't switch says why.
+    let r = host
+        .api(reqwest::Method::POST, &format!("/api/projects/{pid}/model"))
+        .json(&json!({"model": "a\nb"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    let fake = Host::start(FakeSession::new(work.path())).await;
+    let r = fake
+        .api(
+            reqwest::Method::POST,
+            &format!("/api/projects/{}/model", fake.primary()),
+        )
+        .json(&json!({"model": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+}

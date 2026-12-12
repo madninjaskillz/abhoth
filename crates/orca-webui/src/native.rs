@@ -549,6 +549,9 @@ struct Shared {
     saved: Mutex<Option<Keep>>,
     /// The status line as last sent (context use, model, mode).
     status: Arc<Mutex<Option<LiveStatus>>>,
+    /// The model picked in the chat for this session (`set_model`, as `/model <name>` in the
+    /// CLI): applied before the next turn, never saved; `None` = the config's default.
+    model_choice: Mutex<Option<String>>,
 }
 
 /// A kept conversation: its file, the restored messages the worker takes before the next
@@ -761,6 +764,7 @@ impl AgentLiveSession {
             agents,
             saved: Mutex::new(None),
             status: Arc::new(Mutex::new(Some(session.live_status()))),
+            model_choice: Mutex::new(None),
         });
         // The bridge CLI's progress.js bars show with the agents.
         let weak = Arc::downgrade(&shared);
@@ -919,11 +923,58 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
             session.set_system_prompt(system);
             prepared = true;
         }
+        apply_model_choice(&mut session, &shared, &rt);
         // The agents were wired with the client and settings the session started with; it may
         // have made a new client above (the router's model, a new key) or taken new settings.
         session.sync_agents();
         rt.block_on(run_one(&mut session, &shared, &text, &source));
     }
+}
+
+/// The model picked in the chat (`set_model`) onto the session, as `/model <name>` does in the
+/// CLI: `lmStudio.models` and the request's model for this session only (config.json keeps the
+/// default). In router mode the router's metadata for that model (its context window, ...) is
+/// read again (a cached read-only GET: nothing is loaded; the next request does that). `None`
+/// after a pick goes back to the session's own settings.
+fn apply_model_choice(session: &mut AgentSession, shared: &Shared, rt: &tokio::runtime::Runtime) {
+    let chosen = shared.model_choice.lock().unwrap().clone();
+    let Some(model) = chosen else {
+        if session.primary_model_override.take().is_some() {
+            session.config = shared.config.lock().unwrap().clone();
+            session.client.settings_mut().default_model =
+                session.config.lm_studio.primary_model().map(str::to_string);
+        }
+        return;
+    };
+    if session.primary_model_override.as_deref() == Some(model.as_str())
+        && session.config.lm_studio.primary_model() == Some(model.as_str())
+    {
+        return;
+    }
+    session.config.lm_studio.models = vec![model.clone()];
+    if !session.config.demo_mode && session.config.lm_studio.is_router() {
+        let mut manager = ConfigManager::new(None);
+        manager.config = session.config.clone();
+        for n in rt.block_on(orca_core::router_mode::apply(
+            &mut manager,
+            &orca_core::router_mode::probe_client(),
+        )) {
+            tracing::info!("{n}");
+        }
+        let project = session.config.project.clone();
+        session.config = manager.config;
+        session.config.project = project;
+    }
+    session.primary_model_override = Some(model.clone());
+    session.client.settings_mut().default_model = Some(model);
+}
+
+/// The model the status line names for `choice` before the next turn runs: the pick, else the
+/// config's default.
+fn chosen_or_default(choice: Option<&str>, config: &OrcaConfig) -> Option<String> {
+    choice
+        .map(str::to_string)
+        .or_else(|| config.lm_studio.primary_model().map(str::to_string))
 }
 
 /// Router mode: the key in config.json when it is not the session's (saved since the session
@@ -1207,8 +1258,9 @@ impl LiveSession for AgentLiveSession {
         };
         let (model, uncensored) = {
             let config = self.shared.config.lock().unwrap();
+            let choice = self.shared.model_choice.lock().unwrap().clone();
             (
-                config.lm_studio.primary_model().map(str::to_string),
+                chosen_or_default(choice.as_deref(), &config),
                 config.agent.uncensored.is_on(),
             )
         };
@@ -1424,6 +1476,32 @@ impl LiveSession for AgentLiveSession {
         c.mode = mode.map(str::to_string);
         c.pending = true;
         engine_result(true, mode.unwrap_or(""), None)
+    }
+
+    async fn set_model(&self, model: Option<&str>) -> LiveEngineResult {
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        let config = self.shared.config.lock().unwrap().clone();
+        if EngineHost::is_bridge(&config) {
+            return engine_result(
+                false,
+                "",
+                Some(
+                    "Turns run on a bridge engine (Claude Code, Codex), which uses its own model.",
+                ),
+            );
+        }
+        *self.shared.model_choice.lock().unwrap() = model.map(str::to_string);
+        // The strip names it now; the next turn's status says what answered.
+        let mut status = self
+            .shared
+            .status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        status.model = chosen_or_default(model, &config);
+        publish_status(&self.shared.bus, &self.shared.status, status);
+        engine_result(true, model.unwrap_or(""), None)
     }
 
     fn reload_tools(&self) {

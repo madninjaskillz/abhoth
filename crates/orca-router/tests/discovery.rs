@@ -479,6 +479,8 @@ async fn cold_catalog_models_use_the_catalog_and_live_ones_their_engine() {
     let m = listing(cfg(&a.url(), &b.url(), &relay.url(), dir.path())).await;
     let d = m.find("dense-stock").unwrap();
     assert_eq!((d.status.as_deref(), d.vision), (Some("cold"), Some(false)));
+    // A cold model names no card (the client's picker says it loads on send).
+    assert!(d.serving.is_empty());
     // A pool route is live while a card is online, and its engine says.
     let q = m.find("qwen3.8-27b").unwrap();
     assert_eq!(q.status.as_deref(), Some("live"));
@@ -488,6 +490,8 @@ async fn cold_catalog_models_use_the_catalog_and_live_ones_their_engine() {
     let m = listing(c).await;
     let d = m.find("dense-stock").unwrap();
     assert_eq!((d.status.as_deref(), d.vision), (Some("live"), Some(true)));
+    // ...and says which card (for a key that can't see the cards table too).
+    assert_eq!(d.serving, vec!["A".to_string()]);
     assert!(relay.seen().is_empty());
 }
 

@@ -194,6 +194,8 @@ export interface RouterModel {
   kind: string;
   status?: string;
   cold?: string;
+  /** The cards serving it now (live local models; routers from 0.16.86). */
+  serving?: string[];
   sampling?: Record<string, number>;
 }
 
@@ -951,6 +953,11 @@ export const api = {
   profileDelete: (profile: string) => request<{ deleted: string }>("POST", "/api/profiles/delete", { profile }),
   setProjectMode: (pid: string, mode: string | null) =>
     request<{ ok: boolean; mode: string | null; message?: string | null }>("POST", `/api/projects/${encodeURIComponent(pid)}/mode`, { mode }),
+  /** The router's models as this project's session sees them (read-only: loads nothing). */
+  projectModels: (pid: string) => request<RouterModelsDoc>("GET", `/api/projects/${encodeURIComponent(pid)}/models`),
+  /** The model this project's session asks for from its next message (null: its default); not saved. */
+  setProjectModel: (pid: string, model: string | null) =>
+    request<{ ok: boolean; model: string | null; message?: string | null }>("POST", `/api/projects/${encodeURIComponent(pid)}/model`, { model }),
   benchQueue: () => request<BenchQueueState>("GET", "/api/bench/queue"),
   benchQueuePlan: () => request<BenchQueuePlan>("GET", "/api/bench/queue/plan"),
   benchQueueAdd: (items: { suite: string; profile?: string | null; cards?: Record<string, CardPick> | null; mode?: string | null; reps?: number }[]) =>
