@@ -1,7 +1,7 @@
 // The chat's status strip: context meter, model and Lead mode (statusModel.ts has no imports).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compactTokens, contextLevel, contextView, modeView, modelView, type StatusLike } from "../src/features/chat/statusModel.ts";
+import { compactTokens, contextLevel, contextView, modeView, modelLock, modelView, type StatusLike } from "../src/features/chat/statusModel.ts";
 
 const base: StatusLike = {
   contextTokens: 41_200,
@@ -74,4 +74,16 @@ test("the Lead's mode: the project's choice, the per-request choice in auto, non
   assert.equal(modeView({ ...base, engine: "codex" }), null);
   assert.equal(modeView(null, "orchestrator")!.text, "orchestrator");
   assert.equal(modeView(null), null);
+});
+
+test("modelLock: local and remote tabs pick; bench runs, bridges and unstarted sessions do not", () => {
+  // A remote tab has no flag of its own here: its picker goes to its server (remote.rs).
+  assert.equal(modelLock({ engine: "native", started: true }), null);
+  assert.equal(modelLock({ engine: null, started: true }), null);
+  assert.match(modelLock({ readOnly: true, engine: "native", started: true }) ?? "", /bench run/);
+  assert.match(modelLock({ engine: "claude", started: true }) ?? "", /bridge engine/);
+  assert.match(modelLock({ engine: "codex", started: true }) ?? "", /bridge engine/);
+  assert.match(modelLock({ engine: null, started: false }) ?? "", /once the session has started/);
+  // A bench run says so even before it has a status.
+  assert.match(modelLock({ readOnly: true, started: false }) ?? "", /bench run/);
 });

@@ -13,7 +13,7 @@ import { api } from "@/lib/api";
 import { helpText, modelArg, parseInput, type ParsedInput } from "./slashCommands";
 import { SlashMenu, useSlashMenu } from "./SlashMenu";
 import { useModelPickerRequest } from "./pickerRequest";
-import { isBridgeEngine } from "./statusModel";
+import { modelLock } from "./statusModel";
 import { AttachmentChips, useAttachments } from "./Attachments";
 import { EngineBanner, EnginePicker, useEngineFlow } from "./EnginePicker";
 import { ProfilePicker } from "@/features/profiles/Profiles";
@@ -457,7 +457,7 @@ function Composer() {
   const busy = useSession((s) => s.busy);
   const queued = useSession((s) => s.queued);
   const connection = useConnection((s) => s.connection);
-  const { id: pid, remote } = useProject();
+  const { id: pid, readOnly } = useProject();
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
   // A slash command running on the server (/compact takes a model call): what it is doing.
@@ -506,9 +506,10 @@ function Composer() {
         addLocalNotice(pid, "info", helpText());
         return done();
       case "model": {
-        // The chip (StatusStrip) is there for a local tab on the native engine.
-        if (!status || remote || isBridgeEngine(status.engine)) {
-          setError(remote ? "This tab's model is chosen on its own server." : status ? "Turns run on a bridge engine, which uses its own model." : "The model can be changed once the session has started.");
+        // As the chip (StatusStrip): local and remote tabs alike (a remote tab's goes to its server).
+        const lock = modelLock({ readOnly, engine: status?.engine, started: !!status });
+        if (lock) {
+          setError(lock);
           return;
         }
         if (!c.args) {

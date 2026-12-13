@@ -1101,6 +1101,20 @@ mod tests {
     }
 
     #[test]
+    fn the_model_picker_goes_to_the_hub() {
+        // A remote tab's model list and choice (the chat's picker, `/model`) are passed on to
+        // the hub, where whoever may send the session prompts (its owner, an admin) may use them.
+        let id = local_id("http://hub:8093", "abc123def456");
+        for rest in ["models", "model"] {
+            let path = format!("/api/projects/{id}/{rest}");
+            assert!(crate::login::project_of(&path).is_some_and(is_remote_id));
+            let hub_path = format!("/api/projects/abc123def456/{rest}");
+            assert!(!crate::login::admin_only(&hub_path, &Method::GET));
+            assert!(!crate::login::admin_only(&hub_path, &Method::POST));
+        }
+    }
+
+    #[test]
     fn hub_ids_are_checked() {
         assert!(id_ok("abc123def456"));
         assert!(id_ok("bench-0123456789"));

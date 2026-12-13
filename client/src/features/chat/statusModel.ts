@@ -91,6 +91,19 @@ export function isBridgeEngine(engine: string | null | undefined): boolean {
   return !!engine && engine in ENGINE_NAMES;
 }
 
+/**
+ * Why this tab's model cannot be picked, or null when it can. A remote tab (a shared session on
+ * another server) can: its picker goes through this server to that server's `…/models` and
+ * `…/model` (remote.rs), which apply their own rule: whoever may send that session prompts may
+ * change its model. A bench run is only watched; a bridge engine uses its own model.
+ */
+export function modelLock(p: { readOnly?: boolean; engine?: string | null; started: boolean }): string | null {
+  if (p.readOnly) return "A bench run: it can be watched, not driven, so its model is fixed.";
+  if (isBridgeEngine(p.engine)) return "Turns run on a bridge engine, which uses its own model.";
+  if (!p.started) return "The model can be changed once the session has started.";
+  return null;
+}
+
 export interface ModelView {
   /** "qwen3.8-27b", or "auto → qwen3.8-27b" when the router chose. */
   text: string;

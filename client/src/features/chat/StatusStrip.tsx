@@ -8,7 +8,7 @@ import { api } from "@/lib/api";
 import { useProject, useSession } from "@/store/session";
 import { cn } from "@/lib/utils";
 import { MODE_HELP, useProfiles } from "@/features/profiles/Profiles";
-import { contextView, isBridgeEngine, modeView, modelView, type Level, type ModelView } from "./statusModel";
+import { contextView, modeView, modelLock, modelView, type Level, type ModelView } from "./statusModel";
 import { choiceNote, pickerGroups, scopeNote, selectable, type PickerRow } from "./modelPicker";
 import { useModelPickerRequest } from "./pickerRequest";
 
@@ -16,7 +16,7 @@ const barColour: Record<Level, string> = { ok: "bg-success", warn: "bg-warning",
 const textColour: Record<Level, string> = { ok: "", warn: "text-warning", full: "text-destructive" };
 
 export function StatusStrip() {
-  const { id: pid, remote } = useProject();
+  const { id: pid, remote, readOnly } = useProject();
   const status = useSession((s) => s.status);
   const busy = useSession((s) => s.busy);
   // The project's chosen profile and mode (local tabs: a remote tab's live on its server).
@@ -36,6 +36,8 @@ export function StatusStrip() {
   const primary = info.data?.primary === pid;
   const canSwitch = !remote && !!d?.available && !!d.profiles && !primary && !prof?.bridge;
   const why = busy ? "Change this when the current turn has finished" : undefined;
+  // The model picker: local and remote tabs alike (a remote tab's goes to its own server).
+  const lock = modelLock({ readOnly, engine: status?.engine, started: true });
 
   return (
     <div className="mb-1.5 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground" data-testid="status-strip">
@@ -51,8 +53,8 @@ export function StatusStrip() {
           disabledWhy={why}
         />
       )}
-      {model && !remote && !isBridgeEngine(status?.engine) && <ModelChip pid={pid} view={model} asked={status?.model ?? null} />}
-      {model && (remote || isBridgeEngine(status?.engine)) && (
+      {model && !lock && <ModelChip pid={pid} view={model} asked={status?.model ?? null} host={remote ?? null} />}
+      {model && lock && (
         <Pop
           testId="status-model"
           className="min-w-0 flex-1"
@@ -65,11 +67,14 @@ export function StatusStrip() {
               </span>
             </>
           }
-          title={model.title}
+          title={`${model.title}\n${lock}`}
         >
           {model.title.split("\n").map((l) => (
             <div key={l}>{l}</div>
           ))}
+          <div className="mt-1 text-muted-foreground" data-testid="status-model-lock">
+            {lock}
+          </div>
         </Pop>
       )}
       {!model && <span className="flex-1" />}
@@ -243,7 +248,7 @@ function ModeChip({
  * by what choosing one does. Choosing asks for it from the next message (POST …/model, as
  * `/model <name>` in the CLI); it is not saved, and nothing is loaded until a message is sent.
  */
-function ModelChip({ pid, view, asked }: { pid: string; view: ModelView; asked: string | null }) {
+function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; asked: string | null; host: string | null }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
@@ -336,7 +341,7 @@ function ModelChip({ pid, view, asked }: { pid: string; view: ModelView; asked: 
           "flex min-w-0 max-w-full items-center gap-1 rounded-full border border-border bg-background/40 px-1.5 py-0.5 text-foreground/80 hover:border-primary/50 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
           open && "border-primary/50 bg-accent text-foreground",
         )}
-        title={open ? undefined : `${view.title}\nClick to change the model.`}
+        title={open ? undefined : `${view.title}\n${host ? `Click to change the model (on ${host}).` : "Click to change the model."}`}
         aria-label={`Model: ${view.main}. Change model`}
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -374,7 +379,7 @@ function ModelChip({ pid, view, asked }: { pid: string; view: ModelView; asked: 
           data-testid="status-model-menu"
         >
           <div className="border-b px-2.5 py-1.5">
-            <div className="font-medium">Model for this conversation</div>
+            <div className="font-medium">Model for this conversation{host && <span className="font-normal text-muted-foreground"> on {host}</span>}</div>
             <div className="text-[11px] leading-snug text-muted-foreground">
               {view.title.split("\n").map((l) => (
                 <div key={l}>{l}</div>

@@ -321,11 +321,15 @@ async fn project_model(
         return bad(StatusCode::BAD_REQUEST, "Not a model name.");
     }
     let result = rt.session.set_model(model).await;
-    let caller = Caller {
-        ip: Some(addr.ip().to_string()),
-        user: principal.as_ref().map(|p| p.username.clone()),
-        admin: principal.as_ref().is_some_and(|p| p.admin),
-        ..Default::default()
+    // Who changed it: the signed-in user (a shared session's owner, from a browser or from a
+    // desktop's remote tab with its key), with their id and session where there is one.
+    let ip = Some(addr.ip().to_string());
+    let caller = match principal.as_ref() {
+        Some(p) => p.caller(ip),
+        None => Caller {
+            ip,
+            ..Default::default()
+        },
     };
     state.audit.write(
         Some(&caller),
