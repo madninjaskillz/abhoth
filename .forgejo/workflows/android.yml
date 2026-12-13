@@ -103,7 +103,13 @@ jobs:
           gs=android/google-services.placeholder.json
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             gs="$RUNNER_TEMP/google-services.json"
-            printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > "$gs"
+            # The secret may hold the file itself or its base64.
+            case "$GOOGLE_SERVICES_JSON" in
+              *'{'*) printf '%s' "$GOOGLE_SERVICES_JSON" > "$gs" ;;
+              *) printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > "$gs" ;;
+            esac
+            python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$gs" \
+              || { echo "::error::GOOGLE_SERVICES_JSON is neither google-services.json nor its base64"; exit 1; }
             echo "Firebase: the project's google-services.json"
           else
             echo "Firebase: placeholder (no GOOGLE_SERVICES_JSON secret; notifications stay off)"
