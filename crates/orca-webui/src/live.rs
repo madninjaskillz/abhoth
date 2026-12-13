@@ -93,6 +93,38 @@ impl SettingChange {
     }
 }
 
+/// The slash commands a chat runs on the server (`RunCommand`), not sent to the model.
+pub const SERVER_COMMANDS: [&str; 2] = ["clear", "compact"];
+
+/// What a slash command did (`RunCommand`). Its notices also go out as `notice` events, so
+/// every client watching the session sees them; `message` is the refusal when `ok` is false.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveCommandResult {
+    pub ok: bool,
+    pub message: Option<String>,
+    /// `/clear`: the id the new conversation is saved as (the old one stays on disk).
+    pub session_id: Option<String>,
+}
+
+impl LiveCommandResult {
+    pub fn done(session_id: Option<String>) -> Self {
+        Self {
+            ok: true,
+            message: None,
+            session_id,
+        }
+    }
+
+    pub fn refused(message: &str) -> Self {
+        Self {
+            ok: false,
+            message: Some(message.into()),
+            session_id: None,
+        }
+    }
+}
+
 pub fn engine_result(ok: bool, engine: &str, message: Option<&str>) -> LiveEngineResult {
     LiveEngineResult {
         ok,
@@ -137,6 +169,12 @@ pub trait LiveSession: Send + Sync {
 
     /// Cancel the running generation. False when nothing was running.
     async fn cancel(&self) -> bool;
+
+    /// A chat slash command ([`SERVER_COMMANDS`]: `clear`, `compact`), run between turns
+    /// and never sent to the model. `args`: the rest of the line (compaction instructions).
+    async fn run_command(&self, _name: &str, _args: &str) -> LiveCommandResult {
+        LiveCommandResult::refused("This session can't run chat commands.")
+    }
 
     /// Answer a pending permission request ("yes", "all" or "no").
     async fn resolve_permission(&self, id: &str, decision: &str) -> bool;

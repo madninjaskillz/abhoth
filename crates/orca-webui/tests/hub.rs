@@ -352,3 +352,127 @@ async fn the_routers_context_window_is_taken_once_the_router_answers() {
         .collect();
     assert!(windows.iter().all(|w| *w == 65_536), "{windows:?}");
 }
+
+/// The chat's slash commands run on the server and never reach the model: `/compact` on a
+/// short chat says there is nothing to do, `/compact <instructions>` summarises with them,
+/// and `/clear` empties the conversation (the next prompt goes without the old one).
+#[tokio::test(flavor = "multi_thread")]
+async fn slash_commands_run_on_the_server_and_never_reach_the_model() {
+    let model = FakeOpenAi::start(vec![
+        Reply::text("Noted: PELICAN."),
+        Reply::text("Noted: HERON."),
+        Reply::text("Summary: the words were PELICAN and HERON."),
+        Reply::text("Summary: the last turn asked for HERON."),
+        Reply::text("A fresh start."),
+    ])
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let session = native_session_with(&model.base_url(), work.path(), false, |c| {
+        c.context.keep_recent_tokens = 1;
+        c.context.keep_first_tokens = 0;
+    });
+    let host = Host::start(session).await;
+    let pid = host.primary();
+    let mut ws = host.connect().await;
+    ws.invoke("GetSnapshot", json!([pid])).await.unwrap();
+
+    // Nothing to compact yet: a notice, no request.
+    let r = ws
+        .invoke("RunCommand", json!([pid, "compact", ""]))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let events = ws.events_until(|e| e["type"] == types::NOTICE).await;
+    assert_eq!(
+        events.last().unwrap()["data"]["text"],
+        "Not enough messages to compact."
+    );
+    assert_eq!(events.last().unwrap()["data"]["level"], "info");
+    assert!(model.requests().is_empty());
+
+    for word in ["PELICAN", "HERON"] {
+        ws.invoke("SendPrompt", json!([pid, format!("Remember {word}.")]))
+            .await
+            .unwrap();
+        ws.events_until(|e| e["type"] == types::TURN_END).await;
+        ws.events_until(|e| e["type"] == types::BUSY && e["data"]["busy"] == false)
+            .await;
+    }
+
+    // Compact with instructions: one summary request carrying them and a "Compacted" notice.
+    let before = model.requests().len();
+    let r = ws
+        .invoke("RunCommand", json!([pid, "compact", "keep the bird names"]))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    let events = ws.events_until(|e| e["type"] == types::NOTICE).await;
+    let notice = events
+        .iter()
+        .find(|e| e["type"] == types::NOTICE)
+        .expect("a compaction notice");
+    assert!(
+        notice["data"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Compacted"),
+        "{notice}"
+    );
+    // The summary (history, then the split turn's prefix) is asked with the instructions.
+    let summaries = &model.requests()[before..];
+    assert!(!summaries.is_empty());
+    assert!(
+        summaries
+            .iter()
+            .any(|q| q.body.to_string().contains("keep the bird names"))
+    );
+
+    // Unknown names are refused.
+    let r = ws
+        .invoke("RunCommand", json!([pid, "frobnicate", ""]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (r["ok"].as_bool(), r["message"].as_str()),
+        (Some(false), Some("Unknown command /frobnicate."))
+    );
+
+    // Clear: an event, an empty snapshot, and the next prompt goes without the old turns.
+    let r = ws
+        .invoke("RunCommand", json!([pid, "clear", ""]))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    ws.events_until(|e| e["type"] == types::CLEARED).await;
+    let before = model.requests().len();
+    let snap = ws.invoke("GetSnapshot", json!([pid])).await.unwrap();
+    assert!(snap["history"].as_array().unwrap().is_empty(), "{snap}");
+    ws.invoke("SendPrompt", json!([pid, "Hello again."]))
+        .await
+        .unwrap();
+    ws.events_until(|e| e["type"] == types::TURN_END).await;
+    let last = model.requests().last().unwrap().body.clone();
+    let sent: Vec<&str> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(sent, vec!["Hello again."]);
+    assert_eq!(model.requests().len(), before + 1, "/clear sent nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_commands_says_so() {
+    let work = tempfile::tempdir().unwrap();
+    let host = Host::start(FakeSession::new(work.path())).await;
+    let pid = host.primary();
+    let mut ws = host.connect().await;
+    let r = ws
+        .invoke("RunCommand", json!([pid, "clear", ""]))
+        .await
+        .unwrap();
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["message"], "This session can't run chat commands.");
+}

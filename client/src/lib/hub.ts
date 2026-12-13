@@ -176,6 +176,23 @@ export async function sendPromptWithAttachments(pid: string, text: string, attac
   return (await connection.invoke<string | null>("SendPromptWithAttachments", pid, text, attachments)) ?? null;
 }
 
+/** What a chat command did on the server (hub `RunCommand`). */
+export interface CommandResult {
+  ok: boolean;
+  message?: string | null;
+  sessionId?: string | null;
+}
+
+/** Run a chat slash command on the server (/clear, /compact): never sent to the model. */
+export async function runCommand(pid: string, name: string, args: string): Promise<CommandResult> {
+  if (!connection) return { ok: false, message: "Not connected." };
+  try {
+    return await connection.invoke<CommandResult>("RunCommand", pid, name, args);
+  } catch (e) {
+    return { ok: false, message: hubMessage(e) };
+  }
+}
+
 export async function cancelTurn(pid: string): Promise<boolean> {
   if (!connection) return false;
   return connection.invoke<boolean>("Cancel", pid);

@@ -58,6 +58,9 @@ pub mod types {
     /// key, or null between steps), `label` (the words to show) and the phase's fields. Sent
     /// when it changes; the client times it from the event's `at`.
     pub const PHASE: &str = "phase";
+    /// `/clear` in the chat: the conversation starts over (`sessionId`: the id it is saved as
+    /// now). Clients empty the transcript.
+    pub const CLEARED: &str = "cleared";
 }
 
 /// Why a turn ended, beyond its `outcome` ("done", "error", "cancelled"): the `reason` of a

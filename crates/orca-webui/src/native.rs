@@ -31,8 +31,8 @@ use serde_json::json;
 
 use crate::bridge::{EngineView, LiveBridgeView, SharedEngineView, auth_of, decorate_agents};
 use crate::live::{
-    AgentHost, LiveAgentMessageResult, LiveAgentTranscript, LiveSession, SavedSession,
-    SettingChange, engine_result,
+    AgentHost, LiveAgentMessageResult, LiveAgentTranscript, LiveCommandResult, LiveSession,
+    SERVER_COMMANDS, SavedSession, SettingChange, engine_result,
 };
 use crate::util::{group_thousands, utf16_len};
 
@@ -487,8 +487,21 @@ impl AgentObserver for LiveObserver {
     }
 }
 
+/// What the worker runs next, in arrival order.
+enum Work {
+    /// A prompt: its text and where it came from.
+    Prompt(String, String),
+    /// A chat slash command (`/clear`, `/compact`), run between turns; the result goes back
+    /// to the caller.
+    Command {
+        name: String,
+        args: String,
+        reply: tokio::sync::oneshot::Sender<LiveCommandResult>,
+    },
+}
+
 struct Queue {
-    items: Mutex<(VecDeque<(String, String)>, bool)>,
+    items: Mutex<(VecDeque<Work>, bool)>,
     ready: Condvar,
 }
 
@@ -497,8 +510,8 @@ impl Queue {
         self.items.lock().unwrap().0.len()
     }
 
-    /// The next prompt; `None` once closed.
-    fn wait(&self) -> Option<(String, String)> {
+    /// The next prompt or command; `None` once closed.
+    fn wait(&self) -> Option<Work> {
         let mut g = self.items.lock().unwrap();
         loop {
             if g.1 {
@@ -822,7 +835,7 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
     // Router mode: the router's metadata for the model, once the router answers.
     rt.spawn(refresh_router_metadata(shared.clone()));
     let mut prepared = false;
-    while let Some((text, source)) = shared.queue.wait() {
+    while let Some(work) = shared.queue.wait() {
         // A restored conversation (restore tabs on launch) becomes the model's context.
         let restored = shared
             .saved
@@ -834,6 +847,14 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
             session.messages = messages;
             prepared = false;
         }
+        // /clear needs no model: the rest of the preparation waits for the next turn.
+        let work = match work {
+            Work::Command { name, reply, .. } if name == "clear" => {
+                let _ = reply.send(rt.block_on(clear_conversation(&mut session, &shared)));
+                continue;
+            }
+            other => other,
+        };
         let choice = {
             let mut c = shared.choice.lock().unwrap();
             let pending = std::mem::take(&mut c.pending);
@@ -917,8 +938,87 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
         // The agents were wired with the client and settings the session started with; it may
         // have made a new client above (the router's model, a new key) or taken new settings.
         session.sync_agents();
-        rt.block_on(run_one(&mut session, &shared, &text, &source));
+        match work {
+            Work::Prompt(text, source) => {
+                rt.block_on(run_one(&mut session, &shared, &text, &source));
+            }
+            Work::Command { args, reply, .. } => {
+                let _ = reply.send(rt.block_on(compact_conversation(&mut session, &shared, &args)));
+                shared.publish_busy();
+            }
+        }
     }
+}
+
+/// `/clear`: a new conversation in this tab, as the CLI's `/clear` (history, the bridge's CLI
+/// session and the system prompt start over). The old conversation stays saved under its id;
+/// the tab saves to a new one from now on (returned, so the hub links the tab to it).
+async fn clear_conversation(session: &mut AgentSession, shared: &Shared) -> LiveCommandResult {
+    session.messages.clear();
+    session.context_usage = Default::default();
+    session.last_prompt_tokens = None;
+    session.compactions = 0;
+    session.last_compaction = None;
+    session.compaction_notices.clear();
+    let system = session.default_system_prompt();
+    session.set_system_prompt(system);
+    shared.engines.lock().await.reset().await;
+    *shared.engine_ref.lock().unwrap() = EngineRef::default();
+    *shared.history.lock().unwrap() = session.messages.clone();
+    let id = shared.saved.lock().unwrap().as_mut().map(|k| {
+        k.id = orca_core::session::new_session_id();
+        k.pending = None;
+        k.notice = None;
+        k.id.clone()
+    });
+    shared
+        .bus
+        .publish(types::CLEARED, json!({ "sessionId": id }));
+    publish_status(&shared.bus, &shared.status, session.live_status());
+    LiveCommandResult::done(id)
+}
+
+/// A compaction notice's level, as the CLI colours them (`compaction_notice_markup`).
+fn compaction_notice_level(notice: &str) -> &'static str {
+    if notice.starts_with("Compacted") || notice.starts_with("Not enough") {
+        "info"
+    } else if notice.starts_with("Failed") {
+        "error"
+    } else {
+        "warning"
+    }
+}
+
+/// `/compact [instructions]`: summarise now with the CLI's and auto-compaction's compactor
+/// ([`AgentSession::compact_now`]); its notices go to the chat and the context meter follows.
+async fn compact_conversation(
+    session: &mut AgentSession,
+    shared: &Shared,
+    args: &str,
+) -> LiveCommandResult {
+    let bus = &shared.bus;
+    if session.active_model().is_none() {
+        bus.publish(
+            types::NOTICE,
+            json!({"level": "error", "text": NO_MODEL_NOTICE}),
+        );
+        return LiveCommandResult::refused(NO_MODEL_NOTICE);
+    }
+    let extra = Some(args.trim()).filter(|a| !a.is_empty());
+    let mut report = session.compact_now(extra).await;
+    if report.notices.is_empty() {
+        report.notices.push("Nothing to compact.".into());
+    }
+    for n in &report.notices {
+        bus.publish(
+            types::NOTICE,
+            json!({"level": compaction_notice_level(n), "text": n}),
+        );
+    }
+    *shared.history.lock().unwrap() = session.messages.clone();
+    save_conversation(session, shared);
+    publish_status(bus, &shared.status, session.live_status());
+    LiveCommandResult::done(None)
 }
 
 /// Router paths over the session's config that config.json must not get when its settings are
@@ -1379,7 +1479,7 @@ impl LiveSession for AgentLiveSession {
             if g.1 {
                 return Some("This session has stopped.".into());
             }
-            g.0.push_back((text.trim().to_string(), source.to_string()));
+            g.0.push_back(Work::Prompt(text.trim().to_string(), source.to_string()));
         }
         self.shared.queue.ready.notify_one();
         self.shared.publish_busy();
@@ -1410,6 +1510,41 @@ impl LiveSession for AgentLiveSession {
 
     async fn resolve_permission(&self, id: &str, decision: &str) -> bool {
         self.shared.permissions.resolve(id, decision)
+    }
+
+    async fn run_command(&self, name: &str, args: &str) -> LiveCommandResult {
+        let name = name.trim().trim_start_matches('/').to_lowercase();
+        if !SERVER_COMMANDS.contains(&name.as_str()) {
+            return LiveCommandResult::refused(&format!("Unknown command /{name}."));
+        }
+        if crate::drain::is_draining() {
+            return LiveCommandResult::refused(crate::drain::REFUSED);
+        }
+        if name == "compact" && EngineHost::is_bridge(&self.shared.config.lock().unwrap()) {
+            return LiveCommandResult::refused(
+                "Turns run on a bridge engine (Claude Code, Codex), which keeps its own context: /compact works on the native engine.",
+            );
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut g = self.shared.queue.items.lock().unwrap();
+            if g.1 {
+                return LiveCommandResult::refused("This session has stopped.");
+            }
+            if self.shared.bus.in_turn() || !g.0.is_empty() {
+                return LiveCommandResult::refused(&format!(
+                    "A turn is running: /{name} when it has finished (or stop it first)."
+                ));
+            }
+            g.0.push_back(Work::Command {
+                name,
+                args: args.to_string(),
+                reply: tx,
+            });
+        }
+        self.shared.queue.ready.notify_one();
+        rx.await
+            .unwrap_or_else(|_| LiveCommandResult::refused("This session has stopped."))
     }
 
     async fn set_engine(&self, engine: &str) -> LiveEngineResult {

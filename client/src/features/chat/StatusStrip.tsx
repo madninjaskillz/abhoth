@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 import { MODE_HELP, useProfiles } from "@/features/profiles/Profiles";
 import { contextView, isBridgeEngine, modeView, modelView, type Level, type ModelView } from "./statusModel";
 import { choiceNote, pickerGroups, scopeNote, selectable, type PickerRow } from "./modelPicker";
+import { useModelPickerRequest } from "./pickerRequest";
 
 const barColour: Record<Level, string> = { ok: "bg-success", warn: "bg-warning", full: "bg-destructive" };
 const textColour: Record<Level, string> = { ok: "", warn: "text-warning", full: "text-destructive" };
@@ -255,6 +256,13 @@ function ModelChip({ pid, view, asked }: { pid: string; view: ModelView; asked: 
     if (focus) button.current?.focus();
   };
   const ref = useDismiss(open, () => close(false));
+  // `/model` typed in the chat opens the list (its rows take the focus when they arrive).
+  const requested = useModelPickerRequest((s) => s.asked[pid] ?? 0);
+  useEffect(() => {
+    if (!requested) return;
+    setNote(null);
+    setOpen(true);
+  }, [requested]);
   // Escape (closed by useDismiss) gives the focus back to the chip, for the keyboard.
   useEffect(() => {
     if (!open) return;

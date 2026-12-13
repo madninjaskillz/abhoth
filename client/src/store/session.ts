@@ -379,6 +379,19 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
       return { engine: d.engine ?? "native", engineAuth: null };
     case "uncensored":
       return { uncensored: !!d.on };
+    case "cleared": {
+      // /clear: a new conversation (the old one stays saved under its id).
+      const was = state.sessionId;
+      const text = was
+        ? `New conversation. The previous one is still saved (session ${was}).`
+        : "New conversation.";
+      return {
+        items: [{ kind: "notice", key: nextKey++, level: "info", text }],
+        sessionId: d.sessionId ?? null,
+        tally: emptyTally,
+        phase: null,
+      };
+    }
     case "engineAuth":
       return { engineAuth: { engine: d.engine, message: d.message ?? "", loginCommand: d.loginCommand ?? "" } };
     default:
@@ -484,6 +497,11 @@ export function sessionStore(projectId: string): StoreApi<SessionState> {
     stores.set(projectId, s);
   }
   return s;
+}
+
+/** A notice shown in this browser only (a chat command's answer, such as /help). */
+export function addLocalNotice(projectId: string, level: "info" | "warning" | "error", text: string) {
+  sessionStore(projectId).setState((s) => ({ items: [...closeStreaming(s.items), { kind: "notice", key: nextKey++, level, text }] }));
 }
 
 export function existingSessionStore(projectId: string): StoreApi<SessionState> | undefined {

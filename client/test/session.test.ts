@@ -74,3 +74,22 @@ test("a retract stops at text from before the broken stream", () => {
   const last = s.getState().items.at(-1);
   assert.equal(last?.kind === "assistant" ? last.text : "", "Earlier.");
 });
+
+test("/clear's event empties the chat and says where the old conversation is", async () => {
+  const { addLocalNotice } = await import("../src/store/session.ts");
+  const s = sessionStore("clear-events");
+  s.getState().loadSnapshot(
+    snapshot({ sessionId: "old00001", history: [{ kind: "user", text: "hi" }, { kind: "assistant", text: "hello" }] } as Partial<LiveSnapshot>),
+  );
+  assert.equal(s.getState().items.length, 2);
+  s.getState().applyEvents([{ seq: 11, type: "cleared", at: "", data: { sessionId: "new00002" } }]);
+  const items = s.getState().items;
+  assert.equal(items.length, 1);
+  assert.equal(items[0].kind, "notice");
+  assert.match((items[0] as { text: string }).text, /old00001/);
+  assert.equal(s.getState().sessionId, "new00002");
+  // A command's answer here (/help) is a local notice.
+  addLocalNotice("clear-events", "info", "Chat commands");
+  assert.equal(s.getState().items.length, 2);
+  assert.equal((s.getState().items[1] as { text: string }).text, "Chat commands");
+});

@@ -193,3 +193,48 @@ async fn nothing_is_saved_with_auto_save_off_or_without_a_keep() {
     assert!(!sessions.join("tab00002.json").exists());
     live.shutdown().await;
 }
+
+/// `/clear` in a kept tab: the old conversation stays saved under its id, the tab saves to a
+/// new one from now on, and the snapshot is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_keeps_the_old_conversation_and_saves_the_new_one_apart() {
+    let work = tempfile::tempdir().unwrap();
+    let sessions = work.path().join("sessions");
+    let server =
+        FakeOpenAi::start(vec![Reply::text("Noted: PELICAN."), Reply::text("Hello.")]).await;
+    let bus = Arc::new(LiveEventBus::new());
+    let live = AgentLiveSession::start(
+        session(config(&server.base_url()), work.path()),
+        bus.clone(),
+        "worker",
+    );
+    live.keep_saved(SavedSession {
+        dir: sessions.clone(),
+        id: "tab00001".into(),
+        restored: None,
+        notice: None,
+        warn: false,
+    });
+    turn(&live, &bus, "Remember the word PELICAN.").await;
+
+    let r = live.run_command("clear", "").await;
+    assert!(r.ok, "{r:?}");
+    let new_id = r.session_id.expect("a new id");
+    assert_ne!(new_id, "tab00001");
+    let snap = live.get_snapshot().await.unwrap();
+    assert_eq!(snap.session_id.as_deref(), Some(new_id.as_str()));
+    assert!(snap.history.is_empty());
+
+    turn(&live, &bus, "Hi.").await;
+    live.shutdown().await;
+    let store = SessionManager::with_dir(&sessions);
+    let old = store.load("tab00001").unwrap().expect("the old one stays");
+    assert_eq!(old.messages.len(), 2);
+    let new = store.load(&new_id).unwrap().expect("the new one is saved");
+    assert_eq!(new.messages.len(), 2);
+    assert!(
+        texts(&server.requests()[1].body)
+            .iter()
+            .all(|(_, t)| !t.contains("PELICAN"))
+    );
+}

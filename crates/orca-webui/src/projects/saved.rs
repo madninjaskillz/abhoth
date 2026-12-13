@@ -121,6 +121,14 @@ impl SessionKeeper {
         session.keep_saved(self.plan(project_id, primary));
     }
 
+    /// `/clear` started a new conversation in the tab, saved as `id`: the next launch resumes
+    /// that one (the old one's file stays in the sessions folder).
+    pub fn relink(&self, project_id: &str, id: &str) {
+        if is_session_id(id) {
+            self.links.set(project_id, id);
+        }
+    }
+
     /// A closed tab: its link goes (the session file stays; `abhoth sessions` lists it).
     pub fn forget(&self, project_id: &str) {
         self.links.remove(project_id);
@@ -167,6 +175,29 @@ mod tests {
         assert_eq!(data.messages.len(), 2);
         assert!(!next.warn);
         assert!(next.notice.unwrap().contains("hello there"));
+    }
+
+    /// `/clear`: the tab now resumes the new conversation; the old file is left alone.
+    #[test]
+    fn a_cleared_tab_resumes_its_new_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = keeper(dir.path(), true, None).plan("p1", false);
+        save(dir.path(), &first.id, "before the clear");
+        let next = new_session_id();
+        keeper(dir.path(), true, None).relink("p1", &next);
+        save(dir.path(), &next, "after the clear");
+        let resumed = keeper(dir.path(), true, None).plan("p1", false);
+        assert_eq!(resumed.id, next);
+        assert!(resumed.notice.unwrap().contains("after the clear"));
+        assert!(
+            SessionManager::with_dir(dir.path().join("sessions"))
+                .load(&first.id)
+                .unwrap()
+                .is_some()
+        );
+        // Not an id: ignored.
+        keeper(dir.path(), true, None).relink("p1", "../x");
+        assert_eq!(keeper(dir.path(), true, None).linked("p1"), Some(next));
     }
 
     #[test]

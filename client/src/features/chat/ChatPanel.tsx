@@ -7,8 +7,13 @@ import remarkGfm from "remark-gfm";
 import {
   AlertTriangle, Brain, Check, ChevronRight, CircleStop, Cloud, Info, Loader2, SendHorizontal, ShieldQuestion, TerminalSquare, Wrench, X,
 } from "lucide-react";
-import { useConnection, useProject, useRemoteLinks, useSession, type ChatItem } from "@/store/session";
-import { cancelTurn, resolvePermission, sendPrompt, sendPromptWithAttachments } from "@/lib/hub";
+import { addLocalNotice, useConnection, useProject, useRemoteLinks, useSession, type ChatItem } from "@/store/session";
+import { cancelTurn, resolvePermission, runCommand, sendPrompt, sendPromptWithAttachments } from "@/lib/hub";
+import { api } from "@/lib/api";
+import { helpText, modelArg, parseInput, type ParsedInput } from "./slashCommands";
+import { SlashMenu, useSlashMenu } from "./SlashMenu";
+import { useModelPickerRequest } from "./pickerRequest";
+import { isBridgeEngine } from "./statusModel";
 import { AttachmentChips, useAttachments } from "./Attachments";
 import { EngineBanner, EnginePicker, useEngineFlow } from "./EnginePicker";
 import { ProfilePicker } from "@/features/profiles/Profiles";
@@ -452,9 +457,14 @@ function Composer() {
   const busy = useSession((s) => s.busy);
   const queued = useSession((s) => s.queued);
   const connection = useConnection((s) => s.connection);
-  const { id: pid } = useProject();
+  const { id: pid, remote } = useProject();
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // A slash command running on the server (/compact takes a model call): what it is doing.
+  const [running, setRunning] = useState<string | null>(null);
+  const menu = useSlashMenu(text, setText);
+  const status = useSession((s) => s.status);
+  const openModelPicker = useModelPickerRequest((s) => s.open);
   const [dragging, setDragging] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
   const attachments = useAttachments(pid);
@@ -488,10 +498,57 @@ function Composer() {
     return () => ro.disconnect();
   }, [text, narrow, busy]);
 
+  /** A slash command: run here or on the server, never sent to the model. */
+  const command = async (c: Extract<ParsedInput, { kind: "command" }>) => {
+    const done = () => setText("");
+    switch (c.command.name) {
+      case "help":
+        addLocalNotice(pid, "info", helpText());
+        return done();
+      case "model": {
+        // The chip (StatusStrip) is there for a local tab on the native engine.
+        if (!status || remote || isBridgeEngine(status.engine)) {
+          setError(remote ? "This tab's model is chosen on its own server." : status ? "Turns run on a bridge engine, which uses its own model." : "The model can be changed once the session has started.");
+          return;
+        }
+        if (!c.args) {
+          openModelPicker(pid);
+          return done();
+        }
+        const model = modelArg(c.args);
+        const r = await api.setProjectModel(pid, model);
+        if (!r.ok) return setError(r.message ?? "The model was not changed.");
+        addLocalNotice(pid, "info", model ? `Model for this conversation: ${model}, from your next message.` : "Back to the default model, from your next message.");
+        return done();
+      }
+      default: {
+        setRunning(c.command.name === "compact" ? "Compacting the conversation…" : "Starting a new conversation…");
+        try {
+          const r = await runCommand(pid, c.command.name, c.args);
+          if (!r.ok) return setError(r.message ?? `/${c.command.name} failed.`);
+          done();
+        } finally {
+          setRunning(null);
+        }
+      }
+    }
+  };
+
   const submit = async () => {
-    const t = text.trim();
-    if ((!t && !attachments.ready.length) || connection !== "connected" || attachments.pending) return;
+    const raw = text.trim();
+    if ((!raw && !attachments.ready.length) || connection !== "connected" || attachments.pending || running) return;
     setError(null);
+    const parsed = parseInput(raw);
+    if (parsed.kind === "command") {
+      try {
+        await command(parsed);
+      } catch (e) {
+        const data = (e as { data?: { error?: string; message?: string } }).data;
+        setError(data?.error ?? data?.message ?? (e instanceof Error ? e.message : String(e)));
+      }
+      return;
+    }
+    const t = parsed.text;
     try {
       const err = attachments.ready.length ? await sendPromptWithAttachments(pid, t, attachments.ready) : await sendPrompt(pid, t);
       if (err) setError(err);
@@ -536,6 +593,7 @@ function Composer() {
         <div className="flex items-end gap-2">
           {/* The field and, behind its text, the mascot at its right end. */}
           <div className="relative min-w-0 flex-1">
+          <SlashMenu menu={menu} id={`slash-menu-${pid}`} />
           <ChatMascot field={ref} text={text || placeholder} mood={chatMascotMood({ on: moodsOn, busy, live, last })} />
           <Textarea
             ref={ref}
@@ -543,6 +601,9 @@ function Composer() {
             value={text}
             data-testid="composer"
             placeholder={placeholder}
+            aria-expanded={menu.open}
+            aria-controls={menu.open ? `slash-menu-${pid}` : undefined}
+            aria-activedescendant={menu.open ? `slash-menu-${pid}-${menu.items[menu.active]?.name}` : undefined}
             className="relative z-[1] min-h-[36px] resize-none border-0 bg-transparent px-1 py-1.5 shadow-none focus-visible:ring-0"
             onChange={(e) => setText(e.target.value)}
             onPaste={(e) => {
@@ -552,6 +613,7 @@ function Composer() {
               attachments.add(files);
             }}
             onKeyDown={(e) => {
+              if (menu.onKey(e)) return;
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void submit();
@@ -569,7 +631,7 @@ function Composer() {
           )}
           <Button
             size="icon"
-            disabled={(!text.trim() && !attachments.ready.length) || attachments.pending || connection !== "connected"}
+            disabled={(!text.trim() && !attachments.ready.length) || attachments.pending || !!running || connection !== "connected"}
             onClick={() => void submit()}
             title={attachments.pending ? "Waiting for uploads…" : "Send"}
             data-testid="send"
@@ -585,7 +647,13 @@ function Composer() {
           <InlineMediaToggle />
           <MoodsToggle />
           <UncensoredToggle />
-          {error && <span className="text-destructive">{error}</span>}
+          {running && (
+            <span className="inline-flex items-center gap-1 text-primary" data-testid="command-running">
+              <Loader2 className="size-3 animate-spin" />
+              {running}
+            </span>
+          )}
+          {error && <span className="text-destructive" data-testid="composer-error">{error}</span>}
           {queued > 0 && <span>{queued} queued</span>}
         </div>
       </div>

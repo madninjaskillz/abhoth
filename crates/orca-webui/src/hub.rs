@@ -616,6 +616,23 @@ pub async fn dispatch(
             let rt = driven(state, &pid)?;
             Ok(json!(rt.session.cancel().await))
         }
+        "RunCommand" => {
+            // A chat slash command (`/clear`, `/compact [instructions]`): run on the server,
+            // never sent to the model.
+            let rt = driven(state, &pid)?;
+            let name = arg_str(args, 1).unwrap_or_default();
+            let rest = arg_str(args, 2).unwrap_or_default();
+            audit.write(
+                Some(caller),
+                "command",
+                json!({"project": pid, "command": name, "args": AuditLog::clip(&rest, 200)}),
+            );
+            let result = rt.session.run_command(&name, &rest).await;
+            if let (Some(id), Some(keeper)) = (&result.session_id, &state.projects.sessions) {
+                keeper.relink(&pid, id);
+            }
+            Ok(to_json(result))
+        }
         "ResolvePermission" => {
             let rt = driven(state, &pid)?;
             let id = arg_str(args, 1).unwrap_or_default();
