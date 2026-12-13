@@ -64,6 +64,14 @@ new version. Otherwise it is applied the next time the app starts. The state hom
 (`~/.abhoth`) is never touched by install, update or uninstall. Nothing is signed yet, so
 SmartScreen may warn on the first download.
 
+**Making a release:** bump `version` in `[workspace.package]` of the root `Cargo.toml` in a PR.
+When it merges, `.forgejo/workflows/release-tag.yml` tags the merge commit `abhoth-v<version>`
+on Forgejo and starts the release builds on the tag; CI's `package` job publishes the GitHub
+Release (the update feed) and the Android workflow attaches the signed APK. To release main's
+version without a bump, or to retry, run "Release tag" from Forgejo's Actions tab; pushing an
+`abhoth-v<version>` tag to Forgejo by hand works too. All of it needs the repo's Actions secrets
+`GH_RELEASE_TOKEN` and `ANDROID_*` (see `.forgejo/workflows`).
+
 On a fresh install with no model configured, the desktop app and `--hostui` still start: open
 Settings, LLM Server, and set the Base URL of your model server and its Models; the next prompt
 uses them. The executables carry the mascot icon and version info.

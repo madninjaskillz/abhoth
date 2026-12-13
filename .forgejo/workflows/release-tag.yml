@@ -1,0 +1,96 @@
+# Release on a version bump: when a push to main changes the workspace version in Cargo.toml,
+# tag that commit `abhoth-v<version>` and start the release builds on the tag. CI's `package`
+# job then publishes the GitHub Release (the Velopack update feed, via GH_RELEASE_TOKEN) and
+# Android attaches the signed APK to it. The push mirror carries the tag to GitHub.
+#
+# Why the builds are dispatched rather than left to the tag push: Forgejo starts no workflow
+# for an event whose doer is the Actions user, so a tag created with the job token would never
+# trigger ci.yml / android.yml. A workflow_dispatch through the API is not filtered that way,
+# and with ref = the tag the runs see github.ref = refs/tags/abhoth-v<version>, the same as a
+# tag push. A tag pushed by a person still triggers the builds the ordinary way.
+#
+# By hand (a release of main's version without a bump, or a retry): run this workflow from the
+# Actions tab, optionally with the commit to tag. An existing tag is not moved; its builds are
+# started again.
+name: Release tag
+
+on:
+  push:
+    branches: [main]
+    paths: ['Cargo.toml']
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit to tag (default: this run's commit); its Cargo.toml version names the tag"
+        required: false
+        default: ""
+
+# The job token can write to its own repository (tags, workflow dispatch).
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-tag
+
+defaults:
+  run:
+    shell: bash -e {0}
+
+jobs:
+  tag:
+    runs-on: abhoth
+    timeout-minutes: 10
+    steps:
+      - name: Tag the new version and start the release builds
+        env:
+          TOKEN: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ inputs.sha || github.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -uo pipefail
+          auth=(-H "Authorization: token $TOKEN")
+          # The [workspace.package] version of Cargo.toml at a commit.
+          version_at() {
+            curl -fsS "${auth[@]}" "$API/raw/Cargo.toml?ref=$1" | awk '
+              /^\[workspace\.package\]/ { s = 1; next }
+              /^\[/ { s = 0 }
+              s && /^version *=/ { gsub(/^version *= *"|".*$/, ""); print; exit }'
+          }
+          version=$(version_at "$SHA")
+          [ -n "$version" ] || { echo "::error::no [workspace.package] version in Cargo.toml at $SHA"; exit 1; }
+          tag="abhoth-v$version"
+
+          if [ "$EVENT" = push ]; then
+            before=$(version_at "$BEFORE" || true)
+            if [ "$before" = "$version" ]; then
+              echo "Version unchanged ($version): no release."
+              exit 0
+            fi
+            echo "Version ${before:-?} -> $version"
+          fi
+          case "$version" in
+            *-*) echo "::error::$version is a pre-release version: not tagging a release"; exit 1 ;;
+          esac
+
+          code=$(curl -sS -o /dev/null -w '%{http_code}' "${auth[@]}" "$API/tags/$tag")
+          if [ "$code" = 200 ]; then
+            if [ "$EVENT" = push ]; then
+              echo "$tag exists already (pushed by hand: its own push started the builds)."
+              exit 0
+            fi
+            echo "$tag exists already: starting its builds again."
+          else
+            echo "Creating $tag at $SHA"
+            curl -fsS "${auth[@]}" -H 'Content-Type: application/json' -X POST "$API/tags" \
+              -d "{\"tag_name\": \"$tag\", \"target\": \"$SHA\", \"message\": \"Abhoth $version\"}" >/dev/null
+          fi
+
+          for wf in ci.yml android.yml; do
+            echo "Dispatching $wf on refs/tags/$tag"
+            curl -fsS "${auth[@]}" -H 'Content-Type: application/json' -X POST \
+              "$API/actions/workflows/$wf/dispatches" -d "{\"ref\": \"refs/tags/$tag\"}" >/dev/null
+          done
+          echo "Release builds of $tag started; the GitHub Release appears when CI's package job ends."
