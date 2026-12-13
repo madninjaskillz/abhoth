@@ -132,7 +132,7 @@ export const SETTINGS_TABS: TabDef[] = [
       {
         title: "Compaction tuning",
         blurb: "Token estimates and how much compaction keeps.",
-        keys: ["context.charsPerToken", "context.reserveTokens", "context.keepRecentTokens"],
+        keys: ["context.charsPerToken", "context.reserveTokens", "context.keepRecentTokens", "context.summaryMaxTokens"],
         advanced: true,
       },
     ],

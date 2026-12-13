@@ -278,6 +278,7 @@ impl AgentEventSink for PrintSink<'_> {
                     )),
                     is_error,
                     duration_ms: elapsed.map_or(0, |e| e.as_millis() as i64),
+                    changed_workspace: false,
                 });
             }
             AgentEngineEvent::FileEdited { path, .. } => {

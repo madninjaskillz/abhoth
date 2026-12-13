@@ -73,6 +73,14 @@ pub(super) struct LoopState {
     pub runaway_recovery_active: bool,
     /// The runaway cap for this turn's next requests (halved per trip); None = configured.
     pub runaway_cap_override: Option<i32>,
+    /// The iteration of each compaction this turn (one entry per compaction).
+    pub compaction_iterations: Vec<i32>,
+    /// [`AgentSession::compactions`] when last looked at (new ones are this turn's).
+    pub compactions_seen: i64,
+    /// The repeated-compaction notice was shown this turn.
+    pub compaction_notice_shown: bool,
+    /// The one budget extension granted because compactions ate the progress window.
+    pub compaction_extension_used: bool,
 }
 
 impl LoopState {
@@ -89,6 +97,13 @@ impl LoopState {
 
 /// Streams broken mid-reply that are asked again at once (before the usual delayed retries).
 const MAX_STREAM_DROP_RETRIES: u32 = 3;
+
+/// More compactions than this in one turn get a notice saying why and what to change.
+pub(super) const MANY_COMPACTIONS_PER_TURN: usize = 3;
+
+/// Compactions inside the no-progress window that buy the turn one more extension (and are
+/// named in the reason when the budget runs out anyway).
+pub(super) const COMPACTIONS_EXCUSING_NO_PROGRESS: usize = 2;
 
 /// What to do after a failed request.
 enum Recovery {
@@ -137,6 +152,7 @@ impl AgentSession {
         let mut s = LoopState {
             iteration_budget: self.config.agent.main_loop_max_iterations.max(1),
             task_brief: self.snapshot_task_brief(),
+            compactions_seen: self.compactions,
             ..Default::default()
         };
         // Per-step reasoning cap (agent.reasoning.maxStepTokens) and adaptive reasoning, fresh
@@ -168,11 +184,18 @@ impl AgentSession {
                 iteration + 1,
                 s.iteration_budget
             );
+            // The served window can change while a session (or a long turn) runs: a router
+            // that now serves the model with a larger window must not leave this session
+            // compacting at the old one's size. Cheap: at most one check a minute.
+            if iteration > 0 {
+                self.refresh_context_window(observer).await;
+            }
             // Long tool-heavy turns overflow the window mid-loop.
             let compacted = self.maybe_compact().await;
             if compacted {
                 observer.on_status(&self.live_status());
             }
+            self.note_turn_compactions(&mut s, iteration, observer);
             self.inject_task_reminder(&mut s, iteration, compacted);
             self.inject_budget_advisory(&mut s, iteration);
             let closed = self.close_dangling_tool_calls();
@@ -1476,70 +1499,188 @@ impl AgentSession {
     }
 
     /// `PrepareForGenerationAsync`: once per session, negotiate `max_tokens` (when not
-    /// configured) and detect the context window (LM Studio / Ollama report it; Strata, ninfer
-    /// and vLLM-style servers only lower it). Skipped in demo mode, for Anthropic, and when
-    /// [`AgentSession::startup_probes`] is off.
+    /// configured); every turn, check the context window ([`Self::refresh_context_window`]).
+    /// Skipped in demo mode, for Anthropic, and when [`AgentSession::startup_probes`] is off.
     async fn prepare_for_generation(&mut self, observer: &mut dyn AgentObserver) {
-        if !self.startup_probes
-            || self.max_tokens_negotiated
-            || self.config.demo_mode
-            || self.config.lm_studio.is_anthropic()
-        {
+        if !self.startup_probes || self.config.demo_mode || self.config.lm_studio.is_anthropic() {
             return;
         }
-        self.max_tokens_negotiated = true;
         // Router mode (D149): the router said the model's limits; a negotiation would send real
         // chat requests, which must never be what wakes a cold model.
-        if self.config.lm_studio.is_router() {
+        if !self.max_tokens_negotiated && !self.config.lm_studio.is_router() {
+            self.max_tokens_negotiated = true;
+            if let Some(n) =
+                crate::client::max_tokens_negotiator::negotiate(&self.config, &self.probe_http)
+                    .await
+            {
+                self.config.lm_studio.max_tokens = Some(n);
+                observer.on_notice(&format!("Negotiated max output tokens: {n}"));
+            }
+        }
+        self.max_tokens_negotiated = true;
+        self.refresh_context_window(observer).await;
+    }
+
+    /// The context window the server serves now, adopted when it differs (up or down), with a
+    /// notice only when it changes. Before each turn and between a turn's requests, at most
+    /// once a minute: a session made while the router served the model with a 64k window
+    /// kept compacting at 32k for the rest of its life after the router moved it to 128k.
+    ///
+    /// - Router mode: the router's metadata for the model (`/v1/abhoth/models`, cached 30 s
+    ///   process-wide). The router owns the window there, as it does when a session starts.
+    /// - Otherwise, only with `context.autoDetectContextWindow` on (an explicit
+    ///   `contextWindowSize` with it off is never touched): LM Studio / Ollama's reported window
+    ///   (unless `slots.lead.contextWindow` sets it), lowered to what Strata / vLLM-style
+    ///   servers say they serve; neither saying anything leaves the configured window.
+    pub(super) async fn refresh_context_window(&mut self, observer: &mut dyn AgentObserver) {
+        if !self.startup_probes || self.config.demo_mode || self.config.lm_studio.is_anthropic() {
             return;
         }
-        if let Some(n) =
-            crate::client::max_tokens_negotiator::negotiate(&self.config, &self.probe_http).await
+        if self
+            .context_window_checked
+            .is_some_and(|at| at.elapsed() < self.context_window_recheck)
         {
-            self.config.lm_studio.max_tokens = Some(n);
-            observer.on_notice(&format!("Negotiated max output tokens: {n}"));
-        }
-        if !self.config.context.auto_detect_context_window {
             return;
         }
-        let detected = crate::client::context_window_detector::detect(
-            &self.config.lm_studio.base_url,
-            self.config.lm_studio.primary_model(),
+        let first = self.context_window_checked.is_none();
+        self.context_window_checked = Some(std::time::Instant::now());
+        let current = self.config.context.context_window_size;
+        let configured = *self.configured_context_window.get_or_insert(current);
+        let router = self.config.lm_studio.is_router();
+        let (target, served_lowered) = if router {
+            (self.router_context_window().await, false)
+        } else if self.config.context.auto_detect_context_window {
+            self.detected_context_window(configured).await
+        } else {
+            (None, false)
+        };
+        let Some(target) = target.filter(|t| *t > 0 && *t != current) else {
+            return;
+        };
+        self.config.context.context_window_size = target;
+        self.config.context.effective_keep_first_tokens =
+            self.config.context.compute_effective_keep_first_tokens();
+        // Sub-agents compact by the session's settings too.
+        self.sync_agents();
+        tracing::info!(
+            target: log_lines::LOOP,
+            "Context window {current} -> {target} tokens (as served now)"
+        );
+        let text = if first && served_lowered {
+            // The startup probe's wording.
+            format!(
+                "Server context window is {} tokens (configured {}) \u{2014} using the server's.",
+                crate::chat::n0(i64::from(target)),
+                crate::chat::n0(i64::from(current))
+            )
+        } else if first && !router {
+            format!(
+                "Detected context window: {} tokens",
+                crate::chat::n0(i64::from(target))
+            )
+        } else {
+            format!(
+                "Context window is now {} tokens (was {}): compaction follows the window the model is served with.",
+                crate::chat::n0(i64::from(target)),
+                crate::chat::n0(i64::from(current))
+            )
+        };
+        observer.on_notice(&text);
+        observer.on_status(&self.live_status());
+    }
+
+    /// Router mode: the router's window for the model requests go to (`None`: not said, or the
+    /// router can't be asked now).
+    async fn router_context_window(&self) -> Option<i32> {
+        let lm = &self.config.lm_studio;
+        let model = self.active_model()?;
+        let models = match crate::router_mode::models_cached(
+            &lm.base_url,
+            &lm.resolve_api_key(),
             &self.probe_http,
         )
-        .await;
-        // slots.lead.contextWindow wins: the probe asks the balancer, not the Lead's endpoint.
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(target: log_lines::LOOP, "Router metadata for the context window: {e}");
+                return None;
+            }
+        };
+        let meta = models.find(&model).or_else(|| {
+            models
+                .models
+                .iter()
+                .find(|m| m.aliases.iter().any(|a| a.eq_ignore_ascii_case(&model)))
+        })?;
+        meta.context_window
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n > 0)
+    }
+
+    /// Auto-detection (not router mode): LM Studio / Ollama's window, else the `slots.lead`
+    /// window, else `configured`; then lowered to the smallest window a Strata / vLLM-style
+    /// server serves. Also whether that lowering decided it.
+    async fn detected_context_window(&self, configured: i32) -> (Option<i32>, bool) {
         let lead_window = self
             .config
             .slots
             .as_ref()
             .and_then(|s| s.compute_lead_context_window());
-        if lead_window.is_none()
-            && let Some(d) = detected.filter(|d| *d > 0)
-            && d != self.config.context.context_window_size
-        {
-            self.config.context.context_window_size = d;
-            observer.on_notice(&format!(
-                "Detected context window: {} tokens",
-                crate::chat::n0(i64::from(d))
-            ));
-        }
-        // Strata (/health max_context) and vLLM-style servers (/v1/models max_model_len) say
-        // their window too; it only lowers the configured one.
-        if let Some(served) = crate::client::server_identity::smallest_context_window(
+        let detected = if lead_window.is_none() {
+            crate::client::context_window_detector::detect(
+                &self.config.lm_studio.base_url,
+                self.config.lm_studio.primary_model(),
+                &self.probe_http,
+            )
+            .await
+            .filter(|d| *d > 0)
+        } else {
+            None
+        };
+        let base = detected.or(lead_window).unwrap_or(configured);
+        let served = crate::client::server_identity::smallest_context_window(
             &self.config,
             &self.server_identity,
         )
-        .await
-            && served < self.config.context.context_window_size
-        {
-            observer.on_notice(&format!(
-                "Server context window is {} tokens (configured {}) \u{2014} using the server's.",
-                crate::chat::n0(i64::from(served)),
-                crate::chat::n0(i64::from(self.config.context.context_window_size))
-            ));
-            self.config.context.context_window_size = served;
+        .await;
+        match served {
+            Some(w) if w < base => (Some(w), true),
+            _ => (Some(base), false),
         }
+    }
+
+    /// Count this turn's compactions (the loop's and overflow recovery's); past
+    /// [`MANY_COMPACTIONS_PER_TURN`], say once why the turn keeps compacting.
+    fn note_turn_compactions(
+        &mut self,
+        s: &mut LoopState,
+        iteration: i32,
+        observer: &mut dyn AgentObserver,
+    ) {
+        let new = (self.compactions - s.compactions_seen).max(0);
+        s.compactions_seen = self.compactions;
+        for _ in 0..new {
+            s.compaction_iterations.push(iteration);
+        }
+        let n = s.compaction_iterations.len();
+        if n <= MANY_COMPACTIONS_PER_TURN || s.compaction_notice_shown {
+            return;
+        }
+        s.compaction_notice_shown = true;
+        let settings = crate::chat::CompactionSettings::from_config(&self.config.context);
+        let text = format!(
+            "Compacted {n} times this turn \u{2014} the context window is {} tokens and compaction starts at ~{} (context.compactAtRatio {}). Each compaction costs a summary request, and the model re-reads files afterwards. Consider a model served with a larger window, a higher context.compactAtRatio, or splitting the task into smaller steps.",
+            crate::chat::n0(i64::from(self.config.context.context_window_size)),
+            crate::chat::n0(i64::from(
+                settings
+                    .planned_trigger_tokens
+                    .min(settings.trigger_tokens())
+            )),
+            self.config.context.compact_at_ratio
+        );
+        tracing::warn!(target: log_lines::LOOP, "{text}");
+        observer.on_notice(&text);
     }
 
     /// A long-task monitor over this turn's tool history.
@@ -1592,14 +1733,53 @@ impl AgentSession {
             .long_task_monitor()
             .assess_progress(&self.tool_call_history, start);
         if !verdict.progress {
+            let window_first = iteration - LongTaskMonitor::EXTENSION_ITERATIONS as i32;
+            let compactions_in_window = s
+                .compaction_iterations
+                .iter()
+                .filter(|i| **i >= window_first)
+                .count();
+            // Compaction wipes the model's working memory, and the iterations after it go to
+            // reading the same files again: the harness's cost, not a stuck model. One
+            // extension per turn when that happened repeatedly in the window; a model that
+            // still shows nothing after it stops as before (and the hard cap still applies).
+            if compactions_in_window >= COMPACTIONS_EXCUSING_NO_PROGRESS
+                && !s.compaction_extension_used
+            {
+                s.compaction_extension_used = true;
+                let previous = s.iteration_budget;
+                s.iteration_budget =
+                    hard_cap.min(previous + LongTaskMonitor::EXTENSION_ITERATIONS as i32);
+                s.budget_advisory_injected = false;
+                tracing::info!(
+                    target: log_lines::LOOP,
+                    "Extending iteration budget {previous} \u{2192} {} once: {compactions_in_window} compactions in the progress window ({})",
+                    s.iteration_budget,
+                    verdict.reason
+                );
+                observer.on_notice(&format!(
+                    "Iteration budget {previous} reached with no measurable progress, but the context was compacted {compactions_in_window} times in that window (the model re-reads files after each one) \u{2014} extended once to {}.",
+                    s.iteration_budget
+                ));
+                return true;
+            }
             tracing::info!(
                 target: log_lines::LOOP,
                 "Iteration budget {} reached without progress: {}",
                 s.iteration_budget,
                 verdict.reason
             );
+            let compaction_note = if compactions_in_window >= COMPACTIONS_EXCUSING_NO_PROGRESS {
+                format!(
+                    "; the context was compacted {compactions_in_window} times in that window ({} this turn, window {} tokens), so the model likely spent its iterations re-reading files after each compaction",
+                    s.compaction_iterations.len(),
+                    crate::chat::n0(i64::from(self.config.context.context_window_size))
+                )
+            } else {
+                String::new()
+            };
             s.exhaust_reason = Some(format!(
-                "no measurable progress in the last {} iterations ({})",
+                "no measurable progress in the last {} iterations ({}){compaction_note}",
                 LongTaskMonitor::EXTENSION_ITERATIONS,
                 verdict.reason
             ));
@@ -1782,5 +1962,128 @@ pub(super) fn strip_reason(raw: &str) -> String {
             Value::Object(o).to_string()
         }
         _ => raw.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod compaction_turn_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::client::{ClientSettings, OpenAiClient, ServedModels};
+
+    #[derive(Default)]
+    struct Notices(Vec<String>);
+    impl AgentObserver for Notices {
+        fn on_notice(&mut self, message: &str) {
+            self.0.push(message.to_string());
+        }
+    }
+
+    fn session() -> AgentSession {
+        let mut config = crate::config::OrcaConfig::default();
+        config.context.context_window_size = 65_536;
+        let client = OpenAiClient::new(
+            ClientSettings::new("http://127.0.0.1:9/v1", "k", None),
+            Arc::new(ServedModels::default()),
+        );
+        AgentSession::new(
+            config,
+            client,
+            super::super::registry::ToolRegistry::new(),
+            orca_abstractions::ToolContext::new(std::env::temp_dir()),
+        )
+    }
+
+    /// `iterations` iterations that ran no tool call.
+    fn idle_state(iterations: i32) -> LoopState {
+        LoopState {
+            iteration_budget: iterations,
+            history_marks: vec![0; iterations as usize],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn more_than_three_compactions_in_a_turn_are_explained_once() {
+        let mut s = session();
+        let mut st = idle_state(1);
+        let mut notices = Notices::default();
+        for i in 0..6 {
+            s.compactions += 1;
+            st.history_marks.push(0);
+            s.note_turn_compactions(&mut st, i * 4, &mut notices);
+        }
+        assert_eq!(st.compaction_iterations, [0, 4, 8, 12, 16, 20]);
+        assert_eq!(notices.0.len(), 1, "{:?}", notices.0);
+        assert!(
+            notices.0[0].starts_with(
+                "Compacted 4 times this turn \u{2014} the context window is 65,536 tokens and compaction starts at ~32,768"
+            ),
+            "{}",
+            notices.0[0]
+        );
+    }
+
+    #[test]
+    fn compactions_before_the_turn_are_not_this_turns() {
+        let mut s = session();
+        s.compactions = 7;
+        let mut st = LoopState {
+            compactions_seen: s.compactions,
+            ..Default::default()
+        };
+        s.note_turn_compactions(&mut st, 0, &mut Notices::default());
+        assert!(st.compaction_iterations.is_empty());
+        s.compactions += 2; // overflow recovery and the loop's own
+        s.note_turn_compactions(&mut st, 3, &mut Notices::default());
+        assert_eq!(st.compaction_iterations, [3, 3]);
+    }
+
+    #[test]
+    fn no_progress_without_compactions_ends_the_turn_as_before() {
+        let mut s = session();
+        let mut st = idle_state(50);
+        assert!(!s.try_extend_budget(&mut st, 50, &mut Notices::default()));
+        assert_eq!(
+            st.exhaust_reason.as_deref(),
+            Some(
+                "no measurable progress in the last 25 iterations (no file changes and no test improvement)"
+            )
+        );
+    }
+
+    #[test]
+    fn compactions_in_the_progress_window_buy_one_extension_then_are_named() {
+        let mut s = session();
+        let mut st = idle_state(50);
+        // One compaction before the window (iteration 20) and two inside it.
+        st.compaction_iterations = vec![20, 30, 41];
+        let mut notices = Notices::default();
+        assert!(s.try_extend_budget(&mut st, 50, &mut notices));
+        assert_eq!(st.iteration_budget, 75);
+        assert!(notices.0[0].contains("compacted 2 times in that window"));
+
+        // Still nothing after the extension: the turn ends, and the reason says why.
+        st.history_marks.extend(vec![0; 25]);
+        st.compaction_iterations.extend([55, 62, 70]);
+        assert!(!s.try_extend_budget(&mut st, 75, &mut notices));
+        assert_eq!(st.iteration_budget, 75);
+        let reason = st.exhaust_reason.clone().unwrap();
+        assert!(
+            reason.starts_with(
+                "no measurable progress in the last 25 iterations (no file changes and no test improvement); the context was compacted 3 times in that window (6 this turn, window 65,536 tokens)"
+            ),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn one_compaction_in_the_window_is_no_excuse() {
+        let mut s = session();
+        let mut st = idle_state(50);
+        st.compaction_iterations = vec![40];
+        assert!(!s.try_extend_budget(&mut st, 50, &mut Notices::default()));
+        assert!(!st.exhaust_reason.unwrap().contains("compacted"));
     }
 }

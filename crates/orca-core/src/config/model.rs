@@ -657,6 +657,12 @@ pub struct ContextConfig {
     pub thinking_aware_compaction: bool,
     pub prefill_tokens_per_second: i32,
     pub chars_per_token: f32,
+    /// Most output tokens a compaction summary may use (0 = Pi's 0.8 x reserveTokens). The
+    /// checkpoint template fills well under 2,000 tokens when it is kept terse; Pi's cap
+    /// (13k on a 128k window) let summaries grow every compaction until they were cut off.
+    /// Not written while it is the default (config.json stays as the C# app writes it).
+    #[serde(skip_serializing_if = "ContextConfig::is_default_summary_max_tokens")]
+    pub summary_max_tokens: i32,
 }
 
 impl Default for ContextConfig {
@@ -676,6 +682,7 @@ impl Default for ContextConfig {
             thinking_aware_compaction: true,
             prefill_tokens_per_second: 1000,
             chars_per_token: 3.5,
+            summary_max_tokens: ContextConfig::DEFAULT_SUMMARY_MAX_TOKENS,
         };
         c.effective_keep_first_tokens = c.compute_effective_keep_first_tokens();
         c
@@ -683,6 +690,13 @@ impl Default for ContextConfig {
 }
 
 impl ContextConfig {
+    /// `context.summaryMaxTokens` by default.
+    pub const DEFAULT_SUMMARY_MAX_TOKENS: i32 = 4096;
+
+    fn is_default_summary_max_tokens(n: &i32) -> bool {
+        *n == Self::DEFAULT_SUMMARY_MAX_TOKENS
+    }
+
     pub fn compute_effective_keep_first_tokens(&self) -> i32 {
         self.keep_first_tokens
             .min(self.context_window_size / 10)

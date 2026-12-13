@@ -680,3 +680,110 @@ async fn startup_probes_never_ask_a_gateways_health() {
     // LM Studio's window is adopted; the gateway's list is the gateway's, not a window rule.
     assert_eq!(s.config.context.context_window_size, 4096);
 }
+
+fn router_models(window: i64) -> String {
+    json!({
+        "principal": "anonymous-lan",
+        "models": [{"id": "model-a", "contextWindow": window, "kind": "local", "status": "live"}]
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn router_mode_context_window_follows_the_router_up_and_down() {
+    // The game-project session: made while the router served the model with 65,536 tokens, it
+    // kept compacting at that size for hours after the router served it with 131,072.
+    let server = FakeOpenAi::start_with(
+        vec![Reply::text("pong")],
+        ServerOptions::default().route("GET /v1/abhoth/models", 200, router_models(65_536)),
+    )
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let mut c = config(&server, true);
+    c.lm_studio.connection = Some("router".into());
+    c.context.auto_detect_context_window = false; // what router mode puts over config.json
+    c.context.context_window_size = 65_536;
+    let mut s = session_with(c, work.path());
+    s.startup_probes = true;
+    s.context_window_recheck = Duration::ZERO;
+
+    let mut notices = Notices::default();
+    s.run_turn("hi", &mut notices).await.unwrap();
+    assert_eq!(s.config.context.context_window_size, 65_536);
+    assert!(
+        !notices.0.iter().any(|n| n.contains("Context window")),
+        "no notice while it does not change: {:?}",
+        notices.0
+    );
+
+    server.set_route("GET /v1/abhoth/models", 200, router_models(131_072));
+    orca_core::router_mode::clear_cache();
+    let mut notices = Notices::default();
+    s.run_turn("again", &mut notices).await.unwrap();
+    assert_eq!(s.config.context.context_window_size, 131_072);
+    assert!(
+        notices
+            .0
+            .contains(&"Context window is now 131,072 tokens (was 65,536): compaction follows the window the model is served with.".to_string()),
+        "{:?}",
+        notices.0
+    );
+    assert_eq!(s.live_status().context_window, 131_072);
+
+    server.set_route("GET /v1/abhoth/models", 200, router_models(32_768));
+    orca_core::router_mode::clear_cache();
+    s.run_turn("and again", &mut NullObserver).await.unwrap();
+    assert_eq!(s.config.context.context_window_size, 32_768);
+    // Router mode never negotiates max_tokens with chat requests: one request per turn.
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn auto_detected_window_is_raised_when_the_server_serves_more_and_an_explicit_one_is_kept() {
+    let server = FakeOpenAi::start_with(
+        vec![Reply::text("hello")],
+        ServerOptions::default().route(
+            "GET /api/v0/models",
+            200,
+            r#"{"data":[{"id":"model-a","max_context_length":32768}]}"#,
+        ),
+    )
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let mut c = config(&server, true);
+    c.lm_studio.max_tokens = Some(2048);
+    c.context.context_window_size = 16_384;
+    let mut s = session_with(c.clone(), work.path());
+    s.startup_probes = true;
+    s.context_window_recheck = Duration::ZERO;
+    s.server_identity = orca_core::client::ServerIdentity::new(s.probe_http.clone());
+    s.run_turn("hi", &mut NullObserver).await.unwrap();
+    assert_eq!(s.config.context.context_window_size, 32_768);
+
+    // The server now loads the model with a bigger window: raised, not only lowered.
+    server.set_route(
+        "GET /api/v0/models",
+        200,
+        r#"{"data":[{"id":"model-a","max_context_length":65536}]}"#,
+    );
+    let mut notices = Notices::default();
+    s.run_turn("again", &mut notices).await.unwrap();
+    assert_eq!(s.config.context.context_window_size, 65_536);
+    assert!(
+        notices
+            .0
+            .iter()
+            .any(|n| n.starts_with("Context window is now 65,536 tokens (was 32,768)")),
+        "{:?}",
+        notices.0
+    );
+
+    // context.autoDetectContextWindow off: the configured window is the user's, never changed.
+    c.context.auto_detect_context_window = false;
+    let mut s = session_with(c, work.path());
+    s.startup_probes = true;
+    s.context_window_recheck = Duration::ZERO;
+    s.run_turn("hi", &mut NullObserver).await.unwrap();
+    s.run_turn("again", &mut NullObserver).await.unwrap();
+    assert_eq!(s.config.context.context_window_size, 16_384);
+}

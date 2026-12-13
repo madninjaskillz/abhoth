@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use orca_core::chat::compaction::{self, CompactionSettings};
 use orca_core::chat::compaction_prompts::SUMMARIZATION_SYSTEM_PROMPT;
+use orca_core::chat::compactor::{summary_length_budget, summary_retry_note};
 use orca_core::chat::{CompactionReport, Conversation, ConversationCompactor, LlmCompactor};
 use orca_core::client::{ChatMessage, ClientSettings, OpenAiClient, Role, ServedModels, ToolCall};
 use orca_core::config::OrcaConfig;
@@ -89,6 +90,13 @@ fn prompts(server: &FakeOpenAi) -> Vec<String> {
         .collect()
 }
 
+fn body_max_tokens(body: &Value) -> i32 {
+    body["max_completion_tokens"]
+        .as_i64()
+        .or_else(|| body["max_tokens"].as_i64())
+        .unwrap() as i32
+}
+
 fn summary_of(m: &ChatMessage) -> String {
     compaction::try_get_summary(m).expect("a checkpoint")
 }
@@ -154,7 +162,10 @@ async fn compact_request_uses_pi_system_prompt_serialized_transcript_and_templat
         prompt.contains("</conversation>\n\nThe messages above are a conversation to summarize.")
     );
     assert!(prompt.contains("## Constraints & Preferences"));
-    assert!(prompt.ends_with("\n\nAdditional focus: the API design"));
+    // Pi's template and focus, then the length budget for the capped summary.
+    let max = body_max_tokens(&requests[0].body);
+    assert!(prompt.contains("\n\nAdditional focus: the API design\n\nLength budget:"));
+    assert!(prompt.ends_with(&summary_length_budget(max)));
     assert!(!prompt.contains("<previous-summary>"));
     // Request shape: low temperature, a summary cap, the configured model, not streamed.
     let body = &requests[0].body;
@@ -339,9 +350,35 @@ async fn compact_short_length_stop_is_a_failure_not_a_checkpoint() {
 }
 
 #[tokio::test]
-async fn compact_long_length_stop_keeps_the_partial_summary_marked_as_cut_short() {
-    // A summary with real content that hit the cap is kept: failing would only prune, and the
-    // next request would ask for (and pay for) the same summary again.
+async fn compact_length_stop_is_asked_again_shorter_and_the_short_answer_is_kept() {
+    // The game-project session: every summary ran to the cap. The re-ask says so and asks for
+    // half the budget; its complete answer is the checkpoint, and nothing is marked cut short.
+    let partial = format!(
+        "## Goal\nPort the console.\n## Progress\n{}",
+        "- did a thing\n".repeat(60)
+    );
+    let server = FakeOpenAi::start(vec![
+        Reply::text(partial).with_finish_reason("length"),
+        Reply::text(SUMMARY),
+    ])
+    .await;
+    let mut c = build_conversation(4);
+
+    let report = compact(&server, &default_config(), &mut c, None).await;
+
+    assert!(!report.failed);
+    let p = prompts(&server);
+    assert_eq!(p.len(), 2);
+    let max = body_max_tokens(&server.requests()[1].body);
+    assert!(p[1].starts_with(&p[0]));
+    assert!(p[1].ends_with(&summary_retry_note("was cut off at the length limit", max)));
+    assert_eq!(summary_of(&c.messages()[0]), SUMMARY);
+}
+
+#[tokio::test]
+async fn compact_long_length_stop_twice_keeps_the_partial_summary_marked_and_backs_off() {
+    // Cut off again after the shorter re-ask: real content is kept, marked as cut short, and
+    // the compaction counts as failed so the backoff spaces the next summary out.
     let partial = format!(
         "## Goal\nPort the console.\n## Progress\n{}",
         "- did a thing\n".repeat(60)
@@ -351,12 +388,63 @@ async fn compact_long_length_stop_keeps_the_partial_summary_marked_as_cut_short(
 
     let report = compact(&server, &default_config(), &mut c, None).await;
 
-    assert!(!report.failed);
+    assert_eq!(server.requests().len(), 2);
+    assert!(report.failed);
     assert!(report.mentions("Compacted"));
+    assert!(report.mentions("cut off at its length limit"));
     let summary = summary_of(&c.messages()[0]);
     assert!(summary.starts_with("## Goal\nPort the console."));
     assert!(summary.contains("cut short at its length limit"));
     assert!(!c.messages().iter().any(|m| text(m) == "user message 1"));
+}
+
+#[tokio::test]
+async fn compact_a_tool_call_then_a_summary_keeps_the_summary() {
+    let server = FakeOpenAi::start(vec![
+        Reply::tool("bash", json!({"command": "ls"})),
+        Reply::text(SUMMARY),
+    ])
+    .await;
+    let mut c = build_conversation(4);
+
+    let report = compact(&server, &default_config(), &mut c, None).await;
+
+    assert!(!report.failed);
+    assert_eq!(summary_of(&c.messages()[0]), SUMMARY);
+    assert!(prompts(&server)[1].contains("called a tool instead of writing the summary"));
+}
+
+#[tokio::test]
+async fn compact_summary_cap_is_summary_max_tokens_not_pis_reserve_share() {
+    // 128k window: Pi's cap is 0.8 x 16,384 = 13,107 tokens; context.summaryMaxTokens holds it
+    // at 4,096 by default, and a configured value wins (0 = Pi's).
+    let mut config = create_config(9, 131_072, 0);
+    let server = FakeOpenAi::start(vec![Reply::text(SUMMARY)]).await;
+    compact(&server, &config, &mut build_conversation(4), None).await;
+    assert_eq!(body_max_tokens(&server.requests()[0].body), 4096);
+
+    config.context.summary_max_tokens = 2500;
+    let server = FakeOpenAi::start(vec![Reply::text(SUMMARY)]).await;
+    compact(&server, &config, &mut build_conversation(4), None).await;
+    assert_eq!(body_max_tokens(&server.requests()[0].body), 2500);
+    assert!(prompts(&server)[0].contains("(it is cut off at 2500 tokens)"));
+
+    config.context.summary_max_tokens = 0;
+    let server = FakeOpenAi::start(vec![Reply::text(SUMMARY)]).await;
+    compact(&server, &config, &mut build_conversation(4), None).await;
+    assert_eq!(body_max_tokens(&server.requests()[0].body), 13_107);
+}
+
+#[tokio::test]
+async fn compact_pi_profile_prompt_stays_verbatim() {
+    // The Pi profile's model was trained on Pi's prompts: no length budget is appended.
+    let mut config = default_config();
+    config.tool_profile = "pi".into();
+    let server = FakeOpenAi::start(vec![Reply::text(SUMMARY)]).await;
+    compact(&server, &config, &mut build_conversation(4), None).await;
+    let p = prompts(&server);
+    assert!(p[0].ends_with("Preserve exact file paths, function names, and error messages."));
+    assert!(!p[0].contains("Length budget"));
 }
 
 #[tokio::test]

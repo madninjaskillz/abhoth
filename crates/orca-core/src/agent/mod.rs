@@ -24,6 +24,7 @@ pub mod tool_exposure;
 pub mod tool_hooks;
 pub mod tool_sets;
 mod turn;
+pub mod workspace_changes;
 
 pub use context::SessionCompactor;
 pub use registry::ToolRegistry;

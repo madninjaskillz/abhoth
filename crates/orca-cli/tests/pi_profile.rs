@@ -443,6 +443,7 @@ fn record(name: &str, args: Value, result: &str, is_error: bool) -> ToolCallReco
         result: Some(result.into()),
         is_error,
         duration_ms: 0,
+        changed_workspace: false,
     }
 }
 

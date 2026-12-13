@@ -912,6 +912,17 @@ static ALL: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         )
         .range(Some(0.0), None, false, "Must be >= 0")
         .blank("auto", Some(0.0)),
+        SettingDef::new(
+            CONTEXT,
+            "context.summaryMaxTokens",
+            "Summary max tokens",
+            T::Int,
+            "Most output tokens a compaction summary may use (0 = 0.8 x reserve tokens). A summary cut off at this limit is asked again once, shorter.",
+            |c| V::Int(c.context.summary_max_tokens),
+            |c, v| c.context.summary_max_tokens = v.as_int().unwrap_or_default(),
+        )
+        .range(Some(0.0), None, false, "Must be >= 0")
+        .blank("auto", Some(0.0)),
         // ---- Desktop ----
         SettingDef::new(
             DESKTOP,
@@ -1254,6 +1265,8 @@ mod tests {
         config.context.reserve_tokens = 512;
         // `desktop` is written only when it differs from the default.
         config.desktop.close_to_tray = false;
+        // So is `context.summaryMaxTokens`.
+        config.context.summary_max_tokens = 3000;
         let json: Value = serde_json::from_str(&serialize_config(&config).unwrap()).unwrap();
         for s in all() {
             let node = s

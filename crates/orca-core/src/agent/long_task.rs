@@ -150,9 +150,15 @@ impl<'a> LongTaskMonitor<'a> {
         self.turn_start.min(history.len())
     }
 
-    /// A successful modification of a file in the workspace (scratch files elsewhere don't count).
+    /// A successful modification of a file in the workspace (scratch files elsewhere don't count),
+    /// or a shell call that changed workspace files (`changed_workspace`; build output and
+    /// gitignored files never set it) — even one that then failed: `sed -i ... && make`
+    /// changed the code whatever make said.
     pub fn is_code_change(&self, history: &[ToolCallRecord], index: usize) -> bool {
         let rec = &history[index];
+        if rec.changed_workspace {
+            return true;
+        }
         if !(self.is_mutation)(rec) {
             return false;
         }
@@ -789,6 +795,7 @@ mod tests {
             result: Some(result.into()),
             is_error,
             duration_ms: 0,
+            changed_workspace: false,
         }
     }
 
@@ -799,6 +806,7 @@ mod tests {
             result: Some("ok".into()),
             is_error: false,
             duration_ms: 0,
+            changed_workspace: false,
         }
     }
 
@@ -809,6 +817,7 @@ mod tests {
             result: Some("contents".into()),
             is_error: false,
             duration_ms: 0,
+            changed_workspace: false,
         }
     }
 
@@ -967,6 +976,53 @@ mod tests {
         ];
         let v = monitor().assess_progress(&h, 0);
         assert!(v.progress, "{}", v.reason);
+    }
+
+    /// A shell call the pipeline saw change workspace files.
+    fn bash_edit(command: &str, is_error: bool) -> ToolCallRecord {
+        ToolCallRecord {
+            changed_workspace: true,
+            ..bash_err(command, "", is_error)
+        }
+    }
+
+    #[test]
+    fn assess_progress_bash_that_changed_files_is_progress() {
+        // The game-project turn: every edit went through bash, so the window looked idle.
+        let mut h = vec![read("src/render.c")];
+        for i in 0..5 {
+            h.push(bash(&format!("sed -n '{i},+40p' src/render.c"), "..."));
+        }
+        let idle = monitor().assess_progress(&h, 0);
+        assert!(!idle.progress);
+        assert_eq!(idle.reason, "no file changes and no test improvement");
+
+        h.push(bash_edit("sed -i 's/cam_h/cam_yaw/' src/render.c", false));
+        let v = monitor().assess_progress(&h, 0);
+        assert!(v.progress, "{}", v.reason);
+        assert_eq!(v.reason, "1 file change(s)");
+    }
+
+    #[test]
+    fn a_failing_shell_call_that_changed_files_is_still_a_change() {
+        let h = vec![bash_edit(
+            "sed -i 's/a/b/' main.c && make",
+            /* make failed */ true,
+        )];
+        assert!(monitor().is_code_change(&h, 0));
+        // A failing shell call that changed nothing is not.
+        let h = vec![bash_err("make", "error", true)];
+        assert!(!monitor().is_code_change(&h, 0));
+    }
+
+    #[test]
+    fn a_bash_edit_ends_a_stuck_streak() {
+        let h = vec![
+            bash(STAGE1, &unittest_fail(7, 1, 0, &["test_errors"])),
+            bash("cat mini/__init__.py", "..."),
+            bash_edit("python fix.py", false),
+        ];
+        assert!(monitor().current_stuck_streak(&h).is_none());
     }
 
     #[test]

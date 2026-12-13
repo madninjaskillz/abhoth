@@ -363,6 +363,9 @@ pub fn validate(config: &mut OrcaConfig) {
     if ctx.keep_recent_tokens < 0 {
         ctx.keep_recent_tokens = 0;
     }
+    if ctx.summary_max_tokens < 0 {
+        ctx.summary_max_tokens = crate::config::ContextConfig::DEFAULT_SUMMARY_MAX_TOKENS;
+    }
     if config.lm_studio.streaming_timeout_seconds <= 0 {
         config.lm_studio.streaming_timeout_seconds = 120;
     }

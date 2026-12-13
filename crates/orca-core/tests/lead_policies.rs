@@ -289,6 +289,7 @@ fn record(name: &str, arguments: &str, result: &str, is_error: bool) -> ToolCall
         result: Some(result.into()),
         is_error,
         duration_ms: 0,
+        changed_workspace: false,
     }
 }
 

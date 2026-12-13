@@ -34,7 +34,7 @@ pub const HTTP_PROBE_TIMEOUT_SECONDS: u64 = 15;
 pub const TOOL_EXECUTION_TIMEOUT_SECONDS: u64 = 120;
 
 /// One executed tool call, as `--print` reports it (`ToolCallRecord`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ToolCallRecord {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +43,10 @@ pub struct ToolCallRecord {
     pub result: Option<String>,
     pub is_error: bool,
     pub duration_ms: i64,
+    /// A shell call changed workspace files (build output and gitignored files aside): a code
+    /// change for the progress check, as a file-editing tool's call is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub changed_workspace: bool,
 }
 
 /// What a UI wants to see while a turn runs. Every method has a no-op default.
@@ -205,6 +209,16 @@ pub struct AgentSession {
     pub pair_stats: super::pair_vote::PairStats,
     /// This turn's tallies (`AgentLoopState.Pair*`).
     pub(super) turn_pair_stats: super::pair_vote::PairStats,
+    /// Snapshot the workspace around shell calls to see whether they changed files
+    /// ([`super::workspace_changes`]); turned off for the session when a snapshot is slow.
+    pub detect_shell_changes: bool,
+    /// When the context window was last checked against the server (per-turn re-detection).
+    pub(super) context_window_checked: Option<Instant>,
+    /// How often the served context window is checked at most (60 s; tests shorten it).
+    pub context_window_recheck: Duration,
+    /// `context.contextWindowSize` before any detection changed it (what a server that stops
+    /// saying its window falls back to).
+    pub(super) configured_context_window: Option<i32>,
 }
 
 /// See [`AgentSession::collect_background`].
@@ -273,6 +287,10 @@ impl AgentSession {
             early_runs: None,
             early_tool_runs_used: 0,
             pair_stats: Default::default(),
+            detect_shell_changes: true,
+            context_window_checked: None,
+            context_window_recheck: Duration::from_secs(60),
+            configured_context_window: None,
             turn_pair_stats: Default::default(),
         }
     }
@@ -650,11 +668,17 @@ impl AgentSession {
             shared.seed_from(self);
         }
         let started = Instant::now();
+        let mut workspace_diff = None;
         let (result, elapsed) = match early {
             Some(e) => (e.result, e.elapsed_ms),
             None => {
+                let before = self.shell_snapshot(tool.name()).await;
                 let result = self.run_tool(&tool, &args, observer).await;
-                (result, started.elapsed().as_millis() as i64)
+                let elapsed = started.elapsed().as_millis() as i64;
+                if let Some(before) = before {
+                    workspace_diff = self.shell_changes(before).await;
+                }
+                (result, elapsed)
             }
         };
         if let Some(shared) = &shared {
@@ -701,7 +725,19 @@ impl AgentSession {
             )),
             is_error: result.is_error,
             duration_ms: elapsed,
+            changed_workspace: workspace_diff.as_ref().is_some_and(|d| d.is_change()),
         });
+        if let Some(diff) = workspace_diff.filter(|d| d.is_change()) {
+            // Only the progress check reads this (the record above); the doom-loop and retry
+            // guards and the modified-files list stay with the file-editing tools.
+            tracing::debug!(
+                target: PIPELINE,
+                "{} changed the workspace: {} file(s){}",
+                call.name,
+                diff.paths.len(),
+                if diff.head_moved { ", HEAD moved" } else { "" }
+            );
+        }
         if !result.is_error
             && tool
                 .capabilities()
@@ -732,6 +768,38 @@ impl AgentSession {
                 .await
         };
         ToolResult { content, ..result }
+    }
+
+    /// Before a shell call: the workspace snapshot to compare with after it (`None`: not a
+    /// shell tool, the check is off, or the workspace can't be checked).
+    async fn shell_snapshot(
+        &mut self,
+        tool_name: &str,
+    ) -> Option<super::workspace_changes::WorkspaceSnapshot> {
+        use super::workspace_changes as wc;
+        if !self.detect_shell_changes || !wc::is_shell_tool(tool_name) {
+            return None;
+        }
+        let (snapshot, took) = wc::snapshot(self.ctx.cwd.clone()).await;
+        if took > wc::SLOW_SNAPSHOT {
+            tracing::info!(
+                target: super::log_lines::PIPELINE,
+                "Workspace snapshot took {} ms: shell calls are no longer checked for file changes this session",
+                took.as_millis()
+            );
+            self.detect_shell_changes = false;
+            return None;
+        }
+        snapshot
+    }
+
+    /// After a shell call: what it changed since `before`.
+    async fn shell_changes(
+        &mut self,
+        before: super::workspace_changes::WorkspaceSnapshot,
+    ) -> Option<super::workspace_changes::WorkspaceDiff> {
+        let (after, _) = super::workspace_changes::snapshot(self.ctx.cwd.clone()).await;
+        Some(before.diff(&after?))
     }
 
     async fn run_tool(

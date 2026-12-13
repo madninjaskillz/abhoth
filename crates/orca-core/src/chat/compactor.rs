@@ -113,14 +113,50 @@ pub struct LlmCompactor<'a> {
 /// Summaries smaller than this get lifted to it where the window has room.
 const SMALL_WINDOW_FLOOR_TOKENS: i32 = 4096;
 
-/// A summary cut off at the token cap is still used when it has at least this much text: the
-/// start of a checkpoint (goal, progress, decisions) is worth far more than failing, pruning
-/// and asking again, which costs a whole summary request per turn.
+/// A summary still cut off at the token cap after the shorter re-ask is used when it has at
+/// least this much text (marked as cut short, and the compaction counts as failed so the
+/// backoff spaces the next one out): the start of a checkpoint (goal, progress, decisions) is
+/// worth more than pruning and asking again on the next request.
 pub const MIN_PARTIAL_SUMMARY_CHARS: usize = 600;
 
 /// Appended to a summary that hit the token cap.
 pub const PARTIAL_SUMMARY_NOTE: &str =
     "\n\n(This summary was cut short at its length limit; details after this point are lost.)";
+
+/// A summary request's answer, before it is accepted.
+enum Answer {
+    /// A finished summary.
+    Done(String),
+    /// Stopped at the output cap: the text so far.
+    CutOff(String),
+    /// Called a tool (continued the conversation instead of summarizing it).
+    ToolCall,
+}
+
+/// The length budget appended to the summary prompt (not for the Pi profile, whose model was
+/// trained on Pi's prompts verbatim). Pi's UPDATE prompt says to PRESERVE everything, so
+/// without a budget each compaction's summary grows (and models copy code into it) until it
+/// hits the cap: seen 10 times in one turn, each one cut off at 10,485 tokens.
+pub fn summary_length_budget(max_tokens: i32) -> String {
+    format!(
+        "\n\nLength budget: keep the whole summary under about {} words (it is cut off at {} tokens). Use terse bullets. Do not copy code, file contents or long command output into it: name the file, function or line instead (files can be read again). In Done, one line per finished item; merge or drop items that no longer matter for the next steps.",
+        budget_words(max_tokens),
+        max_tokens
+    )
+}
+
+/// What the re-ask adds after a summary was cut off or called a tool.
+pub fn summary_retry_note(problem: &str, max_tokens: i32) -> String {
+    format!(
+        "\n\nIMPORTANT: your previous answer {problem}. Answer again with ONLY the summary in the format above (no tool calls, no code), at most about {} words: only what is needed to continue the work.",
+        budget_words(max_tokens) / 2
+    )
+}
+
+/// About 40% of the cap in words (a token is ~0.75 words): room to spare under the cap.
+fn budget_words(max_tokens: i32) -> i32 {
+    ((f64::from(max_tokens.max(512)) * 0.4 / 100.0).round() as i32 * 100).max(200)
+}
 
 static THINK_BLOCK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").unwrap());
@@ -144,13 +180,25 @@ impl<'a> LlmCompactor<'a> {
 
     /// Pi `compact`: one summary of the history (UPDATE prompt when a checkpoint exists), plus
     /// a turn-prefix summary merged underneath when the cut splits a turn.
+    /// The checkpoint, and whether it was still cut off at its cap after the shorter re-ask.
     async fn generate_checkpoint(
         &self,
         prep: &CompactionPreparation,
         settings: &CompactionSettings,
         extra_instructions: Option<&str>,
-    ) -> Result<String, String> {
-        let summary_cap = (0.8 * f64::from(settings.reserve_tokens)) as i32;
+        summary_max_tokens: i32,
+    ) -> Result<(String, bool), String> {
+        // Pi's caps (0.8 x reserve, 0.5 x for a turn prefix), under context.summaryMaxTokens.
+        let configured = |pi: f64, share: i32| {
+            let pi = (pi * f64::from(settings.reserve_tokens)) as i32;
+            if summary_max_tokens > 0 {
+                pi.min(share)
+            } else {
+                pi
+            }
+        };
+        let summary_cap = configured(0.8, summary_max_tokens);
+        let prefix_cap = configured(0.5, summary_max_tokens / 2);
         let history_prompt = || {
             prompts::build_summary_prompt(
                 &compaction::serialize_conversation(&prep.messages_to_summarize),
@@ -163,45 +211,84 @@ impl<'a> LlmCompactor<'a> {
                 .previous_summary
                 .clone()
                 .unwrap_or_else(|| NO_PRIOR_HISTORY.to_string());
+            let mut cut_short = false;
             if !prep.messages_to_summarize.is_empty() {
-                history = self
+                (history, cut_short) = self
                     .summarize(&history_prompt(), summary_cap, settings, "Summarization")
                     .await?;
             }
-            let turn_prefix = self
+            let (turn_prefix, prefix_cut) = self
                 .summarize(
                     &prompts::build_turn_prefix_prompt(&compaction::serialize_conversation(
                         &prep.turn_prefix_messages,
                     )),
-                    (0.5 * f64::from(settings.reserve_tokens)) as i32,
+                    prefix_cap,
                     settings,
                     "Turn prefix summarization",
                 )
                 .await?;
-            return Ok(format!("{history}{SPLIT_TURN_SEPARATOR}{turn_prefix}"));
+            return Ok((
+                format!("{history}{SPLIT_TURN_SEPARATOR}{turn_prefix}"),
+                cut_short || prefix_cut,
+            ));
         }
         self.summarize(&history_prompt(), summary_cap, settings, "Summarization")
             .await
     }
 
+    /// One summary: asked once with the length budget; a reply cut off at the cap or one that
+    /// calls a tool is asked again once, firmly shorter. Never stores a cut-off summary
+    /// silently: a second cut-off is kept only with real content, marked, and reported as cut
+    /// short (the caller counts it as a failure for the backoff).
     async fn summarize(
         &self,
         prompt_text: &str,
         pi_max_tokens: i32,
         settings: &CompactionSettings,
         label: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(String, bool), String> {
+        let pi = orca_tools_pi::is_pi_profile(&self.config.tool_profile);
+        let max_tokens = self.resolve_max_output_tokens(pi_max_tokens, prompt_text, settings);
+        let prompt = if pi {
+            prompt_text.to_string()
+        } else {
+            format!("{prompt_text}{}", summary_length_budget(max_tokens))
+        };
+        let problem = match self.ask(&prompt, max_tokens).await? {
+            Answer::Done(text) => return Ok((text, false)),
+            Answer::CutOff(_) => "was cut off at the length limit",
+            Answer::ToolCall => "called a tool instead of writing the summary",
+        };
+        tracing::warn!("{label}: the summary {problem}; asking once more for a shorter one");
+        let firmer = format!("{prompt}{}", summary_retry_note(problem, max_tokens));
+        match self.ask(&firmer, max_tokens).await? {
+            Answer::Done(text) => Ok((text, false)),
+            Answer::ToolCall => Err(format!("{label} attempted to call a tool")),
+            Answer::CutOff(text) => {
+                // Pi getSummarizationFailure treats a length stop as a failure.
+                if text.chars().count() < MIN_PARTIAL_SUMMARY_CHARS {
+                    return Err(format!(
+                        "{label} failed: generation hit the token cap and the summary is incomplete"
+                    ));
+                }
+                tracing::warn!(
+                    "{label} hit the token cap twice: keeping the {} chars it wrote, marked as cut short",
+                    text.chars().count()
+                );
+                Ok((format!("{text}{PARTIAL_SUMMARY_NOTE}"), true))
+            }
+        }
+    }
+
+    /// One summary request.
+    async fn ask(&self, prompt_text: &str, max_tokens: i32) -> Result<Answer, String> {
         let request = [
             ChatMessage::system(SUMMARIZATION_SYSTEM_PROMPT),
             ChatMessage::user(prompt_text),
         ];
         let mut options = ChatOptions {
             temperature: Some(0.3),
-            max_output_tokens: Some(self.resolve_max_output_tokens(
-                pi_max_tokens,
-                prompt_text,
-                settings,
-            )),
+            max_output_tokens: Some(max_tokens),
             model: self.config.lm_studio.primary_model().map(str::to_string),
             ..ChatOptions::default()
         };
@@ -220,30 +307,21 @@ impl<'a> LlmCompactor<'a> {
         let text = THINK_UNCLOSED.replace_all(&text, "");
         // The file lists are appended deterministically; drop any the model echoed.
         let text = compaction::strip_file_lists(text.trim());
-        if response.finish_reason.as_deref() == Some("length") {
-            // Pi getSummarizationFailure treats a length stop as a failure. Failing here only
-            // prunes, and the next request asks for the same summary again, so a summary with
-            // real content is kept, marked as cut short.
-            if text.chars().count() < MIN_PARTIAL_SUMMARY_CHARS {
-                return Err(format!(
-                    "{label} failed: generation hit the token cap and the summary is incomplete"
-                ));
-            }
-            tracing::warn!(
-                "{label} hit the token cap: keeping the {} chars it wrote",
-                text.chars().count()
-            );
-            return Ok(format!("{text}{PARTIAL_SUMMARY_NOTE}"));
-        }
+        // A tool call first: a model that continues the conversation instead of summarizing it
+        // writes tool calls until the cap (seen: 9,200 of 10,485 output tokens).
         if !response.tool_calls.is_empty() {
-            return Err(format!("{label} attempted to call a tool"));
+            return Ok(Answer::ToolCall);
         }
-        Ok(text)
+        if response.finish_reason.as_deref() == Some("length") {
+            return Ok(Answer::CutOff(text));
+        }
+        Ok(Answer::Done(text))
     }
 
-    /// Pi caps a summary at 0.8 x reserveTokens (0.5 x for a turn prefix). Small windows get a
-    /// small reserve, so lift the cap to up to 4096 where the window has room after the prompt;
-    /// never exceed the room left or maxTokens.
+    /// Pi caps a summary at 0.8 x reserveTokens (0.5 x for a turn prefix; both under
+    /// `context.summaryMaxTokens`, applied by the caller). Small windows get a small reserve,
+    /// so lift the cap to up to 4096 (never past summaryMaxTokens) where the window has room
+    /// after the prompt; never exceed the room left or maxTokens.
     fn resolve_max_output_tokens(
         &self,
         pi_max_tokens: i32,
@@ -255,8 +333,14 @@ impl<'a> LlmCompactor<'a> {
             ((len16(SUMMARIZATION_SYSTEM_PROMPT) + len16(prompt_text)) as f32 / cpt) as i32;
         let room = settings.context_window - prompt_tokens - 256;
         let mut max = pi_max_tokens;
-        if max < SMALL_WINDOW_FLOOR_TOKENS {
-            max = max.max(room.min(SMALL_WINDOW_FLOOR_TOKENS));
+        let configured = self.config.context.summary_max_tokens;
+        let floor = if configured > 0 {
+            SMALL_WINDOW_FLOOR_TOKENS.min(configured)
+        } else {
+            SMALL_WINDOW_FLOOR_TOKENS
+        };
+        if max < floor {
+            max = max.max(room.min(floor));
         }
         if room >= 512 {
             max = max.min(room);
@@ -344,15 +428,20 @@ impl ConversationCompactor for LlmCompactor<'_> {
         };
 
         match self
-            .generate_checkpoint(&prep, &settings, extra_instructions)
+            .generate_checkpoint(
+                &prep,
+                &settings,
+                extra_instructions,
+                context.summary_max_tokens,
+            )
             .await
         {
-            Ok(summary) if summary.trim().is_empty() => {
+            Ok((summary, _)) if summary.trim().is_empty() => {
                 report.failed = true;
                 report.notice("Failed to generate summary — empty response.");
                 self.fall_back_to_pruning(conversation, &prep, &settings, &mut report);
             }
-            Ok(mut summary) => {
+            Ok((mut summary, cut_short)) => {
                 let (read, modified) = prep.file_ops.compute_file_lists();
                 summary.push_str(&CompactionFileOps::format(&read, &modified));
                 conversation.apply_compaction(&summary, prep.first_kept_index, prep.head_end);
@@ -369,6 +458,14 @@ impl ConversationCompactor for LlmCompactor<'_> {
                     "Compacted: {count_before} messages -> {} messages (~{tokens_before} -> ~{tokens_after} tokens)",
                     conversation.messages().len()
                 ));
+                if cut_short {
+                    // Kept (marked), but counted as a failure: the backoff spaces the next
+                    // model summary out instead of paying for another cut-off one next request.
+                    report.failed = true;
+                    report.notice(
+                        "The summary was cut off at its length limit even when asked for a shorter one: kept it, marked incomplete (context.summaryMaxTokens).",
+                    );
+                }
             }
             Err(e) => {
                 report.failed = true;

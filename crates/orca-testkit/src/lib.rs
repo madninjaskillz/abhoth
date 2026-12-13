@@ -259,6 +259,15 @@ impl FakeOpenAi {
         self.inner.lock().unwrap().down = down;
     }
 
+    /// Answer `key` (`"GET /path"`) with this from now on (a server whose answer changes).
+    pub fn set_route(&self, key: &str, status: u16, body: impl Into<String>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .routes
+            .insert(key.to_string(), (status, body.into()));
+    }
+
     /// The `Authorization` header of each probe (None when absent).
     pub fn probe_auth(&self) -> Vec<Option<String>> {
         self.inner
