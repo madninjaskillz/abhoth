@@ -1129,3 +1129,369 @@ async fn on_demand_from_tp_replaces_the_spanning_instance() {
     assert_eq!(host.calls_like("stop"), ["stop A"], "{:?}", host.calls());
     assert!(!host.calls_like("start B").is_empty(), "{:?}", host.calls());
 }
+
+// ── card by card (0.16.93): chat never goes fully dark ─────────────────────────────────────
+
+#[test]
+fn several_cards_go_card_by_card_unless_they_cannot_be_apart() {
+    let cfg = SwitchConfig::deepthought_like(&["A", "B"]);
+    let both = vec!["A".to_string(), "B".to_string()];
+    // two ninfer cards that both change: B first (A, the fast card, serves longest), then A
+    let w = plan_waves(&cfg, &spec(ink(), ink()), &spec(dense(), dense()), &both);
+    assert_eq!(w.waves, vec![vec!["B".to_string()], vec!["A".to_string()]]);
+    assert!(w.staggered() && w.together.is_none());
+    // a card that is only stopped goes after the one that starts something
+    let w = plan_waves(
+        &cfg,
+        &spec(ink(), ink()),
+        &spec(dense(), CardSpec::off()),
+        &both,
+    );
+    assert_eq!(w.waves, vec![vec!["A".to_string()], vec!["B".to_string()]]);
+    // one card: one wave, nothing to say
+    let w = plan_waves(
+        &cfg,
+        &spec(ink(), ink()),
+        &spec(ink(), dense()),
+        &["B".into()],
+    );
+    assert_eq!(w.waves, vec![vec!["B".to_string()]]);
+    assert!(!w.staggered() && w.together.is_none());
+    // tensor parallel: one server over both cards restarts them together, and says why
+    let w = plan_waves(
+        &cfg,
+        &spec(ink(), ink()),
+        &spec(tp(), CardSpec::off()),
+        &both,
+    );
+    assert_eq!(w.waves, vec![both.clone()]);
+    assert!(
+        w.together.as_deref().unwrap().contains("tensor parallel"),
+        "{w:?}"
+    );
+    let w = plan_waves(
+        &cfg,
+        &spec(tp(), CardSpec::off()),
+        &spec(ink(), ink()),
+        &both,
+    );
+    assert!(!w.staggered() && w.together.is_some());
+    // Strata's shared expert arena (its cards start in order): together too
+    let w = plan_waves(
+        &cfg,
+        &spec(ink(), ink()),
+        &spec(strata(2), strata(2)),
+        &both,
+    );
+    assert!(!w.staggered());
+    assert!(w.together.as_deref().unwrap().contains("strata"), "{w:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_two_card_switch_does_b_first_while_a_keeps_serving() {
+    let r = rig(spec(ink(), ink()));
+    let j = r.orch.switch(req("dense-x2", spec(dense(), dense()))).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
+    let calls = r.host.calls();
+    // B goes all the way (stop, start, test reply) before A is touched
+    let (sb, cb, sa, ca) = (
+        pos(&calls, "stop B").unwrap(),
+        pos(&calls, "chat B").unwrap(),
+        pos(&calls, "stop A").unwrap(),
+        pos(&calls, "chat A").unwrap(),
+    );
+    assert!(sb < cb && cb < sa && sa < ca, "{calls:?}");
+    // routing: only B leaves first; B is back (with A still serving its old model) before A
+    // leaves; never both at once
+    let withdrawn = r.plane.withdrawn.lock().unwrap().clone();
+    assert_eq!(
+        withdrawn,
+        vec![vec!["B".to_string()], vec!["A".to_string()]]
+    );
+    let commits = r.plane.commits.lock().unwrap().clone();
+    assert_eq!(commits[0], (None, vec!["A".to_string(), "B".to_string()]));
+    assert_eq!(
+        commits.last().unwrap(),
+        &(
+            Some("dense-x2".to_string()),
+            vec!["A".to_string(), "B".to_string()]
+        )
+    );
+    // claims were never frozen: A's slots stayed on offer while B switched
+    assert!(r.plane.views.lock().unwrap().iter().all(|v| !v.frozen));
+    let s = steps(&j);
+    assert!(s.contains("card by card: B, then A"), "{s}");
+    assert!(s.contains("card B: its turn (1/2); A keeps serving"), "{s}");
+    assert!(s.contains("card A: its turn (2/2); B keeps serving"), "{s}");
+    assert_eq!(
+        j.waves.as_ref().unwrap().waves,
+        vec![vec!["B".to_string()], vec!["A".to_string()]]
+    );
+    // the estimate adds the cards up (longer in all, never dark): 5 + 2 × (10 + 75)
+    assert_eq!(j.estimate_seconds, Some(175));
+    // what each card's load took is in the steps, for the estimates to learn from
+    let st: Vec<(f64, &str)> = j.steps.iter().map(|s| (s.t, s.msg.as_str())).collect();
+    let loads = parse_loads(&st);
+    assert_eq!(
+        loads.iter().map(|l| l.card.as_str()).collect::<Vec<_>>(),
+        ["B", "A"]
+    );
+    assert!(
+        loads
+            .iter()
+            .all(|l| l.model == "dense-stock" && l.profile == "merged-4lane")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_b_fails_a_is_untouched_and_b_rolls_back() {
+    let r = rig(spec(ink(), ink()));
+    r.host.st.lock().unwrap().exits.insert(
+        ("B".into(), "dense-stock".into()),
+        ("CUDA OOM".into(), None),
+    );
+    let j = r.orch.switch(req("dense-x2", spec(dense(), dense()))).await;
+    assert_eq!(j.state, "rolled-back", "{}", steps(&j));
+    assert!(
+        r.host.calls_like("stop A").is_empty(),
+        "{:?}",
+        r.host.calls()
+    );
+    assert!(r.host.calls_like("start A").is_empty());
+    assert_eq!(r.host.st.lock().unwrap().running, spec(ink(), ink()));
+    // A was never withdrawn from routing
+    assert!(
+        r.plane
+            .withdrawn
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|w| !w.contains(&"A".to_string()))
+    );
+    let commits = r.plane.commits.lock().unwrap().clone();
+    assert_eq!(commits.last().unwrap().1, ["A", "B"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_a_fails_after_b_it_rolls_back_a_first_while_b_serves() {
+    let r = rig(spec(ink(), ink()));
+    r.host
+        .st
+        .lock()
+        .unwrap()
+        .exits
+        .insert(("A".into(), "dense-stock".into()), ("boom".into(), None));
+    let j = r.orch.switch(req("dense-x2", spec(dense(), dense()))).await;
+    assert_eq!(j.state, "rolled-back", "{}", steps(&j));
+    assert_eq!(r.host.st.lock().unwrap().running, spec(ink(), ink()));
+    let calls = r.host.calls();
+    // after A failed: A comes back first, and only then does B leave its new model
+    let failed = calls
+        .iter()
+        .position(|c| c == "start A dense-stock")
+        .unwrap();
+    let a_back = calls
+        .iter()
+        .position(|c| c == "start A inkling2-mini")
+        .unwrap();
+    let b_stop_again = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| *c == "stop B")
+        .map(|(i, _)| i)
+        .nth(1)
+        .unwrap();
+    assert!(failed < a_back && a_back < b_stop_again, "{calls:?}");
+    let withdrawn = r.plane.withdrawn.lock().unwrap().clone();
+    assert_eq!(
+        withdrawn,
+        vec![
+            vec!["B".to_string()],
+            vec!["A".to_string()],
+            vec!["A".to_string()],
+            vec!["B".to_string()]
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tensor_parallel_switch_stays_all_at_once_and_says_why() {
+    let r = rig(spec(ink(), ink()));
+    let j = r.orch.switch(req("tp", spec(tp(), CardSpec::off()))).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
+    assert_eq!(
+        *r.plane.withdrawn.lock().unwrap(),
+        vec![vec!["A".to_string(), "B".to_string()]]
+    );
+    let w = j.waves.clone().unwrap();
+    assert!(!w.staggered());
+    assert!(
+        steps(&j).contains("all at once: one server spans cards"),
+        "{}",
+        steps(&j)
+    );
+}
+
+// ── estimates learned from history ─────────────────────────────────────────────────────────
+
+/// Loads as the server's logs had them (17 Dec 2026): Inkling on B 37 s, Swift on B 90 s and
+/// on A 104 s.
+struct Logged;
+
+impl LoadHistory for Logged {
+    fn recent(&self, card: &str, spec: &CardSpec, _n: usize) -> Vec<f64> {
+        match (card, spec.model.as_str()) {
+            ("B", "inkling2-mini") => vec![37.0, 41.0],
+            ("B", "swift") => vec![90.0],
+            ("A", "swift") => vec![104.0],
+            _ => vec![],
+        }
+    }
+    fn similar(&self, card: &str, spec: &CardSpec, _n: usize) -> Vec<f64> {
+        match (card, spec.model.as_str()) {
+            ("A", "inkling2-mini") => vec![39.0],
+            _ => vec![],
+        }
+    }
+    fn engine(&self, _card: &str, engine: &str) -> Option<f64> {
+        (engine == "llamacpp").then_some(60.0)
+    }
+}
+
+#[test]
+fn estimates_learn_from_past_loads_and_fall_back_to_the_config() {
+    let cfg = SwitchConfig::deepthought_like(&["A", "B"]);
+    let swift = CardSpec::new("ninfer", "swift-1card", "swift", 1);
+    let qwen = CardSpec::new("ninfer", "merged", "qwen4", 1);
+    let est = |cur: Spec, to: Spec, moving: &[&str]| {
+        let moving: Vec<String> = moving.iter().map(|c| c.to_string()).collect();
+        let w = plan_waves(&cfg, &cur, &to, &moving);
+        estimate_waves(&cfg, Some(&Logged), &cur, &to, &w)
+    };
+    // qwen4-ninfer-x2 -> qwen4 A + Inkling B: 41.7 s in the logs
+    let e = est(
+        spec(qwen.clone(), qwen.clone()),
+        spec(qwen.clone(), ink()),
+        &["B"],
+    );
+    assert_eq!((e.low, e.high, e.samples), (42, 46, 2));
+    assert_eq!(e.source, "history");
+    assert!((40..=47).contains(&e.seconds), "{e:?}");
+    // -> Swift on both: 108.9 s all at once; card by card it adds up (longer, never dark)
+    let e = est(
+        spec(qwen.clone(), ink()),
+        spec(swift.clone(), swift.clone()),
+        &["A", "B"],
+    );
+    assert!(e.staggered);
+    assert_eq!(e.seconds, 5 + 90 + 104);
+    assert_eq!(e.samples, 1);
+    // the same model timed on another card
+    let e = est(
+        spec(qwen.clone(), qwen.clone()),
+        spec(ink(), qwen.clone()),
+        &["A"],
+    );
+    assert_eq!((e.seconds, e.source.as_str()), (44, "similar"));
+    // the engine's other models on the card
+    let ll = CardSpec::new("llamacpp", "q8", "other", 1);
+    let e = est(
+        spec(qwen.clone(), qwen.clone()),
+        spec(qwen.clone(), ll),
+        &["B"],
+    );
+    assert_eq!((e.seconds, e.source.as_str()), (65, "engine"));
+    assert!(e.low < 65 && e.high > 65);
+    // nothing timed: the config's guess (stop + start estimate), as before
+    let e = est(
+        spec(qwen.clone(), qwen.clone()),
+        spec(qwen.clone(), dense()),
+        &["B"],
+    );
+    assert_eq!((e.seconds, e.samples, e.source.as_str()), (90, 0, "config"));
+    let e = estimate_waves(
+        &cfg,
+        None,
+        &spec(qwen.clone(), qwen.clone()),
+        &spec(qwen, ink()),
+        &plan_waves(&cfg, &Spec::new(), &Spec::new(), &["B".into()]),
+    );
+    assert_eq!(e.source, "config");
+}
+
+#[test]
+fn card_loads_are_read_from_the_steps_of_real_jobs() {
+    // 20261217T093323Z-swift-ninfer-x2 as router.db journalled it (seconds since the start)
+    let steps = [
+        (
+            3.0,
+            "pig-slots: no leases on card(s) A, B (their slots withdrawn; D, C keeps serving); switching qwen4shm-a-inkling-b -> swift-ninfer-x2 (estimate 90s)",
+        ),
+        (3.0, "holding the host locks (watchdog)"),
+        (4.0, "card A: stopping ninfer-merged (qwen4-35b-a3b)"),
+        (18.0, "card B: stopping ninfer-merged (inkling2-mini)"),
+        (
+            20.0,
+            "card A: starting ninfer-merged (swift-qwen4-35b-a3b, 1 lanes, ninfer-swift-1card)",
+        ),
+        (
+            21.0,
+            "card B: starting ninfer-merged (swift-qwen4-35b-a3b, 1 lanes, ninfer-swift-1card)",
+        ),
+        (101.0, "card A: healthy after 79s"),
+        (107.0, "card B: healthy after 85s"),
+        (108.0, "card A: healthy, chat ok in 0.5s"),
+        (108.0, "card B: healthy, chat ok in 0.5s"),
+        (108.0, "done: live layout swift-ninfer-x2 after 108.9s"),
+    ];
+    let loads = parse_loads(&steps);
+    assert_eq!(loads.len(), 2);
+    assert_eq!((loads[0].card.as_str(), loads[0].seconds), ("A", 104.0));
+    assert_eq!(loads[0].engine, "ninfer-merged");
+    assert_eq!(loads[0].profile, "ninfer-swift-1card");
+    assert_eq!(loads[0].model, "swift-qwen4-35b-a3b");
+    assert_eq!((loads[1].card.as_str(), loads[1].seconds), ("B", 90.0));
+    // a load that never answered its test reply is not one
+    let failed = [
+        (4.0, "card B: stopping ninfer (a)"),
+        (18.0, "card B: starting ninfer (b, 4 lanes, p)"),
+        (30.0, "card B: exited while starting: boom"),
+        (31.0, "card B: starting ninfer (a, 4 lanes, p0)"),
+        (60.0, "card B: healthy, chat ok in 0.3s"),
+    ];
+    let l = parse_loads(&failed);
+    assert_eq!(l.len(), 1);
+    assert_eq!((l[0].model.as_str(), l[0].seconds), ("a", 29.0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn finished_jobs_teach_router_db_their_load_times() {
+    let store = Arc::new(crate::control::store::Store::memory().unwrap());
+    let r = rig(spec(ink(), ink()));
+    let sink = Arc::new(wiring::StoreJobSink::new(store.clone(), "gpu", None));
+    let orch = Orchestrator::new(
+        SwitchConfig::deepthought_like(&["A", "B"]),
+        r.host.clone(),
+        r.plane.clone(),
+        sink,
+    );
+    orch.set_history(Arc::new(wiring::StoreHistory(store.clone())));
+    let before = orch
+        .waves_and_estimate(&spec(ink(), ink()), &spec(ink(), dense()), &["B".into()])
+        .1;
+    assert_eq!(before.source, "config");
+    let j = orch.switch(req("combo-1", spec(ink(), dense()))).await;
+    assert_eq!(j.state, "done", "{}", steps(&j));
+    assert_eq!(store.load_count().unwrap(), 1);
+    let after = orch
+        .waves_and_estimate(&spec(ink(), ink()), &spec(ink(), dense()), &["B".into()])
+        .1;
+    assert_eq!((after.source.as_str(), after.samples), ("history", 1));
+    // the engine's moving average is kept too (the estimates table is no longer empty)
+    assert!(store.estimate("ninfer", "B", "load").unwrap().is_some());
+    // learning from the jobs already in router.db again adds nothing twice
+    let _ = store.learn_from_jobs(100).unwrap();
+    let n = store.load_count().unwrap();
+    let _ = store.learn_from_jobs(100).unwrap();
+    assert_eq!(store.load_count().unwrap(), n);
+}

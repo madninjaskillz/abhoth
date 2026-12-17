@@ -6,8 +6,8 @@ use tokio::time::Instant;
 
 use super::job::{JobRecord, JobSink, Step, now_iso};
 use super::{
-    CardSpec, Health, HostOps, OnMismatch, Plane, Spec, SwitchConfig, estimate, overlaps,
-    restart_set, slot_names,
+    CardSpec, Estimate, Health, HostOps, LoadHistory, OnMismatch, Plane, Spec, SwitchConfig, Waves,
+    estimate_waves, overlaps, plan_waves, restart_set, slot_names,
 };
 use crate::guards::{Action, Caller};
 use crate::leases::SlotView;
@@ -87,6 +87,8 @@ pub struct Orchestrator<H: HostOps, P: Plane> {
     pub plane: P,
     pub jobs: Arc<dyn JobSink>,
     one: tokio::sync::Mutex<()>,
+    /// Past loads, for estimates (`router.db`; none in tests unless set).
+    history: std::sync::RwLock<Option<Arc<dyn LoadHistory>>>,
 }
 
 fn cut(s: &str, n: usize) -> String {
@@ -101,7 +103,35 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             plane,
             jobs,
             one: tokio::sync::Mutex::new(()),
+            history: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Learn estimates from these past loads.
+    pub fn set_history(&self, h: Arc<dyn LoadHistory>) {
+        *self.history.write().unwrap_or_else(|e| e.into_inner()) = Some(h);
+    }
+
+    /// The past loads estimates learn from, if any are kept.
+    pub fn history(&self) -> Option<Arc<dyn LoadHistory>> {
+        self.history
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The order `cur` -> `target` restarts `moving` in, and how long it should take.
+    pub fn waves_and_estimate(
+        &self,
+        cur: &Spec,
+        target: &Spec,
+        moving: &[String],
+    ) -> (Waves, Estimate) {
+        let cfg = self.cfg();
+        let w = plan_waves(&cfg, cur, target, moving);
+        let h = self.history();
+        let e = estimate_waves(&cfg, h.as_deref(), cur, target, &w);
+        (w, e)
     }
 
     /// The switch settings now.
@@ -212,7 +242,9 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                 moving.push(c.clone());
             }
         }
-        r.job.estimate_seconds = Some(estimate(&self.cfg(), &req.target, &moving));
+        let (waves, est) = self.waves_and_estimate(&prev, &req.target, &moving);
+        r.job.estimate_seconds = Some(est.seconds);
+        r.job.waves = (!moving.is_empty()).then(|| waves.clone());
         for c in &moving {
             if let Some(f) = obs.foreign.get(c).filter(|f| !f.is_empty()) {
                 return Err(Fail::Refused(format!(
@@ -300,7 +332,10 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             return Ok(());
         }
         // 4. withdraw or freeze, 5. then look at leases (race-free)
-        let all = self.cfg().cards.iter().all(|c| moving.contains(c));
+        // Every card moving at once freezes claims; card by card, the moving cards' slots are
+        // withdrawn for the whole job while the others serve (and the moving ones too, each
+        // until its turn).
+        let all = self.cfg().cards.iter().all(|c| moving.contains(c)) && !waves.staggered();
         let undo_view = self.view(&prev, false, prev_name.as_deref(), None);
         if all {
             self.plane.set_slots(self.view(
@@ -357,10 +392,17 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
             req.layout,
             r.job.estimate_seconds.unwrap_or(0)
         ));
-        // 6. drain: moving cards leave routing
-        self.plane.withdraw_routes(&moving);
+        if waves.staggered() {
+            let order: Vec<String> = waves.waves.iter().map(|w| w.join("+")).collect();
+            r.step(format!(
+                "card by card: {} (each healthy and answering before the next; the others keep serving)",
+                order.join(", then ")
+            ));
+        } else if let Some(why) = &waves.together {
+            r.step(format!("all at once: {why}"));
+        }
         // gpu-power: full clocks for the verify chat and the first requests
-        let hold = r.job.estimate_seconds.unwrap_or(0) + self.cfg().hold_extra_seconds;
+        let hold = est.high.max(est.seconds) + self.cfg().hold_extra_seconds;
         if let Err(e) = self.host.gpu_power_hold(hold).await {
             r.step(format!("gpu-power: could not hold ({e}); going on"));
         }
@@ -374,9 +416,10 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         }
         r.step("holding the host locks (watchdog)");
         let k0 = self.host.oom_kills().await.unwrap_or_default();
-        // 8-10. apply and verify; any failure rolls back
-        let outcome = match self.apply(r, &prev, &req.target, &moving).await {
-            Ok(restarted) => self.verify(r, &req.target, &restarted).await,
+        // 6, 8-10. drain, apply and verify, wave by wave; any failure rolls back
+        let outcome = self.apply_waves(r, &prev, &req.target, &waves.waves).await;
+        let outcome = match outcome {
+            Ok(()) => self.verify_staying(r, &req.target, &moving).await,
             Err(e) => Err(e),
         };
         let (state, final_name, final_spec): (&str, Option<String>, Option<Spec>) = match outcome {
@@ -388,7 +431,7 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
                     "rolling back to {}",
                     prev_name.as_deref().unwrap_or("the previous cards")
                 ));
-                match self.rollback(r, &prev).await {
+                match self.rollback(r, &prev, &req.target).await {
                     Ok(()) => ("rolled-back", prev_name.clone(), Some(prev.clone())),
                     Err(e2) => {
                         r.job.rollback_error = Some(cut(&e2, 800));
@@ -467,15 +510,92 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         Ok(())
     }
 
-    async fn rollback(&self, r: &mut Run<'_>, prev: &Spec) -> Result<(), String> {
+    /// Back to `prev`, card by card where the switch could go card by card: the cards that are
+    /// not serving now (the one that failed) first, so a card that switched fine keeps serving
+    /// until the others are back.
+    async fn rollback(&self, r: &mut Run<'_>, prev: &Spec, target: &Spec) -> Result<(), String> {
         let now = self
             .host
             .observe()
             .await
             .map_err(|e| format!("cannot read the host's state: {e}"))?;
         let back = restart_set(&self.cfg(), &now.spec, prev);
-        let restarted = self.apply(r, &now.spec, prev, &back).await?;
-        self.verify(r, prev, &restarted).await
+        let mut waves = plan_waves(&self.cfg(), &now.spec, prev, &back).waves;
+        // a card already serving what the switch wanted (it switched fine) goes last
+        let fine = |w: &Vec<String>| {
+            w.iter().all(|c| {
+                now.spec
+                    .get(c)
+                    .is_some_and(|s| !s.is_off() && target.get(c) == Some(s))
+            })
+        };
+        waves.sort_by_key(|w| fine(w));
+        self.apply_waves(r, &now.spec, prev, &waves).await?;
+        self.verify_staying(r, prev, &back).await
+    }
+
+    /// Each wave in turn: its cards leave routing (requests in flight finish), stop, start and
+    /// answer the test reply; then, card by card, they serve again before the next wave.
+    async fn apply_waves(
+        &self,
+        r: &mut Run<'_>,
+        from: &Spec,
+        target: &Spec,
+        waves: &[Vec<String>],
+    ) -> Result<(), String> {
+        let mut cur = from.clone();
+        let staggered = waves.len() > 1;
+        for (i, wave) in waves.iter().enumerate() {
+            let mut next = cur.clone();
+            for c in wave {
+                next.insert(
+                    c.clone(),
+                    target.get(c).cloned().unwrap_or_else(CardSpec::off),
+                );
+            }
+            if staggered {
+                let serving: Vec<String> = self
+                    .serving(&cur)
+                    .into_iter()
+                    .filter(|c| !wave.contains(c))
+                    .collect();
+                r.step(format!(
+                    "card {}: its turn ({}/{}){}",
+                    wave.join("+"),
+                    i + 1,
+                    waves.len(),
+                    if serving.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {} keeps serving", serving.join(", "))
+                    }
+                ));
+            }
+            self.plane.withdraw_routes(wave);
+            let restarted = self.apply(r, &cur, &next, wave).await?;
+            self.verify_cards(r, &next, &restarted, wave).await?;
+            cur = next;
+            if staggered && i + 1 < waves.len() {
+                // back in routing at once: it serves while the next card switches
+                self.plane.commit_routes(None, &cur, &self.serving(&cur));
+            }
+        }
+        Ok(())
+    }
+
+    /// `/health` on the serving cards that did not restart (they kept serving throughout).
+    async fn verify_staying(
+        &self,
+        r: &mut Run<'_>,
+        spec: &Spec,
+        moved: &[String],
+    ) -> Result<(), String> {
+        let staying: Vec<String> = self
+            .serving(spec)
+            .into_iter()
+            .filter(|c| !moved.contains(c))
+            .collect();
+        self.verify_cards(r, spec, &[], &staying).await
     }
 
     /// Stop the moving cards, wait for their GPU memory, start them. Returns the started cards.
@@ -625,16 +745,18 @@ impl<H: HostOps, P: Plane> Orchestrator<H, P> {
         Ok(())
     }
 
-    /// The chat only on restarted cards (a busy card that kept running would queue it behind
-    /// long generations), `/health` on the others; then clocks of the restarted cards.
-    async fn verify(
+    /// Of the serving cards in `scope`: the chat only on restarted cards (a busy card that kept
+    /// running would queue it behind long generations), `/health` on the others; then clocks
+    /// of the restarted cards.
+    async fn verify_cards(
         &self,
         r: &mut Run<'_>,
         spec: &Spec,
         restarted: &[String],
+        scope: &[String],
     ) -> Result<(), String> {
         let mut bad = Vec::new();
-        for c in self.serving(spec) {
+        for c in self.serving(spec).into_iter().filter(|c| scope.contains(c)) {
             let s = &spec[&c];
             if restarted.contains(&c) {
                 let t0 = Instant::now();

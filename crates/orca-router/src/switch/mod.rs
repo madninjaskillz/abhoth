@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use job::{FileJobSink, JobRecord, JobSink, MemJobSink, Step};
+pub use job::{CardLoad, FileJobSink, JobRecord, JobSink, MemJobSink, Step, parse_loads};
 pub use run::{Orchestrator, SwitchRequest};
 
 use crate::guards::{Action, Block, Caller};
@@ -414,7 +414,8 @@ pub fn slot_names(cfg: &SwitchConfig, spec: &Spec) -> Vec<String> {
     SlotView::from_lanes(&lanes)
 }
 
-/// The estimate in seconds: sequential starts add up, parallel ones overlap, plus stops.
+/// The config's estimate in seconds (no history): sequential starts add up, parallel ones
+/// overlap, plus stops. [`estimate_waves`] is the one switches and plans use.
 pub fn estimate(cfg: &SwitchConfig, target: &Spec, restart: &[String]) -> u64 {
     let mut seq = 0;
     let mut par = 0;
@@ -433,5 +434,273 @@ pub fn estimate(cfg: &SwitchConfig, target: &Spec, restart: &[String]) -> u64 {
         0
     } else {
         15 + seq + par
+    }
+}
+
+/// The order a switch restarts its cards in: waves, each a set of cards restarted together,
+/// each healthy and answering its test reply before the next wave starts.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Waves {
+    pub waves: Vec<Vec<String>>,
+    /// Why the moving cards restart all at once when more than one moves (one server spans
+    /// them, they share memory, one restarts when the other starts). `None`: one card moves,
+    /// or the switch goes card by card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub together: Option<String>,
+}
+
+impl Waves {
+    /// More than one wave: one card switches while the others keep serving.
+    pub fn staggered(&self) -> bool {
+        self.waves.len() > 1
+    }
+}
+
+/// How `cur` -> `target` restarts `moving` (0.16.93). A switch that moves several cards goes
+/// **card by card** so chat never goes fully dark: the cards that start something go first,
+/// the last card first (B before A: the fast card A keeps serving longest), then the cards
+/// that are only stopped. Each card is drained, restarted and answers its test reply before
+/// the next one is touched; the others keep serving what they ran.
+///
+/// All at once (one wave, `together` says why), as before 0.16.93, when the cards can't be
+/// apart: one server spans them (tensor parallel), an engine shares memory between cards or
+/// starts them in order (Strata's expert arena), or a card restarts because a peer starts.
+pub fn plan_waves(cfg: &SwitchConfig, cur: &Spec, target: &Spec, moving: &[String]) -> Waves {
+    let one = |why: Option<String>| Waves {
+        waves: if moving.is_empty() {
+            Vec::new()
+        } else {
+            vec![moving.to_vec()]
+        },
+        together: why,
+    };
+    if moving.len() < 2 {
+        return one(None);
+    }
+    let off = CardSpec::off();
+    let get = |s: &'_ Spec, c: &str| s.get(c).cloned().unwrap_or_else(|| off.clone());
+    let list = moving.join(" and ");
+    // one server over several cards
+    for c in moving {
+        for s in [cur, target] {
+            let x = get(s, c);
+            if !x.devices.is_empty() || holder_of(s, c).is_some() {
+                return one(Some(format!(
+                    "one server spans cards {list} (tensor parallel), so they restart together"
+                )));
+            }
+        }
+    }
+    // engines that share memory between cards or start them in order
+    for c in moving {
+        for s in [cur, target] {
+            let x = get(s, c);
+            if x.is_off() {
+                continue;
+            }
+            let r = cfg.rules(&x.engine);
+            if r.share.is_some() || r.sequential {
+                return one(Some(format!(
+                    "{} shares memory between cards {list} (they start in order), so they restart together",
+                    x.engine
+                )));
+            }
+        }
+    }
+    // a card that restarts when a peer starts
+    let starting: Vec<String> = moving
+        .iter()
+        .map(|c| get(target, c).engine)
+        .filter(|e| e != "off")
+        .collect();
+    for c in moving {
+        let x = get(target, c);
+        if let Some(p) = cfg
+            .rules(&x.engine)
+            .restart_if_peer_starts
+            .iter()
+            .find(|p| starting.contains(p))
+        {
+            return one(Some(format!(
+                "{} restarts when {p} starts, so cards {list} restart together",
+                x.engine
+            )));
+        }
+    }
+    let order = |starts: bool| -> Vec<Vec<String>> {
+        cfg.cards
+            .iter()
+            .rev()
+            .filter(|c| moving.contains(c) && get(target, c).is_off() != starts)
+            .map(|c| vec![c.clone()])
+            .collect()
+    };
+    let mut waves = order(true);
+    waves.extend(order(false));
+    // cards outside the config's card list (none in practice) go last, together
+    let rest: Vec<String> = moving
+        .iter()
+        .filter(|c| !cfg.cards.contains(c))
+        .cloned()
+        .collect();
+    if !rest.is_empty() {
+        waves.push(rest);
+    }
+    Waves {
+        waves,
+        together: None,
+    }
+}
+
+/// Where an estimate comes from, best first.
+pub const SOURCES: [&str; 4] = ["history", "similar", "engine", "config"];
+
+/// A switch's time, learned from past loads where there are any (0.16.93). Always a guess:
+/// the chat says so.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Estimate {
+    /// The typical time (the median of the loads it is learned from).
+    pub seconds: u64,
+    pub low: u64,
+    pub high: u64,
+    /// Past loads it is learned from (the fewest of any card it restarts); 0 for the config's.
+    pub samples: u32,
+    /// `history` (these loads on these cards), `similar` (the same model and engine profile on
+    /// another card), `engine` (this engine's loads on the card, any model) or `config` (the
+    /// engine's `start_estimate_seconds`: nothing timed yet). The weakest of its cards'.
+    pub source: String,
+    /// The switch goes card by card (longer in all, but some card serves throughout).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staggered: bool,
+}
+
+/// The time of past loads (a card's stop through its test reply), kept by `router.db`.
+pub trait LoadHistory: Send + Sync {
+    /// The last `n` loads of `spec` on `card`, newest first, in seconds.
+    fn recent(&self, card: &str, spec: &CardSpec, n: usize) -> Vec<f64>;
+    /// The last `n` loads of `spec` (engine, profile, model) on any other card.
+    fn similar(&self, _card: &str, _spec: &CardSpec, _n: usize) -> Vec<f64> {
+        Vec::new()
+    }
+    /// What loads of `engine` on `card` take, whatever the model (a moving average).
+    fn engine(&self, _card: &str, _engine: &str) -> Option<f64> {
+        None
+    }
+}
+
+/// How many past loads an estimate looks at.
+pub const RECENT_LOADS: usize = 5;
+/// Seconds a switch spends before the first stop (lease settle, locks).
+pub const SWITCH_OVERHEAD_SECONDS: u64 = 5;
+/// Seconds the config's estimate adds for stopping what a card ran.
+pub const STOP_SECONDS: u64 = 10;
+
+fn spread(v: &[f64]) -> (u64, u64, u64) {
+    let mut s: Vec<f64> = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = if s.len() % 2 == 1 {
+        s[s.len() / 2]
+    } else {
+        (s[s.len() / 2 - 1] + s[s.len() / 2]) / 2.0
+    };
+    (
+        mid.round() as u64,
+        s[0].floor() as u64,
+        s[s.len() - 1].ceil() as u64,
+    )
+}
+
+/// One card's load: (typical, low, high, samples, source).
+fn card_estimate(
+    cfg: &SwitchConfig,
+    history: Option<&dyn LoadHistory>,
+    card: &str,
+    was: &CardSpec,
+    t: &CardSpec,
+) -> (u64, u64, u64, u32, &'static str) {
+    if t.is_off() {
+        return (STOP_SECONDS, STOP_SECONDS, STOP_SECONDS, 0, "config");
+    }
+    if let Some(h) = history {
+        let v = h.recent(card, t, RECENT_LOADS);
+        if !v.is_empty() {
+            let (m, lo, hi) = spread(&v);
+            return (m, lo, hi, v.len() as u32, "history");
+        }
+        let v = h.similar(card, t, RECENT_LOADS);
+        if !v.is_empty() {
+            let (m, lo, hi) = spread(&v);
+            return (m, lo, hi, v.len() as u32, "similar");
+        }
+        if let Some(e) = h.engine(card, &t.engine) {
+            let m = e.round() as u64;
+            return (
+                m,
+                (e * 0.85).floor() as u64,
+                (e * 1.2).ceil() as u64,
+                1,
+                "engine",
+            );
+        }
+    }
+    let m =
+        cfg.rules(&t.engine).start_estimate_seconds + if was.is_off() { 0 } else { STOP_SECONDS };
+    (m, m, m, 0, "config")
+}
+
+/// The switch's time: each wave takes its slowest card (an engine that starts its cards in
+/// order adds them up), the waves add up, plus the overhead. Learned from `history` where it
+/// has loads of the same thing; else the config's estimate.
+pub fn estimate_waves(
+    cfg: &SwitchConfig,
+    history: Option<&dyn LoadHistory>,
+    cur: &Spec,
+    target: &Spec,
+    waves: &Waves,
+) -> Estimate {
+    if waves.waves.is_empty() {
+        return Estimate {
+            source: "config".into(),
+            ..Estimate::default()
+        };
+    }
+    let off = CardSpec::off();
+    let (mut sum, mut lo, mut hi) = (
+        SWITCH_OVERHEAD_SECONDS,
+        SWITCH_OVERHEAD_SECONDS,
+        SWITCH_OVERHEAD_SECONDS,
+    );
+    let mut samples: Option<u32> = None;
+    let mut worst = 0usize;
+    for w in &waves.waves {
+        let (mut pm, mut pl, mut ph) = (0u64, 0u64, 0u64);
+        let (mut sm, mut sl, mut sh) = (0u64, 0u64, 0u64);
+        for c in w {
+            let was = cur.get(c).unwrap_or(&off);
+            let t = target.get(c).unwrap_or(&off);
+            let (m, l, h, n, src) = card_estimate(cfg, history, c, was, t);
+            if !t.is_off() {
+                samples = Some(samples.map_or(n, |s| s.min(n)));
+                worst = worst.max(SOURCES.iter().position(|s| *s == src).unwrap_or(3));
+            }
+            if !t.is_off() && cfg.rules(&t.engine).sequential {
+                (sm, sl, sh) = (sm + m, sl + l, sh + h);
+            } else {
+                (pm, pl, ph) = (pm.max(m), pl.max(l), ph.max(h));
+            }
+        }
+        sum += sm + pm;
+        lo += sl + pl;
+        hi += sh + ph;
+    }
+    Estimate {
+        seconds: sum,
+        low: lo.min(sum),
+        high: hi.max(sum),
+        samples: samples.unwrap_or(0),
+        source: SOURCES[worst].into(),
+        staggered: waves.staggered(),
     }
 }

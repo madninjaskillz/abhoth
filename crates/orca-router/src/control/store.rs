@@ -131,6 +131,24 @@ const CORE: &[&str] = &[
     );",
 ];
 
+/// The `loads` part (0.16.93): every card load a switch timed (its stop through its test
+/// reply), for estimates learned from history. Append only.
+const LOADS: &[&str] = &[
+    // 1
+    "CREATE TABLE load_times (
+        ts INTEGER NOT NULL,           -- unix seconds the job ended
+        server TEXT NOT NULL,
+        job_id TEXT NOT NULL,
+        card TEXT NOT NULL,
+        engine TEXT NOT NULL,
+        profile TEXT NOT NULL,
+        model TEXT NOT NULL,
+        seconds REAL NOT NULL
+    );
+    CREATE INDEX load_times_key ON load_times(engine, profile, model, card, ts);
+    CREATE UNIQUE INDEX load_times_once ON load_times(job_id, card, seconds);",
+];
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CardAdmin {
@@ -291,6 +309,8 @@ impl Store {
             conn: Arc::new(Mutex::new(conn)),
         };
         s.migrate_part("core", CORE)?;
+        // its own part, so an older build still opens the file (it ignores parts it doesn't know)
+        s.migrate_part("loads", LOADS)?;
         Ok(s)
     }
 
@@ -784,6 +804,99 @@ impl Store {
             )
             .optional()
             .map_err(e)
+    }
+
+    /// Keep one timed card load (a job may load a card twice: the switch and its rollback).
+    /// The same job, card and time again is ignored, so learning from old jobs twice is safe.
+    pub fn record_load(
+        &self,
+        ts: i64,
+        server: &str,
+        job_id: &str,
+        l: &crate::switch::CardLoad,
+    ) -> StoreResult<bool> {
+        let n = self
+            .conn()
+            .execute(
+                "INSERT OR IGNORE INTO load_times(ts, server, job_id, card, engine, profile, model, seconds)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![ts, server, job_id, l.card, l.engine, l.profile, l.model, l.seconds],
+            )
+            .map_err(e)?;
+        Ok(n > 0)
+    }
+
+    /// The last `n` loads of engine/profile/model, newest first: on `card` (`same_card`), or
+    /// on any other card.
+    pub fn recent_loads(
+        &self,
+        card: &str,
+        engine: &str,
+        profile: &str,
+        model: &str,
+        same_card: bool,
+        n: usize,
+    ) -> StoreResult<Vec<f64>> {
+        let c = self.conn();
+        let sql = if same_card {
+            "SELECT seconds FROM load_times WHERE engine = ?1 AND profile = ?2 AND model = ?3 AND card = ?4 ORDER BY ts DESC, rowid DESC LIMIT ?5"
+        } else {
+            "SELECT seconds FROM load_times WHERE engine = ?1 AND profile = ?2 AND model = ?3 AND card <> ?4 ORDER BY ts DESC, rowid DESC LIMIT ?5"
+        };
+        let mut st = c.prepare(sql).map_err(e)?;
+        let rows = st
+            .query_map(params![engine, profile, model, card, n as i64], |r| {
+                r.get(0)
+            })
+            .map_err(e)?;
+        rows.collect::<Result<_, _>>().map_err(e)
+    }
+
+    /// How many loads are kept.
+    pub fn load_count(&self) -> StoreResult<i64> {
+        self.conn()
+            .query_row("SELECT COUNT(*) FROM load_times", [], |r| r.get(0))
+            .map_err(e)
+    }
+
+    /// Learn from the switch jobs `router.db` already holds (their steps), once: a router that
+    /// kept no load times yet (before 0.16.93) starts with its history. Returns loads added.
+    pub fn learn_from_jobs(&self, limit: usize) -> StoreResult<usize> {
+        let jobs = self.jobs(None, limit)?;
+        let mut n = 0;
+        for j in jobs.iter().rev() {
+            if j.kind != "switch" || !j.state.finished() {
+                continue;
+            }
+            let known: bool = self
+                .conn()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM load_times WHERE job_id = ?1)",
+                    [&j.id],
+                    |r| r.get(0),
+                )
+                .map_err(e)?;
+            if known {
+                continue;
+            }
+            let steps = self.steps(&j.id)?;
+            let base = j.started.unwrap_or(j.created);
+            let st: Vec<(f64, &str)> = steps
+                .iter()
+                .map(|s| ((s.started - base) as f64, s.name.as_str()))
+                .collect();
+            for l in crate::switch::parse_loads(&st) {
+                let mut ts = j.ended.unwrap_or(base);
+                if ts > 100_000_000_000 {
+                    ts /= 1000; // an end written in milliseconds
+                }
+                if self.record_load(ts, &j.server, &j.id, &l)? {
+                    let _ = self.learn_estimate(&l.engine, &l.card, "load", l.seconds);
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
     }
 
     pub fn record_restore(

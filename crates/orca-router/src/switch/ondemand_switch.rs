@@ -8,7 +8,10 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::{CardSpec, HostOps, Orchestrator, Plane, Spec, SwitchRequest, holder_of, restart_set};
+use super::{
+    CardSpec, Estimate, HostOps, Orchestrator, Plane, Spec, SwitchConfig, SwitchRequest, Waves,
+    holder_of, restart_set,
+};
 use crate::config::OnDemandModel;
 use crate::guards::{Action, Caller};
 
@@ -31,6 +34,64 @@ pub enum Ask {
 
 pub type AskFuture<'a> = Pin<Box<dyn Future<Output = Ask> + Send + 'a>>;
 
+/// What loading a model on a card would do, before anyone asks for it (the chat's switch
+/// preview, `GET /v1/abhoth/plan`). Computed exactly as [`OnDemandSwitcher::ask`] would switch.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoadPreview {
+    /// The card it takes.
+    pub card: String,
+    /// What runs now and what would run after.
+    pub now: Spec,
+    pub to: Spec,
+    /// The cards that restart.
+    pub moving: Vec<String>,
+    pub waves: Waves,
+    pub estimate: Estimate,
+    /// It already runs there.
+    pub already: bool,
+    /// Not done on request (it would restart several cards): why.
+    pub refused: Option<String>,
+    /// What would hold it up now, in plain words (guards, a switch running, held cards). No
+    /// names of who holds a card.
+    pub waits: Vec<String>,
+}
+
+/// `now` with `card` running `want`: an instance spanning the card (tensor parallel) goes for
+/// it. Returns the target and the cards the spanning instance used.
+pub fn load_target(now: &Spec, card: &str, want: CardSpec) -> (Spec, Vec<String>) {
+    let mut to = now.clone();
+    let mut replaced: Vec<String> = Vec::new();
+    while let Some(h) = holder_of(&to, card) {
+        replaced.extend(to[&h].cards_on(&h));
+        to.insert(h, CardSpec::off());
+    }
+    to.insert(card.to_string(), want);
+    (to, replaced)
+}
+
+/// Why a load of `target` on `card` is not done on request, if it is not: it restarts more
+/// than its card (and the cards of an instance it replaces) without `allow_both_cards`.
+pub fn refusal(
+    cfg: &SwitchConfig,
+    now: &Spec,
+    to: &Spec,
+    card: &str,
+    replaced: &[String],
+    target: &str,
+    allow_both_cards: bool,
+) -> (Vec<String>, Option<String>) {
+    let moving = restart_set(cfg, now, to);
+    let one_instance =
+        !replaced.is_empty() && moving.iter().all(|c| c == card || replaced.contains(c));
+    let why = (moving.len() > 1 && !allow_both_cards && !one_instance).then(|| {
+        format!(
+            "bringing up {target} restarts cards {}: switch by hand",
+            moving.join(", ")
+        )
+    });
+    (moving, why)
+}
+
 pub trait OnDemandSwitcher: Send + Sync {
     /// Switch `card` to `pick` for the client name `target`.
     fn ask<'a>(
@@ -44,6 +105,17 @@ pub trait OnDemandSwitcher: Send + Sync {
     ) -> AskFuture<'a>;
     /// `(state, error)` of a job started here: `running`, then layoutctl's final states.
     fn job(&self, id: &str) -> Option<(String, Option<String>)>;
+    /// What [`Self::ask`] would do now, without doing it. `None`: not known here.
+    fn preview(
+        &self,
+        _target: &str,
+        _card: &str,
+        _pick: &OnDemandModel,
+        _caller: &Caller,
+        _allow_both_cards: bool,
+    ) -> Option<LoadPreview> {
+        None
+    }
 }
 
 /// Job handle -> (state, error).
@@ -109,31 +181,25 @@ impl<H: HostOps + 'static, P: Plane + 'static> OnDemandSwitcher for InProcess<H,
                     pick.engine, pick.engine_profile, pick.model
                 ));
             };
-            let (active, now) = match &self.source {
-                Some(f) => f(),
-                None => self.current.lock().unwrap().clone(),
-            };
-            let mut to = now.clone();
+            let (active, now) = self.now();
             // An instance that spans this card (tensor parallel) has to go for it: the cards it
             // spans move together, which counts as one move below.
-            let mut replaced: Vec<String> = Vec::new();
-            while let Some(h) = holder_of(&to, card) {
-                replaced.extend(to[&h].cards_on(&h));
-                to.insert(h, CardSpec::off());
-            }
-            to.insert(card.to_string(), want);
+            let (to, replaced) = load_target(&now, card, want);
             let layout = format!("on-demand:{card}={target}");
             if to == now {
                 return Ask::Already(format!("{target} already runs on card {card}"));
             }
-            let moving = restart_set(&self.orch.cfg(), &now, &to);
-            let one_instance =
-                !replaced.is_empty() && moving.iter().all(|c| c == card || replaced.contains(c));
-            if moving.len() > 1 && !allow_both_cards && !one_instance {
-                return Ask::Refused(format!(
-                    "bringing up {target} restarts cards {}: switch by hand",
-                    moving.join(", ")
-                ));
+            let (moving, why) = refusal(
+                &self.orch.cfg(),
+                &now,
+                &to,
+                card,
+                &replaced,
+                target,
+                allow_both_cards,
+            );
+            if let Some(why) = why {
+                return Ask::Refused(why);
             }
             if self.orch.busy() {
                 return Ask::Busy("a switch is already running".into());
@@ -159,7 +225,7 @@ impl<H: HostOps + 'static, P: Plane + 'static> OnDemandSwitcher for InProcess<H,
                 allow_empty: false,
                 refresh: Vec::new(),
             };
-            let estimate = Some(super::estimate(&self.orch.cfg(), &to, &moving) as f64);
+            let estimate = Some(self.orch.waves_and_estimate(&now, &to, &moving).1.seconds as f64);
             let (orch, jobs, current, jid, lay) = (
                 self.orch.clone(),
                 self.jobs.clone(),
@@ -186,5 +252,67 @@ impl<H: HostOps + 'static, P: Plane + 'static> OnDemandSwitcher for InProcess<H,
 
     fn job(&self, id: &str) -> Option<(String, Option<String>)> {
         self.jobs.lock().unwrap().get(id).cloned()
+    }
+
+    fn preview(
+        &self,
+        target: &str,
+        card: &str,
+        pick: &OnDemandModel,
+        caller: &Caller,
+        allow_both_cards: bool,
+    ) -> Option<LoadPreview> {
+        let want = (self.pick)(pick)?;
+        let (_, now) = self.now();
+        let (to, replaced) = load_target(&now, card, want);
+        let cfg = self.orch.cfg();
+        let (moving, refused) = refusal(&cfg, &now, &to, card, &replaced, target, allow_both_cards);
+        let (waves, estimate) = self.orch.waves_and_estimate(&now, &to, &moving);
+        let mut waits: Vec<String> = Vec::new();
+        if !moving.is_empty() {
+            let layout = format!("on-demand:{card}={target}");
+            for b in self
+                .orch
+                .plane
+                .blocks(Action::OnDemand, &moving, caller, &layout)
+            {
+                if !waits.contains(&b.reason) {
+                    waits.push(b.reason);
+                }
+            }
+            let held = self.orch.plane.held_on(&moving);
+            if !held.is_empty() {
+                waits.push(format!(
+                    "card {} is held for a job ({} slot{})",
+                    moving.join(", "),
+                    held.len(),
+                    if held.len() == 1 { "" } else { "s" }
+                ));
+            }
+            if self.orch.busy() {
+                waits.push("another switch is running".into());
+            }
+        }
+        Some(LoadPreview {
+            card: card.to_string(),
+            already: to == now,
+            now,
+            to,
+            moving,
+            waves,
+            estimate,
+            refused,
+            waits,
+        })
+    }
+}
+
+impl<H: HostOps + 'static, P: Plane + 'static> InProcess<H, P> {
+    /// What runs now and its layout name.
+    fn now(&self) -> (Option<String>, Spec) {
+        match &self.source {
+            Some(f) => f(),
+            None => self.current.lock().unwrap().clone(),
+        }
     }
 }

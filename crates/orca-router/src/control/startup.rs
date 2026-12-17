@@ -40,7 +40,7 @@ use crate::switch::plane::{RouteSink, RouterPlane};
 use crate::switch::shim_backend::{ControlShim, ShimState};
 use crate::switch::wiring::{self, StoreJobSink};
 use crate::switch::{
-    CardSpec, HostOps, Orchestrator, Plane, Spec, SwitchRequest, estimate, restart_set, slot_names,
+    CardSpec, HostOps, Orchestrator, Plane, Spec, SwitchRequest, restart_set, slot_names,
 };
 
 type Orch = Orchestrator<Arc<ExecHost>, RouterPlane>;
@@ -859,7 +859,7 @@ impl live::Actions for OrchActions {
                 restart.push(d.card.clone());
             }
         }
-        let est = estimate(cfg, &target, &restart);
+        let (waves, est) = self.orch.waves_and_estimate(&now.spec, &target, &restart);
         let mut blockers: Vec<Blocker> = self
             .orch
             .plane
@@ -929,14 +929,43 @@ impl live::Actions for OrchActions {
                 }
             })
             .collect();
-        let steps = restart
+        // one step per wave: card by card (the others keep serving), or all at once with why
+        let hist = self.orch.history();
+        let steps = waves
+            .waves
             .iter()
             .enumerate()
-            .map(|(i, c)| PlanStep {
-                n: i as u32 + 1,
-                title: format!("restart card {c}"),
-                detail: show(target.get(c)),
-                estimate_seconds: 0,
+            .map(|(i, w)| {
+                let one = crate::switch::Waves {
+                    waves: vec![w.clone()],
+                    together: None,
+                };
+                let e =
+                    crate::switch::estimate_waves(cfg, hist.as_deref(), &now.spec, &target, &one);
+                PlanStep {
+                    n: i as u32 + 1,
+                    title: if w.len() == 1 {
+                        format!("restart card {}", w[0])
+                    } else {
+                        format!("restart cards {} together", w.join(", "))
+                    },
+                    detail: {
+                        let what: Vec<String> = w
+                            .iter()
+                            .map(|c| format!("{c}: {}", show(target.get(c))))
+                            .collect();
+                        let mut d = what.join("; ");
+                        if let Some(why) = waves.together.as_ref().filter(|_| w.len() > 1) {
+                            d.push_str(&format!(" ({why})"));
+                        } else if waves.staggered() {
+                            d.push_str("; the other cards keep serving");
+                        }
+                        d
+                    },
+                    estimate_seconds: e
+                        .seconds
+                        .saturating_sub(crate::switch::SWITCH_OVERHEAD_SECONDS),
+                }
             })
             .collect();
         let runnable = blockers.is_empty() && pre.is_ok();
@@ -950,7 +979,7 @@ impl live::Actions for OrchActions {
             blockers,
             slots_before: slot_names(cfg, &now.spec),
             slots_after: slot_names(cfg, &target),
-            estimate_seconds: est,
+            estimate_seconds: est.seconds,
             runnable,
             note: (restart.is_empty() && now.known).then(|| "already live".to_string()),
             ..Plan::default()
@@ -1706,6 +1735,18 @@ pub async fn start(st: &Arc<AppState>, main: &Path) -> Result<Started, String> {
         plane,
         jobs,
     ));
+    // Estimates learned from past loads (0.16.93); a router that kept none yet learns once
+    // from the switch jobs already in router.db.
+    if store.load_count().unwrap_or(0) == 0 {
+        match store.learn_from_jobs(500) {
+            Ok(n) if n > 0 => {
+                tracing::info!("router.db: learned {n} load times from past switches")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("router.db: learning load times from past switches: {e}"),
+        }
+    }
+    orch.set_history(Arc::new(wiring::StoreHistory(store.clone())));
     {
         let r = running.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if r.known {

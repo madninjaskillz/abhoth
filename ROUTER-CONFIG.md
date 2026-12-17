@@ -968,6 +968,28 @@ a crash can resume or roll back (5.6).
 | 11 | Commit | instances Ready; routes, slots and placement switch atomically to the new snapshot of running state; active layout recorded; legacy state files written | |
 | 12 | Post | `post_check` route test (informational), OOM kills since step 8, history row, gpu-power hold released | logged only |
 
+**Card by card (0.16.93).** A switch that moves several cards runs steps 6 and 8-10 one card
+at a time, so chat never goes fully dark: the cards that start something first, the last card
+first (B before A: the fast card keeps serving longest), then cards that are only stopped. Each
+card is drained, stopped, started and passes its test chat before the next one is touched; as
+soon as it passes, it is back in routing (step 11 for that card alone) while the next one
+switches, and the cards not yet switched keep serving what they ran. Claims are not frozen
+(step 4 withdraws the moving cards' slots only). The total is longer (the cards' times add up)
+but some card serves throughout. All at once, as before, when the cards can't be apart: one
+server spans them (tensor parallel), an engine shares memory between cards or starts them in
+order (`share`, `start_order = "sequential"`: Strata's arena), or a card restarts because a peer
+starts (`restart_if_peer_starts`); the job's first steps and the plan say why. Rollback goes
+card by card too: the card that failed first, so a card that switched fine keeps serving until
+the others are back.
+
+**Estimates (0.16.93).** Each card load a job times (its stop through its test chat) is kept in
+`router.db` (`load_times`, part `loads`); a router that kept none learns once from the steps of
+the switch jobs it already holds. A switch's estimate takes, per card, the last 5 loads of the
+same engine, profile and model on that card (median, min-max range), else on another card, else
+the engine's moving average on that card (`estimates`), else `start_estimate_seconds` plus the
+stop; each wave takes its slowest card, waves add up, plus 5 s. The chat shows it as a guess
+(`GET /v1/abhoth/plan`, ENGINES-UI-REWORK.md 3.3).
+
 **Rollback** runs steps 8-11 towards the previous layout. If that also fails, the job ends
 `failed`, the server's active layout becomes `custom` (what was detected), cards with failed
 instances stay out of routes, and an alert is raised. Rollback never runs on a refused job

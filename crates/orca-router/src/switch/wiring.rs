@@ -256,9 +256,49 @@ impl JobSink for StoreJobSink {
         ) {
             tracing::warn!("router.db: job {}: {e}", j.id);
         }
+        // what each card's load took, for estimates learned from history (0.16.93)
+        let steps: Vec<(f64, &str)> = j.steps.iter().map(|s| (s.t, s.msg.as_str())).collect();
+        let ts = r.ended.unwrap_or(r.created);
+        for l in super::parse_loads(&steps) {
+            match self.store.record_load(ts, &self.server, &j.id, &l) {
+                Ok(_) => {
+                    let _ = self
+                        .store
+                        .learn_estimate(&l.engine, &l.card, "load", l.seconds);
+                    tracing::info!(
+                        job = %j.id,
+                        "card {}: {} ({}) loaded in {:.1}s",
+                        l.card,
+                        l.model,
+                        l.profile,
+                        l.seconds
+                    );
+                }
+                Err(e) => tracing::warn!("router.db: load time of job {}: {e}", j.id),
+            }
+        }
         if let Some(l) = &self.legacy {
             l.finish(j);
         }
+    }
+}
+
+/// Past loads from `router.db`, for estimates.
+pub struct StoreHistory(pub Arc<Store>);
+
+impl super::LoadHistory for StoreHistory {
+    fn recent(&self, card: &str, spec: &CardSpec, n: usize) -> Vec<f64> {
+        self.0
+            .recent_loads(card, &spec.engine, &spec.profile, &spec.model, true, n)
+            .unwrap_or_default()
+    }
+    fn similar(&self, card: &str, spec: &CardSpec, n: usize) -> Vec<f64> {
+        self.0
+            .recent_loads(card, &spec.engine, &spec.profile, &spec.model, false, n)
+            .unwrap_or_default()
+    }
+    fn engine(&self, card: &str, engine: &str) -> Option<f64> {
+        self.0.estimate(engine, card, "load").ok().flatten()
     }
 }
 
