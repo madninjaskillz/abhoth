@@ -252,7 +252,8 @@ async fn with_access_rules_a_key_is_needed_and_routes_are_filtered() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 401);
-    // A user key: its models, never the Claude name restricted to another key, no cards.
+    // A user key: its models, never the Claude name restricted to another key; the cards
+    // (what runs where, for the chat's card strip) without URLs or admin notes.
     let m: RouterModels = http()
         .get(format!("{}{MODELS_PATH}", r.url))
         .bearer_auth(USER_KEY)
@@ -265,7 +266,10 @@ async fn with_access_rules_a_key_is_needed_and_routes_are_filtered() {
     assert_eq!(m.principal, "user:someone#7");
     assert!(m.find("claude-sonnet").is_none(), "keys:agents-bench only");
     assert!(!m.claude);
-    assert!(m.cards.is_empty());
+    assert!(!m.cards.is_empty());
+    assert!(m.cards.iter().all(|c| c.note.is_none()));
+    let cards = serde_json::to_string(&m.cards).unwrap();
+    assert!(!cards.contains("http"), "{cards}");
     assert!(!m.models.is_empty());
     // The cards were only asked what they run (read-only GETs), the relay nothing.
     only_described(&a);

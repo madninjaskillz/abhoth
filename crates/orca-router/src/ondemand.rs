@@ -335,6 +335,100 @@ pub fn decide(
     }
 }
 
+/// Could a request for `target` load it now, and on which card? The lasting reasons only
+/// (loading turned off, no card can run it, every card that could is offline or excluded),
+/// not the passing ones [`decide`] also weighs (a busy card, a minimum stay, a lease, a
+/// guard): with those the request waits or is refused when it comes. `Ok(card)`: the card the
+/// router would take now (its primary engine first, then the card idle longest, a tie to B),
+/// a preview the chat shows, not a promise. `Err`: why not, in plain words.
+pub fn preview_card(
+    target: &str,
+    cfg: &OnDemandConfig,
+    models: &IndexMap<String, OnDemandModel>,
+    cards: &BTreeMap<String, CardIn>,
+) -> Result<String, String> {
+    if cfg.load_off {
+        return Err("Loading models on request is turned off on this router.".into());
+    }
+    let Some(md) = models.get(target).filter(|_| cfg.enabled) else {
+        return Err("The router doesn't load it on request.".into());
+    };
+    if md.per_card.is_empty() && md.engine.is_empty() {
+        return Err("No card can run it (no engine that runs it fits a card).".into());
+    }
+    let fits: Vec<(&String, &CardIn)> = cards
+        .iter()
+        .filter(|(c, _)| md.per_card.is_empty() || md.per_card.contains_key(*c))
+        .collect();
+    if fits.is_empty() {
+        return Err("No card can run it.".into());
+    }
+    let ok: Vec<&String> = fits
+        .iter()
+        .filter(|(_, v)| !v.offline && !v.excluded)
+        .map(|(c, _)| *c)
+        .collect();
+    if ok.is_empty() {
+        let offline: Vec<&str> = fits
+            .iter()
+            .filter(|(_, v)| v.offline)
+            .map(|(c, _)| c.as_str())
+            .collect();
+        return Err(if offline.is_empty() {
+            "No card that can run it may be switched on request.".into()
+        } else if offline.len() == 1 {
+            format!(
+                "Card {} is offline, and no other card can run it.",
+                offline[0]
+            )
+        } else {
+            format!(
+                "Cards {} are offline, and no other card can run it.",
+                offline.join(", ")
+            )
+        });
+    }
+    let rank = |c: &str| md.per_card.get(c).map_or(0, |p| p.rank);
+    let best = ok.iter().map(|c| rank(c)).min().unwrap_or(0);
+    let card = ok
+        .iter()
+        .filter(|c| rank(c) == best)
+        .min_by(|a, b| {
+            let ka = (
+                cards[a.as_str()].last_busy.unwrap_or(0.0),
+                a.as_str() != "B",
+            );
+            let kb = (
+                cards[b.as_str()].last_busy.unwrap_or(0.0),
+                b.as_str() != "B",
+            );
+            ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|c| (*c).clone())
+        .unwrap_or_default();
+    Ok(card)
+}
+
+/// [`preview_card`] for `target` with this router's cards now.
+pub fn preview(st: &AppState, snap: &Snapshot, target: &str) -> Result<String, String> {
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    let od = &snap.config.on_demand;
+    preview_card(target, od, &od.models, &card_inputs(st, snap, now))
+}
+
+/// The cards an on-demand switch is bringing up now.
+impl Coordinator {
+    pub fn switching_cards(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pending
+            .values()
+            .map(|p| p.card.clone())
+            .collect()
+    }
+}
+
 // ── UK time (no tz database: the Europe/London rule) ───────────────────────────────────────
 
 /// Is `utc` in British Summer Time (last Sunday of March 01:00 UTC to last Sunday of October
@@ -581,7 +675,8 @@ struct Inputs {
     leases: Option<Vec<(String, String)>>,
 }
 
-async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
+/// Each card as [`decide`] sees it now (what it runs, offline, load, last switch).
+fn card_inputs(st: &AppState, snap: &Snapshot, now: f64) -> BTreeMap<String, CardIn> {
     let od = &snap.config.on_demand;
     let names: Vec<String> = snap.config.upstreams.keys().cloned().collect();
     let live = read_json(od.live_file.as_deref()).unwrap_or(Value::Null);
@@ -628,6 +723,12 @@ async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
             },
         );
     }
+    cards
+}
+
+async fn inputs(st: &AppState, snap: &Snapshot, now: f64) -> Inputs {
+    let od = &snap.config.on_demand;
+    let cards = card_inputs(st, snap, now);
     let guards = read_json(od.guards_file.as_deref()).map(|v| guards_from(&v));
     let hold = od
         .hold_file

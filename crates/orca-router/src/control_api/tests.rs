@@ -613,10 +613,10 @@ async fn users_get_a_filtered_view() {
         u.get("layouts").is_none() && u.get("cards").is_none(),
         "{u}"
     );
-    assert!(
-        u["models"][0].get("serving").is_none(),
-        "no placement detail for users"
-    );
+    // users get the serving cards' letters (as /v1/abhoth/models says), not the engines
+    assert_eq!(u["models"][0]["name"], "qwen3.8-27b");
+    assert_eq!(u["models"][0]["serving"], json!(["A", "B"]), "{u}");
+    assert_eq!(u["models"][0]["status"], "live");
     let dense = u["models"]
         .as_array()
         .unwrap()

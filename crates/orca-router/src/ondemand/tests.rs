@@ -648,3 +648,107 @@ fn two_models_asked_at_once_never_take_a_busy_card() {
         "{d:?}"
     );
 }
+
+// ── the chat's preview of a load (0.16.89) ─────────────────────────────────────────────────
+
+#[test]
+fn the_preview_names_the_card_a_load_would_take() {
+    let q = "qwen4";
+    // idle longest: A was busy 10 s ago, B 600 s ago
+    let c = cards(q, q, &[("A", "lastBusy", Some(NOW - 10.0))]);
+    assert_eq!(preview_card(TARGET, &cfg(), &models(), &c), Ok("B".into()));
+    let c = cards(q, q, &[("B", "lastBusy", Some(NOW - 10.0))]);
+    assert_eq!(preview_card(TARGET, &cfg(), &models(), &c), Ok("A".into()));
+    // a tie goes to B (the fast card A stays)
+    let c = cards(q, q, &[]);
+    assert_eq!(preview_card(TARGET, &cfg(), &models(), &c), Ok("B".into()));
+    // passing reasons don't count: a busy card or one switched a minute ago may still be the
+    // one (the request then waits or is refused when it comes)
+    let c = cards(
+        q,
+        q,
+        &[
+            ("B", "busy", Some(1.0)),
+            ("B", "lastChange", Some(NOW - 60.0)),
+        ],
+    );
+    assert_eq!(preview_card(TARGET, &cfg(), &models(), &c), Ok("B".into()));
+    // the primary engine's card first (D152 placement)
+    let mut m = models();
+    let md = m.get_mut(TARGET).unwrap();
+    for (card, rank) in [("A", 0), ("B", 1)] {
+        md.per_card.insert(
+            card.into(),
+            crate::config::CardPick {
+                engine: "ninfer".into(),
+                engine_profile: "p".into(),
+                rank,
+            },
+        );
+    }
+    assert_eq!(
+        preview_card(TARGET, &cfg(), &m, &cards(q, q, &[])),
+        Ok("A".into())
+    );
+}
+
+#[test]
+fn the_preview_says_why_a_model_cant_be_loaded() {
+    let q = "qwen4";
+    let c = cards(q, q, &[]);
+    // loading turned off
+    let off = OnDemandConfig {
+        load_off: true,
+        ..cfg()
+    };
+    assert!(
+        preview_card(TARGET, &off, &models(), &c)
+            .unwrap_err()
+            .contains("turned off")
+    );
+    // not a model the router loads on request
+    assert!(preview_card("nope", &cfg(), &models(), &c).is_err());
+    // no engine that runs it fits a card
+    let mut m = models();
+    m.get_mut(TARGET).unwrap().engine.clear();
+    assert!(
+        preview_card(TARGET, &cfg(), &m, &c)
+            .unwrap_err()
+            .contains("No card can run it")
+    );
+    // every card that could run it is offline
+    let both = cards(
+        q,
+        q,
+        &[("A", "offline", Some(1.0)), ("B", "offline", Some(1.0))],
+    );
+    assert_eq!(
+        preview_card(TARGET, &cfg(), &models(), &both),
+        Err("Cards A, B are offline, and no other card can run it.".into())
+    );
+    // only A can run it, and A is offline
+    let mut m = models();
+    m.get_mut(TARGET).unwrap().per_card.insert(
+        "A".into(),
+        crate::config::CardPick {
+            engine: "ninfer".into(),
+            engine_profile: "p".into(),
+            rank: 0,
+        },
+    );
+    let a_off = cards(q, q, &[("A", "offline", Some(1.0))]);
+    assert_eq!(
+        preview_card(TARGET, &cfg(), &m, &a_off),
+        Err("Card A is offline, and no other card can run it.".into())
+    );
+    // the cards that could run it are excluded from on-demand switches
+    let mut ex = cards(q, q, &[]);
+    for v in ex.values_mut() {
+        v.excluded = true;
+    }
+    assert!(
+        preview_card(TARGET, &cfg(), &models(), &ex)
+            .unwrap_err()
+            .contains("may be switched")
+    );
+}

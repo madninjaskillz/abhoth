@@ -73,6 +73,12 @@ pub trait ControlBackend: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<Event>;
     /// Read the control config file again (it was edited by hand: `reload::watch_control`).
     fn reload_from_disk(&self) {}
+    /// The cards as the chat's card strip shows them (what runs where, from the config and
+    /// what the cards' instances run). The data plane adds what it alone knows (replies
+    /// running, the served context); callers filter the admin note. Empty: not known.
+    fn chat_cards(&self) -> Vec<orca_core::router_mode::RouterCard> {
+        Vec::new()
+    }
 
     async fn check_config(&self, text: &str) -> CheckResult;
     /// Save with optimistic concurrency: `if_match` must be the current rev.

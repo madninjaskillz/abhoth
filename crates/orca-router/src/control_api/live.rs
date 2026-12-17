@@ -15,6 +15,7 @@ use tokio::sync::broadcast;
 
 use super::model::*;
 use super::{ApiError, ApiResult, ControlBackend, Event};
+use crate::control::lifecycle::{Instance, InstanceState};
 use crate::control::load::{self, Loaded};
 use crate::control::schema::{ColdPolicy, ControlConfig, LayoutCard, Target};
 use crate::control::store::Store;
@@ -58,6 +59,11 @@ pub trait Actions: Send + Sync {
         Err(not_built())
     }
     async fn release_lease(&self, key: &str, who: &str) -> ApiResult<()>;
+    /// What serves route `r` now, as the data plane sees it (`card A (ninfer)`): the same
+    /// answer as `/v1/abhoth/models`. `None`: not known here (the cards' instances are used).
+    fn serving(&self, _r: &RouteView) -> Option<Vec<String>> {
+        None
+    }
     /// A reload (a hand edit or a save) loaded a valid config: the orchestrator, the host and
     /// its satellites use it from now on (4.9). Nothing is restarted.
     fn config_reloaded(&self, _c: Arc<ControlConfig>) {}
@@ -173,6 +179,173 @@ fn spec_text(c: &LayoutCard) -> String {
         ),
         LayoutCard::Spec(s) => format!("{} / {} / {}", s.engine, s.profile, s.model),
     }
+}
+
+/// What a media kind's always-on engine does, for a card whose `engines` table does not say.
+fn media_kind(api: Option<crate::control::schema::MediaApi>) -> Option<&'static str> {
+    use crate::control::schema::MediaApi as M;
+    Some(match api? {
+        M::Comfyui | M::OpenaiImages => "image",
+        M::OpenaiSpeech | M::Synth => "tts",
+        M::Wyoming | M::OpenaiStt => "stt",
+        M::Sa3 => "music",
+    })
+}
+
+/// One card for the chat's card strip ([`ControlBackend::chat_cards`]): its letter, what it
+/// is, the engine and model that run there and their lanes and context (from the engine
+/// profile), its always-on services and a state word. The data plane fills in what only it
+/// knows (online, replies running, the served context).
+pub(crate) fn chat_card(
+    c: &ControlConfig,
+    srv: &ServerView,
+    cv: &CardView,
+    card: &crate::control::schema::Card,
+) -> orca_core::router_mode::RouterCard {
+    let services: Vec<(&String, &crate::control::schema::Engine)> = c
+        .engines
+        .iter()
+        .filter(|(_, e)| e.is_standing() && e.port.get(&cv.id).is_some())
+        .collect();
+    let mut kinds: Vec<String> = Vec::new();
+    for (id, e) in &services {
+        let listed: Vec<String> = card
+            .engines
+            .as_ref()
+            .map(|m| {
+                m.iter()
+                    .filter(|(k, list)| k.as_str() != "llm" && list.iter().any(|x| x == *id))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let found = if listed.is_empty() {
+            media_kind(e.media_api)
+                .map(|k| vec![k.to_string()])
+                .unwrap_or_default()
+        } else {
+            listed
+        };
+        for k in found {
+            if !kinds.contains(&k) {
+                kinds.push(k);
+            }
+        }
+    }
+    let e = cv.engine.as_ref();
+    let held_by = e
+        .and_then(|e| e.state.strip_prefix("held by "))
+        .map(str::to_string);
+    let offline_admin = matches!(cv.admin_state.as_str(), "offline" | "excluded" | "missing");
+    let state = if offline_admin {
+        "offline"
+    } else {
+        match e.map(|e| (e.state.as_str(), e.healthy)) {
+            Some((_, _)) if held_by.is_some() => "serving",
+            Some(("ready", true)) => "serving",
+            Some(("ready", false)) | Some(("failed", _)) => "offline",
+            Some(("preparing" | "starting" | "warming" | "draining" | "stopping", _)) => {
+                "switching"
+            }
+            Some(("unknown", _)) => "",
+            _ if !services.is_empty() => "service",
+            _ => "off",
+        }
+    };
+    let profile = e.and_then(|e| {
+        c.engines
+            .get(&e.engine)
+            .and_then(|en| en.profiles.get(&e.profile).map(|p| (en, p)))
+    });
+    orca_core::router_mode::RouterCard {
+        id: cv.id.clone(),
+        engine: e.map(|e| e.engine.clone()).filter(|s| !s.is_empty()),
+        model: e.map(|e| e.model.clone()).filter(|s| !s.is_empty()),
+        online: state == "serving",
+        server: Some(srv.title.clone()).filter(|s| !s.is_empty()),
+        label: Some(card.label.trim().to_string()).filter(|s| !s.is_empty()),
+        device: if card.is_cpu() { "cpu" } else { "gpu" }.into(),
+        memory_gib: card.memory_gib(),
+        engine_title: e.map(|e| e.title.clone()).filter(|s| !s.is_empty()),
+        model_title: e
+            .and_then(|e| c.models.get(&e.model))
+            .map(|m| m.title.trim().to_string())
+            .filter(|t| !t.is_empty()),
+        state: state.into(),
+        busy: 0,
+        lanes: profile.map(|(_, p)| p.lanes).filter(|n| *n > 0),
+        context: profile
+            .and_then(|(en, p)| p.ctx.or(en.max_context))
+            .and_then(|n| i64::try_from(n).ok()),
+        held_by,
+        services: services
+            .iter()
+            .map(|(id, e)| {
+                let t = e.title.trim();
+                if t.is_empty() {
+                    (*id).clone()
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect(),
+        service_kinds: kinds,
+        note: cv.admin_note.clone(),
+    }
+}
+
+/// What serves a route whose targets are `targets` (as [`target_text`] writes them), by what
+/// the cards' instances run: `card A (ninfer)` for each ready, healthy card its first targets
+/// reach, else its fallback targets'. `upstream:` targets are not counted (no card).
+pub(crate) fn serving_from_instances(targets: &[String], instances: &[Instance]) -> Vec<String> {
+    let ready: Vec<&Instance> = instances
+        .iter()
+        .filter(|i| !i.engine.is_empty() && i.state == InstanceState::Ready && !i.unhealthy)
+        .collect();
+    let hit = |t: &str| -> Vec<&Instance> {
+        if let Some(rest) = t.strip_prefix("pool:") {
+            let engine = rest
+                .split_once(" (")
+                .map(|(_, e)| e.trim_end_matches(')').to_string());
+            ready
+                .iter()
+                .filter(|i| engine.as_deref().is_none_or(|e| i.engine == e))
+                .copied()
+                .collect()
+        } else if let Some(c) = t.strip_prefix("card:") {
+            ready.iter().filter(|i| i.card == c).copied().collect()
+        } else if let Some(m) = t.strip_prefix("model:") {
+            ready
+                .iter()
+                .filter(|i| i.spec.as_ref().is_some_and(|s| s.model == m))
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    for fallback in [false, true] {
+        for t in targets {
+            let (t, fb) = match t.strip_suffix(" (fallback)") {
+                Some(t) => (t, true),
+                None => (t.as_str(), false),
+            };
+            if fb != fallback {
+                continue;
+            }
+            for i in hit(t) {
+                let s = format!("card {} ({})", i.card, i.engine);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
 }
 
 impl ConfigBackend {
@@ -577,6 +750,7 @@ impl ControlBackend for ConfigBackend {
         let Some((c, _)) = self.config_of() else {
             return vec![];
         };
+        let instances = self.store.instances(None).unwrap_or_default();
         c.routes
             .iter()
             .map(|(name, r)| {
@@ -585,7 +759,12 @@ impl ControlBackend for ConfigBackend {
                     .as_ref()
                     .and_then(|s| c.routes.get(s))
                     .unwrap_or(r);
-                RouteView {
+                let model = base
+                    .targets
+                    .iter()
+                    .find(|t| t.upstream.is_none() && t.pool.is_none() && t.card.is_none())
+                    .and_then(|t| t.model.clone());
+                let mut v = RouteView {
                     name: name.clone(),
                     targets: base.targets.iter().map(target_text).collect(),
                     cold: cold_text(r.cold.as_ref().unwrap_or(&c.route_defaults.cold)).into(),
@@ -602,13 +781,22 @@ impl ControlBackend for ConfigBackend {
                     same_as: r.same_as.clone(),
                     serving_now: vec![],
                     allow_user_switch: r.allow_user_switch,
-                    model: base
-                        .targets
-                        .iter()
-                        .find(|t| t.upstream.is_none() && t.pool.is_none() && t.card.is_none())
-                        .and_then(|t| t.model.clone()),
+                    title: model
+                        .as_ref()
+                        .and_then(|m| c.models.get(m))
+                        .map(|m| m.title.trim().to_string())
+                        .filter(|t| !t.is_empty()),
+                    model,
                     vision: crate::control::resolve::route_vision(&c, r),
-                }
+                };
+                // What serves it now: the data plane's view when the orchestrator runs (the
+                // same as /v1/abhoth/models), else what the cards' instances run.
+                v.serving_now = self
+                    .actions
+                    .as_ref()
+                    .and_then(|a| a.serving(&v))
+                    .unwrap_or_else(|| serving_from_instances(&v.targets, &instances));
+                v
             })
             .collect()
     }
@@ -619,6 +807,23 @@ impl ControlBackend for ConfigBackend {
 
     fn reload_from_disk(&self) {
         self.reload();
+    }
+
+    fn chat_cards(&self) -> Vec<orca_core::router_mode::RouterCard> {
+        let Some((c, _)) = self.config_of() else {
+            return vec![];
+        };
+        let st = self.state();
+        let mut out = Vec::new();
+        for srv in &st.servers {
+            for cv in &srv.cards {
+                let Some(card) = c.cards.get(&cv.id) else {
+                    continue;
+                };
+                out.push(chat_card(&c, srv, cv, card));
+            }
+        }
+        out
     }
 
     async fn check_config(&self, text: &str) -> CheckResult {
@@ -1055,6 +1260,184 @@ title = \"Dense over both\"
         let l = st.layouts.iter().find(|l| l.id == "dense-tp").unwrap();
         assert_eq!(l.cards["A"], "ninfer / 4lane / dense (over A+B)");
         assert_eq!(l.cards["B"], "held");
+    }
+
+    fn ready(card: &str, model: &str, devices: &[&str]) -> Instance {
+        Instance {
+            server: "gpu".into(),
+            card: card.into(),
+            engine: "ninfer".into(),
+            spec: Some(crate::control::schema::CardSpec {
+                engine: "ninfer".into(),
+                profile: "4lane".into(),
+                model: model.into(),
+                devices: devices.iter().map(|s| s.to_string()).collect(),
+            }),
+            state: InstanceState::Ready,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn serving_follows_what_the_cards_run() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut b = ready("B", "small", &[]);
+        b.unhealthy = true;
+        let inst = vec![ready("A", "dense", &[]), b];
+        assert_eq!(
+            serving_from_instances(&t(&["pool:live"]), &inst),
+            ["card A (ninfer)"],
+            "an unhealthy card is not routable"
+        );
+        assert_eq!(
+            serving_from_instances(&t(&["model:dense"]), &inst),
+            ["card A (ninfer)"]
+        );
+        assert!(serving_from_instances(&t(&["model:small"]), &inst).is_empty());
+        assert!(serving_from_instances(&t(&["pool:live (strata)"]), &inst).is_empty());
+        // the fallback targets only when the first have nothing
+        assert_eq!(
+            serving_from_instances(&t(&["card:B", "card:A (fallback)"]), &inst),
+            ["card A (ninfer)"]
+        );
+        assert!(serving_from_instances(&t(&["upstream:x/y"]), &inst).is_empty());
+    }
+
+    #[tokio::test]
+    async fn routes_say_what_serves_them_and_their_titles() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("router.toml");
+        std::fs::write(&main, FIXTURE).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        store.put_instance(&ready("A", "dense", &[])).unwrap();
+        store
+            .put_instance(&crate::control::lifecycle::Instance::off("gpu", "B"))
+            .unwrap();
+        let b = ConfigBackend::new(&main, d.path(), store);
+        let routes = b.routes();
+        let r = |n: &str| routes.iter().find(|r| r.name == n).cloned().unwrap();
+        // the bug in 0.16.88: every route said `serving_now: []`, so the view said cold
+        assert_eq!(r("dense-27b").serving_now, ["card A (ninfer)"]);
+        assert_eq!(r("dense-27b-a").serving_now, ["card A (ninfer)"]);
+        assert!(r("small-model").serving_now.is_empty());
+        assert_eq!(r("small-model").title.as_deref(), Some("Small model"));
+        assert!(
+            r("dense-27b").title.is_none(),
+            "a pool names no catalog model"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_chat_cards_say_what_runs_where() {
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("router.toml");
+        std::fs::write(&main, FIXTURE).unwrap();
+        let store = Arc::new(Store::memory().unwrap());
+        store
+            .put_instance(&ready("A", "dense", &["A", "B"]))
+            .unwrap();
+        store
+            .put_instance(&crate::control::lifecycle::Instance::off("gpu", "B"))
+            .unwrap();
+        let b = ConfigBackend::new(&main, d.path(), store.clone());
+        assert!(
+            b.state().config_error.is_none(),
+            "{:?}",
+            b.state().config_error
+        );
+        let cards = b.chat_cards();
+        let c = |id: &str| cards.iter().find(|c| c.id == id).cloned().unwrap();
+        let a = c("A");
+        assert_eq!(
+            (a.state.as_str(), a.engine.as_deref(), a.model.as_deref()),
+            ("serving", Some("ninfer"), Some("dense"))
+        );
+        assert_eq!((a.lanes, a.context), (Some(4), Some(131072)));
+        assert_eq!(a.engine_title.as_deref(), Some("ninfer"));
+        assert_eq!(a.device, "gpu");
+        // B is held by A's instance (tensor parallel)
+        let bc = c("B");
+        assert_eq!(bc.state, "serving");
+        assert_eq!(bc.held_by.as_deref(), Some("A"));
+        assert_eq!(bc.model.as_deref(), Some("dense"));
+        // C runs nothing the router knows of
+        assert_eq!(c("C").state, "off");
+        // a card an admin took offline says so, with the admin's note
+        store
+            .set_card_admin(&crate::control::store::CardAdminRow {
+                card: "A".into(),
+                state: crate::control::store::CardAdmin::Offline,
+                by: "admin".into(),
+                reason: "new fans".into(),
+                since: 0,
+            })
+            .unwrap();
+        let a = b.chat_cards().into_iter().find(|c| c.id == "A").unwrap();
+        assert_eq!(a.state, "offline");
+        assert!(a.note.unwrap().contains("new fans"));
+    }
+
+    #[test]
+    fn always_on_services_show_on_their_cards() {
+        let c: ControlConfig = toml::from_str(
+            r#"
+            version = 1
+            [servers.dt]
+            host = "127.0.0.1"
+            [cards.X1]
+            server = "dt"
+            label = "Quadro M4000"
+            vram_gib = 8.0
+            managed = false
+            engines = { llm = [], tts = ["cb"], image = ["cf"] }
+            [cards.CPU]
+            server = "dt"
+            device = "cpu"
+            cores = 24
+            ram_gib = 64.0
+            [engines.cb]
+            title = "Chatterbox"
+            driver = "package"
+            lifecycle = "standing"
+            port = { X1 = 11204 }
+            [engines.cf]
+            driver = "package"
+            lifecycle = "standing"
+            port = { X1 = 18188 }
+            [engines.sa3]
+            title = "Stable Audio 3"
+            driver = "package"
+            lifecycle = "standing"
+            media_api = "sa3"
+            port = { CPU = 18095 }
+            "#,
+        )
+        .unwrap();
+        let srv = ServerView {
+            id: "dt".into(),
+            title: "DeepThought".into(),
+            ..Default::default()
+        };
+        let view = |id: &str| CardView {
+            id: id.into(),
+            server: "dt".into(),
+            admin_state: "unmanaged".into(),
+            ..Default::default()
+        };
+        let x1 = chat_card(&c, &srv, &view("X1"), &c.cards["X1"]);
+        assert_eq!(x1.state, "service");
+        assert_eq!(x1.services, ["Chatterbox", "cf"]);
+        // what they do, from the card's engines table
+        assert_eq!(x1.service_kinds, ["tts", "image"]);
+        assert_eq!(x1.label.as_deref(), Some("Quadro M4000"));
+        assert_eq!(x1.memory_gib, Some(8.0));
+        assert!(!x1.online && x1.engine.is_none());
+        // ... else from the engine's media API
+        let cpu = chat_card(&c, &srv, &view("CPU"), &c.cards["CPU"]);
+        assert_eq!((cpu.device.as_str(), cpu.memory_gib), ("cpu", Some(64.0)));
+        assert_eq!(cpu.services, ["Stable Audio 3"]);
+        assert_eq!(cpu.service_kinds, ["music"]);
+        assert_eq!(cpu.server.as_deref(), Some("DeepThought"));
     }
 
     #[tokio::test]

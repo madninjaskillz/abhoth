@@ -741,6 +741,23 @@ impl live::Actions for OrchActions {
         LeasesView::default()
     }
 
+    /// What the proxy routes the route to now (as `/v1/abhoth/models` says), so the user view
+    /// and the model list agree.
+    fn serving(&self, r: &crate::control_api::model::RouteView) -> Option<Vec<String>> {
+        let snap = self.st.snapshot();
+        Some(
+            crate::discovery::serving_cards(&snap, r)
+                .into_iter()
+                .map(
+                    |c| match snap.config.upstreams.get(&c).map(|u| u.engine.as_str()) {
+                        Some(e) if !e.is_empty() => format!("card {c} ({e})"),
+                        _ => format!("card {c}"),
+                    },
+                )
+                .collect(),
+        )
+    }
+
     /// Drift (4.9): the server is flagged, and each drifted card says what changed.
     fn decorate(&self, state: &mut crate::control_api::model::StateView) {
         let drift = self.drift.lock().unwrap_or_else(|e| e.into_inner()).clone();

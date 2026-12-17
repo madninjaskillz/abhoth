@@ -197,9 +197,10 @@ async fn the_permission_table() {
     assert!(all.iter().all(|&x| a.allows(&admin, x)));
     let row = |p: &Principal| all.iter().map(|&x| a.allows(p, x)).collect::<Vec<_>>();
     //                          Models Chat  OnDem  Lease  MInfo  Read   Edit   Switch
+    // whoever may chat may load a model on request (0.16.89)
     assert_eq!(
         row(&user),
-        [true, true, false, true, false, false, false, false]
+        [true, true, true, true, false, false, false, false]
     );
     assert_eq!(
         row(&jarvis),
@@ -211,11 +212,13 @@ async fn the_permission_table() {
     );
     assert_eq!(
         row(&lan),
-        [true, true, false, true, true, false, false, false]
+        [true, true, true, true, true, false, false, false]
     );
     assert_eq!(row(&wan), [false; 8]);
-    // anonymous callers never switch, whatever the network
-    assert!(!a.allows(&lan, Switch) && !a.allows(&lan, OnDemand));
+    // anonymous callers never switch layouts, whatever the network; on the LAN they may
+    // load a model on request like any user
+    assert!(!a.allows(&lan, Switch) && a.allows(&lan, OnDemand));
+    assert!(!a.allows(&wan, OnDemand));
 }
 
 #[tokio::test]

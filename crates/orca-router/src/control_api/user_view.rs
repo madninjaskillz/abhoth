@@ -44,6 +44,9 @@ pub struct Actions {
 pub struct CatalogModel {
     /// The public name clients send as `model`.
     pub name: String,
+    /// The catalog's display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// chat | image | audio (only chat routes exist so far).
     pub kind: String,
     /// live | cold | switching
@@ -54,7 +57,8 @@ pub struct CatalogModel {
     pub fallback: Vec<String>,
     /// This principal's request may start an on-demand switch for it.
     pub can_switch_on_demand: bool,
-    /// Cards or upstreams serving it now (only for principals that may read control state).
+    /// The cards serving it now (`["A", "B"]`, as `/v1/abhoth/models` says); for principals
+    /// that may read the control state, as the route view says it (`card A (ninfer)`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub serving: Vec<String>,
 }
@@ -90,6 +94,16 @@ pub fn actions(cp: &ControlPlane, p: &Principal) -> Actions {
     }
 }
 
+/// `["card A (ninfer)", "upstream x"]` -> `["A"]`: only the cards' letters.
+pub fn card_letters(serving: &[String]) -> Vec<String> {
+    serving
+        .iter()
+        .filter_map(|s| s.strip_prefix("card "))
+        .filter_map(|s| s.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
 /// The filtered view of `b`'s state for `p`.
 pub fn view_for(cp: &ControlPlane, b: &dyn ControlBackend, p: &Principal) -> UserView {
     let acts = actions(cp, p);
@@ -111,15 +125,16 @@ pub fn view_for(cp: &ControlPlane, b: &dyn ControlBackend, p: &Principal) -> Use
                         "cold"
                     }
                     .into(),
-                    can_switch_on_demand: r.cold == "on_demand"
-                        && acts.on_demand
-                        && (p.is_admin() || r.allow_user_switch || matches!(p, Principal::Key(_))),
+                    // Everyone who may load models on request may load any of them (the
+                    // route's own `on_demand.access` is kept for a later per-model rule).
+                    can_switch_on_demand: r.cold == "on_demand" && acts.on_demand,
                     serving: if acts.read_control {
                         r.serving_now.clone()
                     } else {
-                        vec![]
+                        card_letters(&r.serving_now)
                     },
                     fallback: r.fallback.clone(),
+                    title: r.title.clone(),
                     cold: r.cold,
                     name: r.name,
                 }

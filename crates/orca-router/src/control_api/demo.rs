@@ -433,6 +433,7 @@ impl DemoControl {
                         .first()
                         .and_then(|t| t.strip_prefix("model:"))
                         .map(str::to_string),
+                    title: None,
                     vision: None,
                 }
             };

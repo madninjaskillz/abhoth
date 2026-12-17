@@ -263,6 +263,10 @@ pub fn model_of(
         caps::merged(caps, &d.cards)
     };
     let context = d.max_input_tokens().filter(|n| *n > 0).or(said.context);
+    // A relay deployment is another router's, except the names the router itself loads on
+    // request (the control plane writes those as relay deployments it never uses).
+    let od = &snap.config.on_demand;
+    let relay = d.relay && !(od.enabled && od.models.contains_key(&d.name));
     RouterModel {
         id: d.name.clone(),
         context_window: context,
@@ -286,14 +290,17 @@ pub fn model_of(
         effort_levels: efforts,
         kind: if claude {
             "cloud"
-        } else if d.relay {
+        } else if relay {
             "relay"
         } else {
             "local"
         }
         .into(),
-        status: if d.relay || claude {
+        status: if relay || claude {
             None
+        } else if d.relay {
+            // a local model the router loads on request, not loaded now
+            Some("cold".into())
         } else {
             // Without the control plane: live when a card it balances over is online.
             let online = d
@@ -316,6 +323,7 @@ pub fn model_of(
             .collect(),
         engine,
         aliases: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -383,8 +391,10 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
         by_name.push(model_of(&snap, d, &caps));
     }
     let mut cards_visible = p.is_none();
+    let mut may_list = true;
     if let (Some(cp), Some(p)) = (cp, p) {
         cards_visible = cp.access.allows(p, Perm::ReadControl);
+        let may_load = cp.access.allows(p, Perm::OnDemand);
         let routes = cp.backend.routes();
         let switching = cp.backend.state().job.is_some();
         let index: HashMap<String, usize> = routes
@@ -425,7 +435,12 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
             if (r.hidden && !p.is_admin()) || !p.may_use_route(&r.access) {
                 return false;
             }
-            if m.kind != "cloud" {
+            if m.title.is_none() {
+                m.title = r.title.clone();
+            }
+            if m.kind == "cloud" {
+                m.can_load = Some(true);
+            } else {
                 let serving = serving_cards(&snap, r);
                 let explicit = snap
                     .config
@@ -474,32 +489,28 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
                     .into(),
                 );
                 m.cold = Some(r.cold.clone());
+                load_preview(st, &snap, m, &r.cold, live, may_load);
             }
             true
         });
         fold_aliases(&mut by_name, &routes);
         if !cp.access.allows(p, Perm::Models) {
             by_name.clear();
+            may_list = false;
         }
     }
     let claude = by_name.iter().any(|m| is_claude(m.engine.as_deref()));
-    let cards = if cards_visible {
-        snap.config
-            .upstreams
-            .iter()
-            .map(|(id, u)| RouterCard {
-                id: id.clone(),
-                engine: Some(u.engine.clone()).filter(|e| !e.is_empty()),
-                model: u
-                    .catalog_model
-                    .clone()
-                    .or_else(|| Some(u.served_id.clone()).filter(|s| !s.is_empty())),
-                online: u.online,
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // The cards, for every caller that may list models (the chat's card strip); the admin's
+    // note only for those that may read the control state.
+    let mut cards = cards_now(st, &snap, &caps);
+    if !cards_visible {
+        for c in &mut cards {
+            c.note = None;
+        }
+    }
+    if !may_list {
+        cards.clear();
+    }
     RouterModels {
         principal: p.map(Principal::label).unwrap_or_else(|| "anyone".into()),
         models: by_name,
@@ -509,15 +520,119 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
     }
 }
 
+/// Whether a request for cold model `m` would be served now, and where (`can_load`,
+/// `why_not`, `loads_on`, `replaces`). `may_load`: this caller may start an on-demand load.
+fn load_preview(
+    st: &AppState,
+    snap: &Snapshot,
+    m: &mut RouterModel,
+    cold: &str,
+    live: bool,
+    may_load: bool,
+) {
+    if live {
+        m.can_load = Some(true);
+        return;
+    }
+    let no = |m: &mut RouterModel, why: &str| {
+        m.can_load = Some(false);
+        m.why_not = Some(why.to_string());
+    };
+    match cold {
+        "reject" => no(m, "Not loaded, and the router doesn't load it on request."),
+        "fallback" => no(m, "Not loaded: a loaded model answers instead."),
+        _ if !may_load => no(
+            m,
+            "This key may not load models on request; a loaded model can be used.",
+        ),
+        _ => match crate::ondemand::preview(st, snap, &m.id) {
+            Ok(card) => {
+                m.can_load = Some(true);
+                m.replaces = snap
+                    .config
+                    .upstreams
+                    .get(&card)
+                    .and_then(|u| u.catalog_model.clone());
+                m.loads_on = Some(card).filter(|c| !c.is_empty());
+            }
+            Err(why) => no(m, &why),
+        },
+    }
+}
+
+/// The cards now: the control plane's picture ([`ControlBackend::chat_cards`]) with what the
+/// data plane knows over it (online, replies running, lanes, the served context, a card an
+/// on-demand load is bringing up). Without the control plane: the upstreams. Cloud providers
+/// are never cards.
+///
+/// [`ControlBackend::chat_cards`]: crate::control_api::ControlBackend::chat_cards
+pub(crate) fn cards_now(
+    st: &AppState,
+    snap: &Snapshot,
+    caps: &HashMap<String, caps::EngineCaps>,
+) -> Vec<RouterCard> {
+    let mut cards = st
+        .control
+        .get()
+        .map(|cp| cp.backend.chat_cards())
+        .unwrap_or_default();
+    if cards.is_empty() {
+        cards = snap
+            .config
+            .upstreams
+            .iter()
+            .filter(|(_, u)| !u.cloud && !u.is_virtual())
+            .map(|(id, u)| RouterCard {
+                id: id.clone(),
+                engine: Some(u.engine.clone()).filter(|e| !e.is_empty()),
+                model: u
+                    .catalog_model
+                    .clone()
+                    .or_else(|| Some(u.served_id.clone()).filter(|s| !s.is_empty())),
+                online: u.online,
+                device: "gpu".into(),
+                state: if u.online { "serving" } else { "offline" }.into(),
+                ..Default::default()
+            })
+            .collect();
+    }
+    let switching = st.ext.ondemand.switching_cards();
+    for c in &mut cards {
+        if let Some(u) = snap.config.upstreams.get(&c.id).filter(|u| !u.cloud) {
+            // The proxy's view of whether it answers wins over the instance's.
+            if c.state == "serving" && !u.online && c.held_by.is_none() {
+                c.state = "offline".into();
+            }
+            c.online = u.online;
+            if u.online {
+                c.lanes = Some(u.lanes).filter(|n| *n > 0).or(c.lanes);
+                c.context = caps::merged(caps, [&c.id]).context.or(c.context);
+            }
+        }
+        if switching.contains(&c.id) {
+            c.state = "switching".into();
+        }
+        c.busy = st.card(&c.id).inflight;
+        if c.state == "serving" && c.busy > 0 {
+            c.state = "busy".into();
+        }
+    }
+    cards
+}
+
 /// The online cards that serve route `r` now: its first targets that have any, else its
 /// fallback targets' (`pool:live [(engine)]`, `card:X`, `model:<catalog id>` by what each card
 /// runs; another upstream's names are not counted).
-fn serving_cards(snap: &Snapshot, r: &crate::control_api::model::RouteView) -> Vec<String> {
+pub(crate) fn serving_cards(
+    snap: &Snapshot,
+    r: &crate::control_api::model::RouteView,
+) -> Vec<String> {
     let online: Vec<(&String, &crate::config::Upstream)> = snap
         .config
         .upstreams
         .iter()
-        .filter(|(_, u)| u.online && !u.is_virtual())
+        // a Cloud provider is never a card (D156), whatever a pool takes
+        .filter(|(_, u)| u.online && !u.is_virtual() && !u.cloud)
         .collect();
     let hit = |t: &str| -> Vec<String> {
         let pick = |f: &dyn Fn(&String, &crate::config::Upstream) -> bool| {
@@ -791,6 +906,135 @@ mod tests {
         assert!(ids.contains(&"inkling2-mini".to_string()));
         // The alias stays routable: its deployment is still in the config.
         assert!(!snap.deployments_named("inkling-2-mini").is_empty());
+    }
+
+    /// A router with the control plane over the sample config: `dense` ready on A and B (A
+    /// with two replies running), `small-model` loadable on request, card C unmanaged.
+    fn router_with_cards() -> (
+        tempfile::TempDir,
+        Arc<AppState>,
+        Vec<crate::state::CardGuard>,
+    ) {
+        use crate::control::lifecycle::{Instance, InstanceState};
+        let rc: crate::config::RouterConfig = serde_json::from_value(serde_json::json!({
+            "upstreams": {
+                "A": {"url": "http://e:1", "engine": "ninfer", "servedId": "dense-27b", "lanes": 4, "catalogModel": "dense"},
+                "B": {"url": "http://e:2", "engine": "ninfer", "servedId": "dense-27b", "lanes": 4, "catalogModel": "dense"},
+                "claude": {"url": "http://claude:1", "engine": "claude-cli", "cloud": true},
+            },
+            "deployments": [
+                {"name": "dense-27b", "cards": ["A", "B"], "servedId": "dense-27b"},
+                {"name": "dense-27b-a", "cards": ["A"], "servedId": "dense-27b"},
+                {"name": "small-model", "relay": true, "servedId": "small-model"},
+            ],
+            "relay": {"url": "http://127.0.0.1:9/"},
+            "onDemand": {"enabled": true, "dryRun": false,
+                "models": {"small-model": {"model": "small", "engine": "ninfer", "engineProfile": "2lane"}}},
+        }))
+        .unwrap();
+        let st = AppState::new(crate::config::Snapshot::build(rc, None).unwrap(), None);
+        let d = tempfile::tempdir().unwrap();
+        let main = d.path().join("router.toml");
+        std::fs::write(&main, include_str!("../tests/fixtures/control/sample.toml")).unwrap();
+        let store = Arc::new(crate::control::store::Store::memory().unwrap());
+        for card in ["A", "B"] {
+            store
+                .put_instance(&Instance {
+                    server: "gpu".into(),
+                    card: card.into(),
+                    engine: "ninfer".into(),
+                    spec: Some(crate::control::schema::CardSpec {
+                        engine: "ninfer".into(),
+                        profile: "4lane".into(),
+                        model: "dense".into(),
+                        devices: vec![],
+                    }),
+                    state: InstanceState::Ready,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let backend = crate::control_api::live::ConfigBackend::new(&main, d.path(), store);
+        let cp = crate::control_api::ControlPlane {
+            access: crate::access::Access::with_parts(
+                crate::access::AccessSettings::default(),
+                None,
+                None,
+                Arc::new(|| 0),
+            ),
+            backend,
+        };
+        let _ = st.control.set(Arc::new(cp));
+        // two replies running on A
+        let replies = vec![st.begin("A"), st.begin("A")];
+        (d, st, replies)
+    }
+
+    #[test]
+    fn the_model_list_says_where_each_model_runs_and_what_loading_one_takes() {
+        let (_d, st, _replies) = router_with_cards();
+        let lan = Principal::Anonymous { lan: true };
+        let m = models_for(&st, Some(&lan));
+        let find = |id: &str| m.models.iter().find(|x| x.id == id).cloned().unwrap();
+        let dense = find("dense-27b-a");
+        assert_eq!(dense.status.as_deref(), Some("live"));
+        assert_eq!(dense.serving, ["A"]);
+        assert_eq!(dense.can_load, Some(true));
+        // A cold model the router loads on request is a local model, not a relay's, and says
+        // which card it would take (a tie goes to B) and what that unloads.
+        let small = find("small-model");
+        assert_eq!(small.kind, "local");
+        assert_eq!(small.status.as_deref(), Some("cold"));
+        assert_eq!(small.title.as_deref(), Some("Small model"));
+        assert_eq!(small.can_load, Some(true), "{small:?}");
+        assert_eq!(small.loads_on.as_deref(), Some("B"));
+        assert_eq!(small.replaces.as_deref(), Some("dense"));
+        assert!(small.why_not.is_none());
+        // Every caller that may list models gets the cards, with no admin note and no cloud
+        // provider among them.
+        let ids: Vec<&str> = m.cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["A", "B", "C"]);
+        let a = &m.cards[0];
+        assert_eq!(a.state, "busy");
+        assert_eq!(a.busy, 2);
+        assert_eq!(a.engine.as_deref(), Some("ninfer"));
+        assert_eq!(a.model_title.as_deref(), Some("Dense 27B"));
+        assert_eq!(a.label.as_deref(), Some("fast card"));
+        assert_eq!(a.memory_gib, Some(32.0));
+        assert_eq!(a.lanes, Some(4));
+        assert_eq!(a.context, Some(131072));
+        assert_eq!(a.server.as_deref(), Some("GPU host"));
+        assert_eq!(m.cards[1].state, "serving");
+        assert_eq!(m.cards[2].state, "off");
+        assert!(m.cards.iter().all(|c| c.note.is_none()));
+        let json = serde_json::to_string(&m.cards).unwrap();
+        assert!(!json.contains("GPU-") && !json.contains("http"), "{json}");
+    }
+
+    #[test]
+    fn the_user_view_agrees_with_the_model_list() {
+        let (_d, st, _replies) = router_with_cards();
+        let cp = st.control.get().unwrap().clone();
+        let lan = Principal::Anonymous { lan: true };
+        let v = crate::control_api::user_view::view_for(&cp, cp.backend.as_ref(), &lan);
+        let m = models_for(&st, Some(&lan));
+        for name in ["dense-27b", "dense-27b-a", "small-model"] {
+            let in_view = v.models.iter().find(|x| x.name == name).unwrap();
+            let listed = m.models.iter().find(|x| x.id == name).unwrap();
+            assert_eq!(
+                Some(in_view.status.as_str()),
+                listed.status.as_deref(),
+                "{name}"
+            );
+            assert_eq!(in_view.serving, listed.serving, "{name}");
+        }
+        let dense = v.models.iter().find(|x| x.name == "dense-27b").unwrap();
+        assert_eq!(dense.status, "live");
+        assert_eq!(dense.serving, ["A", "B"]);
+        // anyone on the LAN who may chat may load a model on request
+        let small = v.models.iter().find(|x| x.name == "small-model").unwrap();
+        assert!(small.can_switch_on_demand);
+        assert_eq!(small.title.as_deref(), Some("Small model"));
     }
 
     #[test]

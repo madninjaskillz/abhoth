@@ -78,7 +78,8 @@ impl ChatAdmission {
 /// The caller of a chat request for the gate: through the control plane's access rules
 /// (🟨C's key introspection) when the control plane runs. Only a caller allowed to start an
 /// on-demand switch (`Perm::OnDemand`) keeps its principal; everyone else is anonymous here,
-/// so with `require_key` they cannot switch (their chat may still be served).
+/// so with `require_key` they cannot switch (their chat may still be served). A keyless
+/// caller on the LAN that may switch is `anonymous-lan` (one principal for the hourly limit).
 pub async fn chat_caller(
     st: &crate::state::AppState,
     headers: &HeaderMap,
@@ -93,7 +94,13 @@ pub async fn chat_caller(
         .resolve(headers, peer, "POST", "/v1/chat/completions")
         .await
     {
-        Ok(r) if r.may_on_demand => r.caller,
+        Ok(r) if r.may_on_demand => {
+            let mut c = r.caller;
+            if c.principal.is_none() {
+                c.principal = Some("anonymous-lan".into());
+            }
+            c
+        }
         _ => Caller::default(),
     }
 }

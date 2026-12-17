@@ -1184,8 +1184,10 @@ A route is **cold** when none of its targets has a Ready upstream. The policy:
 2. the request came through a **chat endpoint** (`/v1/chat/completions`, `/v1/responses`,
    `/v1/messages`) with a body that passed parsing; no other code path can construct a switch
    request (7.4);
-3. the caller's principal is allowed: route `on_demand.access` (default `admins`, or a key
-   list such as `keys:switchers`); anonymous LAN callers never switch;
+3. the caller's principal is allowed: since 0.16.89 everyone who may chat may load any
+   on-demand model (user keys and anonymous LAN callers too, the latter counted as one
+   principal, `anonymous-lan`, for the hourly limit); route `on_demand.access` is kept in the
+   schema for a later per-model rule and is not enforced;
 4. the request does **not** carry `x-abhoth-no-switch: 1` (set by routers chaining to us, by
    the canary and by every internal caller);
 5. `decide()` (ported, built) returns `switch`: guards, leases on the chosen card, minimum stay,
@@ -1597,7 +1599,7 @@ mapping is a clamp onto the target's list, so new engines only declare their lis
   |---|---|---|---|---|
   | `GET /v1/models` (filtered to routes they may use) | all | their routes | their routes | `access = "users"` routes |
   | chat endpoints | all routes | routes with `access = "users"` or listing them | listed routes | `access = "users"` routes, `anonymous_lan = true` |
-  | on-demand switch | yes | only routes with `allow_user_switch` | if granted | never |
+  | on-demand switch | yes | yes (0.16.89) | if granted | yes (0.16.89) |
   | leases | all | own | own | via `:8099` shim |
   | `/v1/model/info` | yes | no (403) | no | no; the transition keeps it open on the LAN for layoutctl-era scripts until cutover + 30 days |
   | read config, state, jobs, plans | yes | no | no | `:8098` GETs only |

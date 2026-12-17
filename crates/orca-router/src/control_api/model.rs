@@ -393,6 +393,9 @@ pub struct RouteView {
     /// The catalog model its first `model` target names (D149 model metadata).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// That catalog model's display name ("Qwen4 35B-A3B").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Image input from the config (catalog `vision` and the engine profile's options);
     /// `None` = can't be told without asking the engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]

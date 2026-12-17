@@ -294,11 +294,13 @@ fn control_plane() -> std::sync::Arc<orca_router::control_api::ControlPlane> {
 }
 
 #[tokio::test]
-async fn with_the_gate_only_a_switch_key_switches() {
+async fn with_the_gate_only_a_caller_that_may_chat_switches() {
+    // 0.16.89: everyone who may chat may load a model on request, a user key too (a keyless
+    // caller here is loopback, an admin; the permission table's tests cover the others).
     let (a, b) = (Fake::ok("A").await, Fake::ok("B").await);
     let relay = Fake::ok("relay").await;
     let dir = tempfile::tempdir().unwrap();
-    for (key, want) in [(USER_KEY, 0), (SWITCH_KEY, 1)] {
+    for (key, want) in [(USER_KEY, 1), (SWITCH_KEY, 1)] {
         let api = Fake::start(profiles_api()).await;
         let mut c = cfg(&a.url(), &b.url(), &relay.url(), &api.url(), dir.path());
         c.on_demand.control_gate = true;

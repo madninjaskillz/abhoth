@@ -221,13 +221,19 @@ impl Principal {
             return true;
         }
         match self {
+            // Whoever may chat may load a model on request (0.16.89: everyone may load
+            // everything from the chat's picker; the router picks the card, and the hourly
+            // limits and the guards still apply).
             Principal::Anonymous { lan } => match perm {
-                Perm::Models | Perm::Chat | Perm::Leases => *lan,
+                Perm::Models | Perm::Chat | Perm::Leases | Perm::OnDemand => *lan,
                 Perm::ModelInfo => *lan && model_info_lan,
                 _ => false,
             },
             Principal::Key(i) if i.role == Role::User => {
-                matches!(perm, Perm::Models | Perm::Chat | Perm::Leases)
+                matches!(
+                    perm,
+                    Perm::Models | Perm::Chat | Perm::Leases | Perm::OnDemand
+                )
             }
             Principal::Key(_) => match perm {
                 Perm::Models => self.scoped("models") || self.scoped("chat"),

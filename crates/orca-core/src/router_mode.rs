@@ -161,18 +161,88 @@ pub struct RouterModel {
     /// also takes, `inkling-2-mini` for `inkling2-mini`), not listed as models of their own.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// The catalog's display name ("Qwen4 35B-A3B"); `None`: only the id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Whether a request from this caller would be served now: live, cloud, or a cold model
+    /// the router loads on request (it may still queue). `None`: the router does not say
+    /// (routers before 0.16.89, or no control plane).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_load: Option<bool>,
+    /// Why not, in plain words, when `can_load` is false ("No card can run it now: card A is
+    /// offline.").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
+    /// For a cold model the router would load: the card it would take now (the router picks
+    /// it when the request comes, so this is a preview, not a promise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loads_on: Option<String>,
+    /// The model on that card that loading this one would unload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
-/// One GPU card, for the read-only view.
+/// One card (a GPU or a server's CPU), as the chat's card strip shows it: what runs there and
+/// how it is doing. Never a URL, a key, a GPU UUID or who took it offline.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RouterCard {
+    /// The card's letter (`A`), or the CPU card's id.
     pub id: String,
+    /// The engine id that runs a model there (`ninfer-merged`), not its kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// The catalog model it runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// It answers requests now.
     pub online: bool,
+    /// The server's display name ("DeepThought").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// What the card is ("V100-SXM3 32GB", "EPYC 96 cores").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// `gpu` or `cpu`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub device: String,
+    /// VRAM (a GPU) or the RAM budget (a CPU card), GiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_gib: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_title: Option<String>,
+    /// `serving`, `busy` (replies running: `busy`), `switching`, `offline`, `service` (only
+    /// always-on services run there) or `off` (nothing runs). Empty: not known.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state: String,
+    /// Replies running on it now.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub busy: u32,
+    /// Concurrent lanes of the model it serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lanes: Option<u32>,
+    /// Context window of the model it serves, in tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<i64>,
+    /// Another card's server spans this one (tensor parallel): that card's letter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
+    /// Always-on services on it (ComfyUI, Kokoro), by display name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<String>,
+    /// What those services do (`image`, `video`, `tts`, `stt`, `music`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub service_kinds: Vec<String>,
+    /// Only for callers that may read the control state: the admin's note (why it is
+    /// offline, and who took it offline).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// `GET /v1/abhoth/models`.
@@ -184,7 +254,8 @@ pub struct RouterModels {
     pub models: Vec<RouterModel>,
     /// A Claude model is among them (this key may use Claude).
     pub claude: bool,
-    /// The cards, when this caller may see them.
+    /// The cards and what runs on each, for every caller that may list models (routers
+    /// before 0.16.89: only for callers that may read the control state).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<RouterCard>,
     /// The router's config revision.
