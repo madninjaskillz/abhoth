@@ -266,8 +266,84 @@ export function choiceNote(row: PickerRow | undefined): string | null {
   }
 }
 
-/** The footer line on scope and default. */
-export function scopeNote(defaultModel: string | null | undefined): string {
-  const d = defaultModel ? `Default for new sessions: ${defaultModel}` : "No default model is set (the router picks)";
-  return `Applies to this conversation from your next message; not saved. ${d}, changed in Settings > Connection.`;
+/** The setting that holds the default model for new chats (its first entry; the rest is failover). */
+export const DEFAULT_KEY = "lmStudio.models";
+
+/**
+ * Where the default model lives for this conversation's project. `project`: the project overrides
+ * `lmStudio.models` (Settings > This project), so its default is its own; `global`: config.json,
+ * every project that doesn't override it; null: not known here (a remote tab: the other server's).
+ */
+export type DefaultScope = "project" | "global";
+
+export interface DefaultPlace {
+  scope: DefaultScope | null;
+  /** "Set default" is offered: the project's own override (anyone who uses it), or the global one (admins). */
+  canSet: boolean;
+}
+
+export function defaultPlace(o: { overridden: boolean; admin: boolean; remote: boolean }): DefaultPlace {
+  if (o.remote) return { scope: null, canSet: false };
+  if (o.overridden) return { scope: "project", canSet: true };
+  return { scope: "global", canSet: o.admin };
+}
+
+/**
+ * What "Set default" saves. A project's default is its override (PUT …/overrides/lmStudio.models);
+ * the global one goes through the project's settings (PUT /api/projects/{pid}/settings, as
+ * Settings does): this session's default changes now, and config.json is saved for new chats.
+ */
+export function defaultSave(id: string, scope: DefaultScope): { via: "override" | "settings"; key: string; value: string[] } {
+  return { via: scope === "project" ? "override" : "settings", key: DEFAULT_KEY, value: id ? [id] : [] };
+}
+
+/** "Default for new chats in this project" / "…everywhere". */
+export function scopeLabel(scope: DefaultScope | null): string {
+  return scope === "project" ? "Default for new chats in this project" : scope === "global" ? "Default for new chats everywhere" : "Default for new chats";
+}
+
+/** The listed model `id` names (its id or an alias), after folding. */
+export function modelFor(models: PickerModel[], id: string | null | undefined): PickerModel | undefined {
+  if (!id) return undefined;
+  return foldAliases(models).find((m) => names(m, id));
+}
+
+/** A default's readable name: the model's title, else the id as given. */
+export function defaultName(doc: Pick<PickerDoc, "models">, id: string | null | undefined): string | null {
+  if (!id) return null;
+  const m = modelFor(doc.models, id);
+  return m ? modelName(m) : id;
+}
+
+/** The empty choice: no default, so new chats take whatever is loaded. */
+export const NO_DEFAULT = "None: use whatever's loaded (can change)";
+
+/**
+ * The default model's choices in Settings: the picker's names and alias folding, the id beside a
+ * title; live models first, then cloud, switching and the rest, each by name.
+ */
+export function defaultOptions(models: PickerModel[]): { id: string; label: string; status?: string }[] {
+  const rank = (m: PickerModel) => (m.status === "live" ? 0 : isCloud(m) ? 1 : m.status === "switching" ? 2 : 3);
+  return foldAliases(models)
+    .filter((m) => !same(m.id, "auto"))
+    .map((m) => {
+      const name = modelName(m);
+      return { m, name, id: m.id, label: name === m.id ? m.id : `${name} (${m.id})`, status: m.status ?? (isCloud(m) ? "cloud" : undefined) };
+    })
+    .sort((a, b) => rank(a.m) - rank(b.m) || a.name.localeCompare(b.name))
+    .map(({ id, label, status }) => ({ id, label, status }));
+}
+
+/** The footer line on scope and default: what a pick does, the default and where it is changed. */
+export function scopeNote(defaultModel: string | null | undefined, place: DefaultPlace = { scope: "global", canSet: false }): string {
+  const where = place.scope === "project" ? "Settings > This project" : "Settings > Models & Providers";
+  const d = defaultModel
+    ? `${scopeLabel(place.scope)}: ${defaultModel}`
+    : `No default for new chats${place.scope === "project" ? " in this project" : ""}: they use whatever's loaded, which can change`;
+  const how = place.canSet
+    ? `; tap the star on a model to make it the default (or ${where})`
+    : place.scope === null
+      ? `, set on that server in ${where}`
+      : `, set by an admin in ${where}`;
+  return `Applies to this conversation from your next message; not saved. ${d}${how}.`;
 }

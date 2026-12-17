@@ -85,7 +85,7 @@ fn builtins() -> Vec<Overridable> {
             "lmStudio.models",
             "Model",
             "Without inference profiles, the model a project's session asks for.",
-            "connection",
+            "models",
             Backing::Setting,
         ),
         Overridable::new(

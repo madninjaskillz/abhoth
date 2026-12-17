@@ -57,7 +57,7 @@ export interface TabDef {
   /** Config tabs: the groups of settings shown, in order. */
   groups?: GroupDef[];
   /** Config tabs with a panel of their own besides the settings (always shown when the tab is visible). */
-  panel?: "connection" | "migo" | "updates" | "sync";
+  panel?: "connection" | "models" | "migo" | "updates" | "sync";
   /** Words the search finds the tab (and its panel) by. */
   keywords?: string[];
   visible: (c: TabContext) => boolean;
@@ -94,12 +94,12 @@ export const SETTINGS_TABS: TabDef[] = [
     group: "app",
     panel: "connection",
     blurb: "Sothoth Router: where this app's models come from. Connect to your Sothoth Router, or use Local Engines: this PC's engines, unmanaged URLs and Cloud, routed by the built-in Sothoth Router in this app.",
-    keywords: ["sothoth", "router", "connection", "connect", "key", "abhoth key", "sign in with abhoth", "key request", "openai", "lm studio", "default model", "find router"],
+    keywords: ["sothoth", "router", "connection", "connect", "key", "abhoth key", "sign in with abhoth", "key request", "openai", "lm studio", "find router"],
     groups: [
       {
         title: "Address and key",
         blurb: "The server the models run on and the key sent to it.",
-        keys: ["lmStudio.connection", "lmStudio.baseUrl", "lmStudio.apiKey", "lmStudio.models", "lmStudio.timeoutSeconds"],
+        keys: ["lmStudio.connection", "lmStudio.baseUrl", "lmStudio.apiKey", "lmStudio.timeoutSeconds"],
       },
     ],
     visible: admins,
@@ -109,8 +109,12 @@ export const SETTINGS_TABS: TabDef[] = [
     label: "Models & Providers",
     kind: "config",
     group: "app",
-    blurb: "How the model answers, how much it remembers, and what happens when a model fails.",
+    panel: "models",
+    blurb: "The model new chats start with, how the model answers, how much it remembers, and what happens when a model fails.",
+    keywords: ["default model", "default", "model for new chats", "new chats", "set as default", "which model", "model list", "router models", "lmStudio.models"],
     groups: [
+      // In router mode the row is hidden: the panel's list of the router's models picks it.
+      { title: "Default model", blurb: "The first model is what new chats ask for; the rest are tried in turn when it fails.", keys: ["lmStudio.models"] },
       {
         title: "Responses",
         blurb: "Sampling and the size of each answer.",

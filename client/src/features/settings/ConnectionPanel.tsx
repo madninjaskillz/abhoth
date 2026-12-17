@@ -6,6 +6,8 @@ import { connectionApi, settingsApi, type DiscoveredRouter, type KeyRequestPollR
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { localEnginesApi, sothothLine } from "@/features/machine/localEngines";
+import { NO_DEFAULT, defaultName, defaultOptions, modelFor, modelName, scopeLabel } from "@/features/chat/modelPicker";
+import type { ProjectCtx } from "./ThisProject";
 import { CONNECTION_KEY, capabilityBadges, formatTokens, hiddenInMode, howToGetKey, keyHint, normalizeUrl, pickerOrder, routerAdminEntry, routerPick, savedNote, statusLine, waitLeft, type ConnectionMode, type KeyKind } from "./connection";
 
 const field = "h-8 w-full rounded-md border bg-background px-2 text-sm outline-none focus:border-primary disabled:opacity-60";
@@ -108,7 +110,11 @@ export function ConnectionPanel({ pid, mode, sections }: { pid: string | null; m
         <>
           {status.data?.router && <RouterSummary info={status.data.router} baseUrl={status.data.baseUrl} />}
           {status.data?.router && <KeyBox pid={pid} info={status.data.router} keyKind={status.data.apiKey} pending={status.data.keyRequest ?? null} onChanged={refresh} />}
-          <RouterModels pid={pid} needsKey={!!status.data?.router?.auth.required && status.data?.apiKey !== "abhoth"} />
+          {pid ? (
+            <RouterModels pid={pid} needsKey={!!status.data?.router?.auth.required && status.data?.apiKey !== "abhoth"} />
+          ) : (
+            <DefaultModelPointer />
+          )}
           {status.data?.router && <RouterAdmin />}
           {hidden.length > 0 && (
             <p className="text-xs text-muted-foreground" data-testid="connection-hidden">
@@ -447,6 +453,58 @@ function KeyBox({ pid, info, keyKind, pending, onChanged }: { pid: string | null
   );
 }
 
+/** Connection's pointer to the default model, which is picked in Models & Providers. */
+function DefaultModelPointer() {
+  const models = useQuery({ queryKey: ["router-models", "server"], queryFn: () => connectionApi.models(null), staleTime: 15000, retry: false });
+  const name = models.data ? defaultName(models.data, models.data.chosen) : null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 text-xs" data-testid="connection-default-model">
+      <span className="font-medium">Default model for new chats:</span>
+      <span className={cn(name ? "text-foreground" : "text-warning")}>{models.isSuccess ? (name ?? "none (whatever's loaded)") : "…"}</span>
+      <a className="text-primary hover:underline" href="#settings/models" data-testid="connection-default-model-link">
+        Change it, and see the router's models, in Models &amp; Providers
+      </a>
+    </div>
+  );
+}
+
+/**
+ * Models & Providers' panel: the default model for new chats, in router mode picked from the
+ * router's models as this config's key sees them (with the per-key table and the cards); in Local
+ * Engines mode it is the first entry of the Default model list below. Global (config.json); the
+ * open project may override it (This project).
+ */
+export function DefaultModelPanel({ mode, project }: { mode: ConnectionMode; project: ProjectCtx | null }) {
+  const status = useQuery({ queryKey: ["connection", "server"], queryFn: () => connectionApi.status(null), staleTime: 15000, enabled: mode === "router" });
+  const own = project?.doc?.overrides.find((o) => o.key === "lmStudio.models");
+  return (
+    <section className="space-y-2 border-b py-3" data-testid="default-model-panel">
+      <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Default model</h3>
+      <p className="text-xs text-muted-foreground" data-testid="default-model-scope">
+        <b className="text-foreground">{scopeLabel("global")}</b>: every project that doesn't override it. Saved to config.json; open projects pick a change up when they
+        restart. The chat's model list sets it too (the star on a model).
+        {project && (
+          <>
+            {" "}
+            {own ? (
+              <>
+                <b className="text-foreground">{project.name}</b> overrides it with {own.display} (<a className="text-primary hover:underline" href="#settings/this-project">This project</a>).
+              </>
+            ) : (
+              <>{project.name} uses this one.</>
+            )}
+          </>
+        )}
+      </p>
+      {mode === "router" ? (
+        <RouterModels pid={null} needsKey={!!status.data?.router?.auth.required && status.data?.apiKey !== "abhoth"} />
+      ) : (
+        <p className="text-xs text-muted-foreground">Local Engines: the first model in the Default model list below.</p>
+      )}
+    </section>
+  );
+}
+
 /** The router's models as this config's key sees them; the default model is picked here. */
 function RouterModels({ pid, needsKey }: { pid: string | null; needsKey: boolean }) {
   const qc = useQueryClient();
@@ -457,6 +515,7 @@ function RouterModels({ pid, needsKey }: { pid: string | null; needsKey: boolean
     onSuccess: (r) => {
       setError(r.ok ? null : (r.error ?? "Refused."));
       void qc.invalidateQueries({ queryKey: ["router-models"] });
+      void qc.invalidateQueries({ queryKey: ["project-models"] });
       void qc.invalidateQueries({ queryKey: ["settings"] });
     },
     onError: (e) => setError(e instanceof Error ? e.message : String(e)),
@@ -464,32 +523,35 @@ function RouterModels({ pid, needsKey }: { pid: string | null; needsKey: boolean
   if (models.isLoading) return <div className="text-xs text-muted-foreground">Asking the router for its models…</div>;
   if (models.isError)
     return needsKey ? (
-      <div className="text-xs text-muted-foreground" data-testid="router-models-error">The router shows its models once a key is saved (above).</div>
+      <div className="text-xs text-muted-foreground" data-testid="router-models-error">The router shows its models once a key is saved (Settings &gt; Sothoth Router).</div>
     ) : (
       <div className="text-xs text-destructive" data-testid="router-models-error">The router's models: {(models.error as Error).message}</div>
     );
   const doc = models.data;
   if (!doc) return null;
   const ordered = pickerOrder(doc.models);
-  const chosen = doc.chosen ?? "";
-  const known = ordered.some((m) => m.id === chosen);
+  // The choices: one per model, aliases folded, titles with the id beside them (as the chat's list).
+  const options = defaultOptions(doc.models);
+  // An alias as the default selects its model's row.
+  const chosen = modelFor(doc.models, doc.chosen)?.id ?? doc.chosen ?? "";
+  const known = options.some((m) => m.id === chosen);
   return (
     <div className="space-y-2" data-testid="router-models">
       <label className="flex flex-wrap items-center gap-2 text-sm">
         <span className="font-medium">Default model</span>
         <select
-          className="h-8 min-w-[14rem] rounded-md border bg-background px-2 text-sm"
+          className="h-8 min-w-[14rem] max-w-full rounded-md border bg-background px-2 text-sm"
           value={chosen}
           disabled={choose.isPending}
           onChange={(e) => choose.mutate(e.target.value)}
           data-testid="router-default-model"
         >
-          <option value="">(the router's first live model)</option>
+          <option value="">{NO_DEFAULT}</option>
           {chosen && !known && <option value={chosen}>{chosen} (not offered to this key)</option>}
-          {ordered.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.id}
-              {m.status === "live" ? " • live" : m.status ? ` • ${m.status}` : ""}
+          {options.map((o) => (
+            <option key={o.id} value={o.id}>
+              {o.label}
+              {o.status ? ` • ${o.status}` : ""}
             </option>
           ))}
         </select>
@@ -497,6 +559,11 @@ function RouterModels({ pid, needsKey }: { pid: string | null; needsKey: boolean
           Claude: <b className={doc.claude ? "text-success" : "text-foreground"}>{doc.claude ? "available to this key" : "not available to this key"}</b>
         </span>
       </label>
+      {!chosen && (
+        <div className="text-xs text-warning" data-testid="router-default-none">
+          No default: new chats use whatever is loaded on the cards, so their model can change from one chat to the next.
+        </div>
+      )}
       {error && <div className="text-xs text-destructive">{error}</div>}
       <div className="max-h-56 overflow-y-auto rounded-md border">
         <table className="w-full text-xs" data-testid="router-models-table">
@@ -535,7 +602,15 @@ function RouterModels({ pid, needsKey }: { pid: string | null; needsKey: boolean
 function ModelRow({ m, chosen }: { m: RouterModel; chosen: boolean }) {
   return (
     <tr className={cn(chosen && "bg-primary/10")} data-testid="router-model">
-      <td className="px-2 py-1 font-mono">{m.id}</td>
+      <td className="px-2 py-1">
+        {modelName(m) === m.id ? (
+          <span className="font-mono">{m.id}</span>
+        ) : (
+          <>
+            {modelName(m)} <span className="font-mono text-[10px] text-muted-foreground">{m.id}</span>
+          </>
+        )}
+      </td>
       <td className="px-2 py-1 font-mono">{formatTokens(m.contextWindow)}</td>
       <td className="px-2 py-1">
         <span className="flex flex-wrap gap-1">

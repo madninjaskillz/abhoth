@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils";
 import { isAdmin } from "@/lib/auth";
 import { inDesktop, windowCommands } from "@/lib/desktop";
 import { openSettings, useSettingsNav } from "./settingsNav";
-import { ConnectionPanel } from "./ConnectionPanel";
+import { ConnectionPanel, DefaultModelPanel } from "./ConnectionPanel";
 import { openToolsWithFilter } from "@/features/tools/ToolsPane";
 import { modeOf, visibleInMode } from "./connection";
 import { MigoPanel } from "@/features/machine/MigoSharing";
@@ -178,6 +178,7 @@ export function SettingsDialog({ project, requested, onClose }: { project: Proje
                   {activeTab.panel === "updates" && <UpdatesPanel />}
                   {activeTab.panel === "sync" && <SyncPanel />}
                   {activeTab.panel === "connection" && doc.isSuccess && <ConnectionPanel key="server" pid={null} mode={mode} sections={all} />}
+                  {activeTab.panel === "models" && doc.isSuccess && <DefaultModelPanel mode={mode} project={overrides} />}
                   {groupsOfTab(activeTab, all).map((g) => (
                     <SettingsGroup key={g.name} group={g} hide={hide} unsaved={g.settings.some((x) => dirty.has(x.key))}>
                       {(x) => <SettingRow key={x.key} setting={x} />}

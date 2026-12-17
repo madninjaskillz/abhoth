@@ -3,14 +3,14 @@
 // session's `status` events (orca-core live::LiveStatus), so remote tabs show the server's.
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, Cpu, FoldVertical, Loader2, Users } from "lucide-react";
-import { api } from "@/lib/api";
+import { Check, ChevronDown, Cpu, FoldVertical, Loader2, Star, Users } from "lucide-react";
+import { api, overridesApi, settingsApi } from "@/lib/api";
 import { useProject, useSession } from "@/store/session";
 import { cn } from "@/lib/utils";
 import { MODE_HELP, SwitchAllCardsDialog, useProfiles } from "@/features/profiles/Profiles";
 import { isAdmin } from "@/lib/auth";
 import { contextView, modeView, modelLock, modelView, type Level, type ModelView } from "./statusModel";
-import { choiceNote, pickerGroups, scopeNote, selectable, type PickerRow } from "./modelPicker";
+import { DEFAULT_KEY, choiceNote, defaultName, defaultPlace, defaultSave, pickerGroups, scopeLabel, scopeNote, selectable, type PickerRow } from "./modelPicker";
 import { cardChips, cloudLine, panelRows, panelTitle, phoneSummary, type Dot } from "./cardStrip";
 import { useModelPickerRequest } from "./pickerRequest";
 
@@ -425,6 +425,17 @@ function ModelChip({
   // Read while open (shared with the card strip, which keeps it fresh).
   const models = useRouterModels(pid, open);
   const groups = models.data ? pickerGroups(models.data, asked) : [];
+  // Where the default lives: this project's override of lmStudio.models, else the global one.
+  const overrides = useQuery({
+    queryKey: ["overrides", pid],
+    queryFn: () => overridesApi.get(pid),
+    enabled: open && !host,
+    staleTime: 15000,
+    retry: false,
+  });
+  const place = defaultPlace({ overridden: !!overrides.data?.overrides.some((o) => o.key === DEFAULT_KEY), admin: isAdmin(), remote: !!host });
+  const [starring, setStarring] = useState<string | null>(null);
+  const [starNote, setStarNote] = useState<string | null>(null);
   const rows = selectable(groups);
 
   // Focus the current model's row (else the first) when the list arrives.
@@ -452,6 +463,35 @@ function ModelChip({
       setError((e as { data?: { error?: string; message?: string } }).data?.error ?? (e instanceof Error ? e.message : String(e)));
     } finally {
       setSaving(null);
+    }
+  };
+
+  /** "Set default": the project's override, or the global default (this session now, config.json for new chats). */
+  const makeDefault = async (row: PickerRow) => {
+    if (!place.scope) return;
+    const plan = defaultSave(row.id, place.scope);
+    setStarring(row.id);
+    setError(null);
+    setStarNote(null);
+    try {
+      if (plan.via === "override") {
+        qc.setQueryData(["overrides", pid], await overridesApi.set(pid, plan.key, plan.value));
+      } else {
+        const r = await settingsApi.set(pid, plan.key, plan.value);
+        if (!r.ok) {
+          setError(r.error ?? "Not changed.");
+          return;
+        }
+      }
+      setStarNote(`${scopeLabel(place.scope)}: ${row.name}.`);
+      void qc.invalidateQueries({ queryKey: ["project-models", pid] });
+      void qc.invalidateQueries({ queryKey: ["router-models"] });
+      void qc.invalidateQueries({ queryKey: ["settings"] });
+      void qc.invalidateQueries({ queryKey: ["overrides", pid] });
+    } catch (e) {
+      setError((e as { data?: { error?: string } }).data?.error ?? (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setStarring(null);
     }
   };
 
@@ -488,6 +528,7 @@ function ModelChip({
         aria-expanded={open}
         onClick={() => {
           setNote(null);
+          setStarNote(null);
           setOpen((o) => !o);
         }}
         onKeyDown={(e) => {
@@ -542,8 +583,8 @@ function ModelChip({
               <div key={g.key} role="group" aria-label={g.title || "auto"} data-testid={`status-model-group-${g.key}`}>
                 {g.title && <div className="px-2 pb-0.5 pt-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{g.title}</div>}
                 {g.rows.map((r) => (
+                  <div key={r.id} className="flex items-stretch gap-0.5 rounded hover:bg-accent/40" data-testid={`status-model-item-${r.id}`}>
                   <button
-                    key={r.id}
                     type="button"
                     role="option"
                     aria-selected={r.current}
@@ -551,7 +592,7 @@ function ModelChip({
                     disabled={r.disabled || saving !== null}
                     data-model-row
                     data-state={r.state}
-                    className="flex w-full items-start gap-2 rounded px-2 py-1.5 text-left hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+                    className="flex min-w-0 flex-1 items-start gap-2 rounded px-2 py-1.5 text-left hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={() => (r.current ? close() : void pick(r))}
                     data-testid={`status-model-row-${r.id}`}
                   >
@@ -559,7 +600,7 @@ function ModelChip({
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5">
                         <span className={cn("size-1.5 shrink-0 rounded-full", dot[r.state])} aria-hidden />
-                        <span className="truncate">{r.name}</span>
+                        <span className="max-w-[65%] shrink-0 truncate">{r.name}</span>
                         {r.name !== r.id && (
                           <span className="shrink truncate font-mono text-[10px] text-muted-foreground" title={[r.id, ...r.aliases].join(" = ")} data-testid="status-model-row-id">
                             {[r.id, ...r.aliases].join(" = ")}
@@ -570,7 +611,11 @@ function ModelChip({
                             = {r.aliases.join(" = ")}
                           </span>
                         )}
-                        {r.isDefault && <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">default</span>}
+                        {r.isDefault && (
+                          <span className="shrink-0 rounded bg-primary/15 px-1 text-[10px] font-medium text-primary" title={scopeLabel(place.scope)} data-testid="status-model-row-default">
+                            default
+                          </span>
+                        )}
                         {r.window && (
                           <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground" title={`Context window ${r.window} tokens (prompt and reply), as the router serves it`}>
                             {r.window}
@@ -581,6 +626,24 @@ function ModelChip({
                       <span className="block text-[11px] leading-snug text-muted-foreground">{r.detail}</span>
                     </span>
                   </button>
+                  {r.id !== "auto" && g.key !== "other" && (place.canSet || r.isDefault) && (
+                    <button
+                      type="button"
+                      className={cn(
+                        "flex w-8 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary disabled:cursor-default",
+                        r.isDefault && "text-primary hover:text-primary",
+                      )}
+                      title={r.isDefault ? scopeLabel(place.scope) : `Make ${r.name} the ${scopeLabel(place.scope).toLowerCase()}`}
+                      aria-label={r.isDefault ? `${r.name} is the default for new chats` : `Set ${r.name} as the default for new chats`}
+                      aria-pressed={r.isDefault}
+                      disabled={r.isDefault || !place.canSet || starring !== null || saving !== null}
+                      onClick={() => void makeDefault(r)}
+                      data-testid={`status-model-default-${r.id}`}
+                    >
+                      {starring === r.id ? <Loader2 className="size-3.5 animate-spin" /> : <Star className={cn("size-3.5", r.isDefault && "fill-current")} aria-hidden />}
+                    </button>
+                  )}
+                  </div>
                 ))}
               </div>
             ))}
@@ -595,10 +658,15 @@ function ModelChip({
                 onClick={() => void pick(null)}
                 data-testid="status-model-reset"
               >
-                Back to the default ({defaultModel})
+                Back to the default ({defaultName(models.data!, defaultModel)})
               </button>
             )}
-            <div data-testid="status-model-scope">{scopeNote(defaultModel)}</div>
+            {starNote && (
+              <div className="text-success" role="status" data-testid="status-model-default-note">
+                {starNote}
+              </div>
+            )}
+            <div data-testid="status-model-scope">{scopeNote(models.data ? defaultName(models.data, defaultModel) : defaultModel, place)}</div>
             {switchAll && (
               <button
                 type="button"

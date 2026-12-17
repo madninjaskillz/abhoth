@@ -11,7 +11,15 @@ import {
   pickerGroups,
   rowOf,
   scopeNote,
+  scopeLabel,
   selectable,
+  defaultPlace,
+  defaultSave,
+  defaultName,
+  defaultOptions,
+  modelFor,
+  NO_DEFAULT,
+  DEFAULT_KEY,
   servingCards,
   switchText,
   type PickerDoc,
@@ -167,13 +175,71 @@ test("the keyboard walks the selectable rows in display order", () => {
   assert.deepEqual(loadedNow(doc), ["inkling2-mini"]);
 });
 
-test("the footer says it is this conversation only, and where the default is", () => {
+test("the footer says it is this conversation only, the default's scope, and where it is changed", () => {
+  const global = defaultPlace({ overridden: false, admin: true, remote: false });
   assert.equal(
-    scopeNote("inkling2-mini"),
-    "Applies to this conversation from your next message; not saved. Default for new sessions: inkling2-mini, changed in Settings > Connection.",
+    scopeNote("Inkling2 Mini", global),
+    "Applies to this conversation from your next message; not saved. Default for new chats everywhere: Inkling2 Mini; tap the star on a model to make it the default (or Settings > Models & Providers).",
   );
-  assert.match(scopeNote(null), /router picks/);
+  const project = defaultPlace({ overridden: true, admin: false, remote: false });
+  assert.match(scopeNote("Qwen4", project), /Default for new chats in this project: Qwen4; tap the star .*Settings > This project\)\.$/);
+  // Not an admin, no project override: shown, not settable here.
+  assert.match(scopeNote("Qwen4", defaultPlace({ overridden: false, admin: false, remote: false })), /everywhere: Qwen4, set by an admin in Settings > Models & Providers\.$/);
+  assert.match(scopeNote("Qwen4", defaultPlace({ overridden: false, admin: true, remote: true })), /Default for new chats: Qwen4, set on that server/);
+  // No default: says plainly that it follows what is loaded and can change.
+  assert.match(scopeNote(null, global), /No default for new chats: they use whatever's loaded, which can change;/);
+  assert.match(scopeNote(null, project), /No default for new chats in this project:/);
+  assert.match(scopeNote(null), /set by an admin/);
   assert.equal(choiceNote(undefined), null);
+});
+
+test("where Set default saves: the project's override, else the global default (admins only)", () => {
+  assert.deepEqual(defaultPlace({ overridden: false, admin: true, remote: false }), { scope: "global", canSet: true });
+  assert.deepEqual(defaultPlace({ overridden: false, admin: false, remote: false }), { scope: "global", canSet: false });
+  assert.deepEqual(defaultPlace({ overridden: true, admin: false, remote: false }), { scope: "project", canSet: true });
+  assert.deepEqual(defaultPlace({ overridden: true, admin: true, remote: true }), { scope: null, canSet: false });
+  // The same call Settings makes: lmStudio.models = [id].
+  assert.equal(DEFAULT_KEY, "lmStudio.models");
+  assert.deepEqual(defaultSave("qwen4-35b-a3b", "global"), { via: "settings", key: "lmStudio.models", value: ["qwen4-35b-a3b"] });
+  assert.deepEqual(defaultSave("qwen4-35b-a3b", "project"), { via: "override", key: "lmStudio.models", value: ["qwen4-35b-a3b"] });
+  assert.equal(scopeLabel("global"), "Default for new chats everywhere");
+  assert.equal(scopeLabel("project"), "Default for new chats in this project");
+});
+
+test("the default is marked on its row (by id or alias), and on that row only", () => {
+  const rows = (d: PickerDoc) => pickerGroups(d, null).flatMap((g) => g.rows).filter((r) => r.isDefault).map((r) => r.id);
+  assert.deepEqual(rows(doc), ["inkling2-mini"]);
+  // After Set default on qwen, the router answers chosen = its id: the mark moves.
+  assert.deepEqual(rows({ ...doc, chosen: "qwen4-35b-a3b" }), ["qwen4-35b-a3b"]);
+  const aliased: PickerDoc = { ...doc, chosen: "inkling-2-mini", models: doc.models.map((m) => (m.id === "inkling2-mini" ? { ...m, aliases: ["inkling-2-mini"] } : m)) };
+  assert.deepEqual(rows(aliased), ["inkling2-mini"]);
+  assert.deepEqual(rows({ ...doc, chosen: null }), []);
+  assert.equal(modelFor(aliased.models, "INKLING-2-MINI")?.id, "inkling2-mini");
+});
+
+test("Settings' default model choices: titles with ids, aliases folded, live first, and a plain empty choice", () => {
+  const titled: PickerDoc = {
+    ...doc,
+    models: [
+      ...doc.models.map((m) => (m.id === "qwen4-35b-a3b" ? { ...m, title: "Qwen4 35B-A3B" } : m.id === "inkling2-mini" ? { ...m, title: "Inkling2 Mini", aliases: ["inkling-2-mini"] } : m)),
+      { id: "inkling-2-mini", kind: "local", status: "live", title: "Inkling2 Mini" },
+    ],
+  };
+  const o = defaultOptions(titled.models);
+  assert.deepEqual(o.map((x) => x.label), [
+    "Inkling2 Mini (inkling2-mini)",
+    "Claude Opus (claude-opus)",
+    "Claude Sonnet (claude-sonnet)",
+    "dense-pi-abl",
+    "flash-next",
+    "Qwen4 35B-A3B (qwen4-35b-a3b)",
+  ]);
+  assert.equal(o[0].status, "live");
+  assert.equal(o[1].status, "cloud");
+  assert.equal(defaultName(titled, "inkling-2-mini"), "Inkling2 Mini");
+  assert.equal(defaultName(titled, "gone-model"), "gone-model");
+  assert.equal(defaultName(titled, null), null);
+  assert.match(NO_DEFAULT, /whatever's loaded \(can change\)/);
 });
 
 test("each row shows the window the router serves the model with, when it says", () => {

@@ -96,6 +96,9 @@ test("each key is named by at most one group, and every group has a line under i
 
 test("settings go where their group says; unknown keys follow their section; unknown sections go to Advanced", () => {
   assert.deepEqual(placeSetting("LLM Server", "lmStudio.baseUrl"), { tab: "connection", group: "Address and key", advanced: false });
+  // The default model for new chats: on Models & Providers, first, not on the connection page.
+  assert.deepEqual(placeSetting("LLM Server", "lmStudio.models"), { tab: "models", group: "Default model", advanced: false });
+  assert.deepEqual(groupsOfTab(tabById("models")!, realSchema)[0].name, "Default model");
   assert.deepEqual(placeSetting("LLM Server", "lmStudio.backupOnRefusal"), { tab: "models", group: "Failover between models", advanced: true });
   assert.equal(placeSetting("Context", "context.charsPerToken").advanced, true);
   assert.equal(placeSetting("Desktop", "desktop.bridgeMode").tab, "migo");
@@ -176,7 +179,10 @@ test("search covers all tabs and says which tab each match is on", () => {
 test("pane matching ignores plain config tabs and empty queries", () => {
   assert.equal(paneMatches(tabById("account")!, "2FA"), true);
   assert.equal(paneMatches(tabById("account")!, " "), false);
-  assert.equal(paneMatches(tabById("models")!, "models"), false);
+  assert.equal(paneMatches(tabById("agent")!, "agent"), false);
+  // The default model lives on Models & Providers (its panel), found by what people call it.
+  assert.equal(paneMatches(tabById("models")!, "default model"), true);
+  assert.equal(paneMatches(tabById("connection")!, "default model"), false);
   assert.equal(paneMatches(tabById("migo")!, "migo"), true);
 });
 
