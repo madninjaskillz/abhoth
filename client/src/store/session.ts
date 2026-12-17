@@ -55,6 +55,8 @@ export interface LiveAgent {
   requestedModel?: string | null;
   /** What answered its last request; null = not known. */
   servedModel?: string | null;
+  /** Why a helper runs on its model: spawn (set for it), role, schedule, lead, parent, default. */
+  modelSource?: string | null;
   isLead: boolean;
 }
 

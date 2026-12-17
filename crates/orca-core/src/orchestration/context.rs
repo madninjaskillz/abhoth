@@ -47,6 +47,12 @@ pub struct AgentState {
     pub provider_model: Option<String>,
     /// "haiku" / "local" in a mixed swarm, else None.
     pub model_tag: Option<String>,
+    /// The model it runs on and the rule that picked it ([`super::model_choice`]), fixed at
+    /// spawn: follow-ups and messages from its tab keep it.
+    pub model_choice: super::model_choice::AgentModelChoice,
+    /// The model its requests name on the session's client (set for each run); None = the
+    /// client's own (a slot, a named provider or a type model).
+    pub request_model: Option<String>,
     pub started_at: Option<SystemTime>,
     pub completed_at: Option<SystemTime>,
     /// When its last model request finished.
@@ -243,6 +249,11 @@ impl AgentContext {
 
     pub fn model_tag(&self) -> Option<String> {
         self.state().model_tag.clone()
+    }
+
+    /// The model it runs on and why ([`super::model_choice`]).
+    pub fn model_choice(&self) -> super::model_choice::AgentModelChoice {
+        self.state().model_choice.clone()
     }
 
     pub fn provider(&self) -> Option<String> {

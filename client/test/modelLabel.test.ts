@@ -64,3 +64,14 @@ test("a bridge (no requested model) shows its own label; no layout = the config'
   assert.equal(l.source, "config");
   assert.equal(modelLabel({}, null, null).tip, "model —");
 });
+
+test("a helper's bar says why it runs on its model", () => {
+  const lead = modelLabel({ requestedModel: "qwen4-35b-a3b", modelSource: "lead" });
+  assert.equal(lead.text, "qwen4-35b-a3b");
+  assert.equal(lead.why, "from lead");
+  assert.equal(lead.tip, "model qwen4-35b-a3b (from lead)");
+  const own = modelLabel({ requestedModel: "caveling-2-mini", modelSource: "spawn" });
+  assert.equal(own.why, "set for this agent");
+  assert.equal(modelLabel({ requestedModel: "x" }).why, null);
+  assert.equal(modelLabel({ requestedModel: "x", modelSource: "weird" }).why, null);
+});

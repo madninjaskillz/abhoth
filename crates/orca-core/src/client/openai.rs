@@ -254,9 +254,9 @@ impl OpenAiClient {
             .map(|m| m.to_wire(self.settings.echo_reasoning))
             .collect();
         body.insert("messages".into(), Value::Array(wire));
-        // A request that names no model of its own (a sub-agent's: the C# orchestrator leaves
-        // `ChatOptions.ModelId` unset) gets the client's model right after the messages.
-        let early_model = options.model_from_client && options.model.is_none();
+        // A sub-agent's request (the C# orchestrator leaves `ChatOptions.ModelId` unset) has its
+        // model right after the messages: the client's, or the one the agent was given.
+        let early_model = options.model_from_client;
         if early_model {
             body.insert("model".into(), json!(model));
         }

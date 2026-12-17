@@ -373,7 +373,18 @@ impl AgentSession {
         }
         if let Some(orchestrator) = &self.orchestrator {
             orchestrator.set_config(self.config.clone());
+            orchestrator.set_lead_model(self.requested_model());
         }
+    }
+
+    /// The model this conversation asks for (what agents it spawns inherit): the one chosen with
+    /// `/model` or the chat's model picker, else the configured one, else the client's. What was
+    /// asked for (e.g. `auto`), not a failover's backup or what the server answered with.
+    pub fn requested_model(&self) -> Option<String> {
+        self.primary_model_override
+            .clone()
+            .or_else(|| self.config.lm_studio.primary_model().map(str::to_string))
+            .or_else(|| self.client.settings().default_model.clone())
     }
 
     pub fn active_model(&self) -> Option<String> {

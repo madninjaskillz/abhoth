@@ -8,6 +8,7 @@ pub mod context;
 pub mod custom_agents;
 pub mod events;
 pub mod labels;
+pub mod model_choice;
 pub mod orchestrator;
 pub mod palette;
 pub mod prompt_loader;
@@ -27,6 +28,7 @@ pub use client::{
 };
 pub use context::{AgentContext, AgentSpec, AgentState};
 pub use events::AgentEvent;
+pub use model_choice::{AgentModelChoice, AgentModelSource, RoleModelHook, RoleModelRequest};
 pub use orchestrator::*;
 pub use provider_routes::{ProviderClientFactory, ProviderRoutes};
 pub use slot_provider::SlotClientProvider;

@@ -79,6 +79,8 @@ impl Command for ModelCommand {
         if let Some(model) = args.first() {
             ctx.session.config.lm_studio.models = vec![model.clone()];
             ctx.session.primary_model_override = Some(model.clone());
+            // Agents started from now on (/agent too) run on it.
+            ctx.session.sync_agents();
             ctx.console
                 .markup_line(&format!("[green]Model set to: {}[/]", escape(model)));
             return CommandResult::Ok;
@@ -101,6 +103,7 @@ impl Command for ModelCommand {
         }
         ctx.session.primary_model_override = selected.first().cloned();
         ctx.session.config.lm_studio.models = selected;
+        ctx.session.sync_agents();
         CommandResult::Ok
     }
 }

@@ -160,6 +160,10 @@ impl Tool for SpawnAgentTool {
             "to": {
                 "type": "string",
                 "description": "Follow-up: the letter of an agent that already finished (e.g. \"A\"). The task is sent to it and it resumes with its own context instead of a new agent starting."
+            },
+            "model": {
+                "type": "string",
+                "description": "Optional model for this agent, one the server offers (e.g. a smaller, cheaper model for a search). Leave it out to run on the same model as you."
             }
         },
         "required": ["task"]
@@ -181,6 +185,7 @@ impl Tool for SpawnAgentTool {
         let agent_type = str_arg(args, "agent_type").unwrap_or("general");
         let label = str_arg(args, "label");
         let to = str_arg(args, "to");
+        let model = str_arg(args, "model");
         let Some(manager) = self.handle.get() else {
             return ToolResult::error("Agent spawning not configured.");
         };
@@ -188,7 +193,7 @@ impl Tool for SpawnAgentTool {
         if let Some(to) = to.filter(|t| !t.trim().is_empty()) {
             return ToolResult::success(manager.run_follow_up_tool(to.trim(), &task, &ct).await);
         }
-        ToolResult::success(manager.run_spawn_tool(&task, agent_type, label, &ct).await)
+        ToolResult::success(manager.run_spawn_tool(&task, agent_type, label, model, &ct).await)
     }
 }
 
@@ -267,7 +272,8 @@ impl Tool for SpawnAgentsTool {
                     "properties": {
                         "task": { "type": "string", "description": "Full, self-contained task description for this agent." },
                         "agent_type": { "type": "string", "description": "explore, plan, bash, review, or general (default)." },
-                        "label": { "type": "string", "description": "Optional progress-bar name, at most 4 words. Derived from the task when omitted." }
+                        "label": { "type": "string", "description": "Optional progress-bar name, at most 4 words. Derived from the task when omitted." },
+                        "model": { "type": "string", "description": "Optional model for this agent, one the server offers. Leave it out to run on the same model as you." }
                     },
                     "required": ["task"]
                 }
@@ -320,6 +326,7 @@ pub fn parse_specs(entries: &[Value]) -> Vec<ParallelAgentSpec> {
                 label: str_arg(e, "label").map(str::to_string),
                 size: None,
                 after: None,
+                model: str_arg(e, "model").map(str::to_string),
             })
         })
         .collect()
@@ -457,5 +464,23 @@ mod tests {
         assert_eq!(specs[0].agent_type, "general");
         assert_eq!(specs[1].agent_type, "explore");
         assert_eq!(specs[1].label.as_deref(), Some("Scan"));
+        assert_eq!(specs[1].model, None);
+    }
+
+    #[test]
+    fn a_spec_may_name_its_own_model() {
+        let specs = parse_specs(&[json!({"task": "find X", "model": "caveling-2-mini"})]);
+        assert_eq!(specs[0].model.as_deref(), Some("caveling-2-mini"));
+        let tool = SpawnAgentTool {
+            handle: AgentToolsHandle::new(),
+        };
+        assert!(tool.parameter_schema()["properties"]["model"].is_object());
+        let many = SpawnAgentsTool {
+            handle: AgentToolsHandle::new(),
+        };
+        assert!(
+            many.parameter_schema()["properties"]["agents"]["items"]["properties"]["model"]
+                .is_object()
+        );
     }
 }

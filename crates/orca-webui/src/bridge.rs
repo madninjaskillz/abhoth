@@ -86,6 +86,7 @@ pub fn decorate_agents(
                     is_lead: true,
                     requested_model: None,
                     served_model: None,
+                    model_source: None,
                 },
             );
             0
@@ -118,6 +119,7 @@ pub fn decorate_agents(
                 is_lead: false,
                 requested_model: None,
                 served_model: None,
+                model_source: None,
             },
         );
     }

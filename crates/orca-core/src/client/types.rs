@@ -292,7 +292,8 @@ pub struct ChatOptions {
     pub tools: Vec<ToolDefinition>,
     pub additional: IndexMap<String, Value>,
     /// No `ModelId` in C#: the SDK writes the client's model right after the messages instead
-    /// of last (sub-agent requests).
+    /// of last (sub-agent requests). A sub-agent pinned to a model ([`Self::model`]) keeps that
+    /// place.
     pub model_from_client: bool,
 }
 

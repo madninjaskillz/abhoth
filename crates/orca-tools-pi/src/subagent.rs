@@ -38,6 +38,8 @@ pub struct PiSubagentTask {
     /// Indices of tasks in the same call that must finish first.
     pub after: Option<Vec<usize>>,
     pub is_new: bool,
+    /// The model for this task; None = the Lead's (inherited).
+    pub model: Option<String>,
 }
 
 impl PiSubagentTask {
@@ -49,6 +51,7 @@ impl PiSubagentTask {
             size: None,
             after: None,
             is_new: false,
+            model: None,
         }
     }
 }
@@ -124,7 +127,7 @@ impl Default for PiSubagentSettings {
 
 const WAIT_PROPERTY: &str = "\"wait\":{\"type\":\"boolean\",\"description\":\"Set true (alone) to wait for the helpers you started in the background and get their reports.\"},";
 
-const SCHEMA_WITHOUT_WAIT: &str = r#"{"type":"object","properties":{"to":{"type":"string","description":"Follow-up mode: the letter of an agent that already finished (e.g. \"A\"); task is the follow-up. The agent resumes with its own context."},"agent":{"type":"string","description":"Name of the agent to invoke (for single mode; default worker)"},"task":{"type":"string","description":"Task to delegate (for single mode)"},"label":{"type":"string","description":"Short label for the progress bar, at most 4 words (for single mode, optional)"},"new":{"type":"boolean","description":"Set true only when a task names files an earlier agent wrote but is really new work for a new agent (fixes go to the writer with to)"},"tasks":{"type":"array","items":{"type":"object","properties":{"agent":{"type":"string","description":"Name of the agent to invoke (default worker)"},"task":{"type":"string","description":"Task to delegate to the agent"},"label":{"type":"string","description":"Short label for the progress bar, at most 4 words (optional)"},"size":{"type":"integer","description":"Rough size: lines of code this task writes (optional). The biggest task starts first on a model copy of its own."},"id":{"type":"string","description":"Short id that other tasks can name in after (optional; the label works too)"},"new":{"type":"boolean","description":"Set true only when this task names files an earlier agent wrote but is really new work (fixes go to the writer with to)"},"after":{"type":"array","items":{"type":"string"},"description":"Ids, labels or 1-based numbers of tasks in this call that must finish first (optional; an earlier agent's letter also works and counts as met once it has finished). This task then starts at once and gets their reports. Name only tasks whose code this one cannot be written without (usually just the foundation), never siblings it reaches through the foundation's interfaces."}},"required":["agent","task"]},"description":"Array of {agent, task, label?, size?, id?, after?} for parallel execution, biggest task first"},"chain":{"type":"array","items":{"type":"object","properties":{"agent":{"type":"string","description":"Name of the agent to invoke (default worker)"},"task":{"type":"string","description":"Task with optional {previous} placeholder for prior output"},"label":{"type":"string","description":"Short label for the progress bar, at most 4 words (optional)"},"id":{"type":"string","description":"Short id that other steps can name in after (optional)"},"after":{"type":"array","items":{"type":"string"},"description":"Optional: ids, labels or 1-based numbers of the steps this step needs. If any step has after, the chain runs as a dependency graph: each step starts as soon as the steps it names finish (steps without after wait for the step before them)."}},"required":["agent","task"]},"description":"Array of {agent, task, label?} for sequential execution (with after: a dependency graph)"}}}"#;
+const SCHEMA_WITHOUT_WAIT: &str = r#"{"type":"object","properties":{"to":{"type":"string","description":"Follow-up mode: the letter of an agent that already finished (e.g. \"A\"); task is the follow-up. The agent resumes with its own context."},"agent":{"type":"string","description":"Name of the agent to invoke (for single mode; default worker)"},"task":{"type":"string","description":"Task to delegate (for single mode)"},"label":{"type":"string","description":"Short label for the progress bar, at most 4 words (for single mode, optional)"},"model":{"type":"string","description":"Model for this agent, one the server offers (optional; e.g. a smaller model for recon). Leave it out to run on the same model as you."},"new":{"type":"boolean","description":"Set true only when a task names files an earlier agent wrote but is really new work for a new agent (fixes go to the writer with to)"},"tasks":{"type":"array","items":{"type":"object","properties":{"agent":{"type":"string","description":"Name of the agent to invoke (default worker)"},"task":{"type":"string","description":"Task to delegate to the agent"},"label":{"type":"string","description":"Short label for the progress bar, at most 4 words (optional)"},"model":{"type":"string","description":"Model for this agent, one the server offers (optional; e.g. a smaller model for recon). Leave it out to run on the same model as you."},"size":{"type":"integer","description":"Rough size: lines of code this task writes (optional). The biggest task starts first on a model copy of its own."},"id":{"type":"string","description":"Short id that other tasks can name in after (optional; the label works too)"},"new":{"type":"boolean","description":"Set true only when this task names files an earlier agent wrote but is really new work (fixes go to the writer with to)"},"after":{"type":"array","items":{"type":"string"},"description":"Ids, labels or 1-based numbers of tasks in this call that must finish first (optional; an earlier agent's letter also works and counts as met once it has finished). This task then starts at once and gets their reports. Name only tasks whose code this one cannot be written without (usually just the foundation), never siblings it reaches through the foundation's interfaces."}},"required":["agent","task"]},"description":"Array of {agent, task, label?, size?, id?, after?} for parallel execution, biggest task first"},"chain":{"type":"array","items":{"type":"object","properties":{"agent":{"type":"string","description":"Name of the agent to invoke (default worker)"},"task":{"type":"string","description":"Task with optional {previous} placeholder for prior output"},"label":{"type":"string","description":"Short label for the progress bar, at most 4 words (optional)"},"model":{"type":"string","description":"Model for this agent, one the server offers (optional; e.g. a smaller model for recon). Leave it out to run on the same model as you."},"id":{"type":"string","description":"Short id that other steps can name in after (optional)"},"after":{"type":"array","items":{"type":"string"},"description":"Optional: ids, labels or 1-based numbers of the steps this step needs. If any step has after, the chain runs as a dependency graph: each step starts as soon as the steps it names finish (steps without after wait for the step before them)."}},"required":["agent","task"]},"description":"Array of {agent, task, label?} for sequential execution (with after: a dependency graph)"}}}"#;
 
 pub struct PiSubagentTool {
     settings: PiSubagentSettings,
@@ -417,6 +420,7 @@ impl Tool for PiSubagentTool {
             vec![PiSubagentTask {
                 label: blank(single_label).map(str::to_string),
                 is_new: is_true(args, "new"),
+                model: blank(get_string(args, "model")).map(str::to_string),
                 ..PiSubagentTask::new(single_agent, single_task.unwrap_or(""))
             }]
         } else if !tasks.is_empty() {
@@ -1007,6 +1011,7 @@ fn read_tasks(args: &Value, name: &str) -> Vec<PiSubagentTask> {
                 label: blank(get_string(item, "label")).map(str::to_string),
                 size: get_size(item),
                 is_new: is_true(item, "new"),
+                model: blank(get_string(item, "model")).map(str::to_string),
                 ..PiSubagentTask::new(agent_or_default(get_string(item, "agent")), task)
             })
         })

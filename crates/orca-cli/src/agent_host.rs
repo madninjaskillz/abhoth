@@ -204,7 +204,11 @@ impl orca_webui::live::AgentHost for WebAgentHost {
     /// `BuildAgents`: the Lead's bar, then running helpers and the six most recent finished.
     fn agents(&self) -> Vec<LiveAgent> {
         let o = &self.orchestrator;
-        let model = self.config.lm_studio.primary_model().map(str::to_string);
+        // The model this conversation asks for now (its picker or /model), not the one the
+        // session started with.
+        let model = o
+            .lead_model()
+            .or_else(|| self.config.lm_studio.primary_model().map(str::to_string));
         let mut list = vec![LiveAgent {
             id: LEAD_ID.into(),
             letter: "L".into(),
@@ -219,6 +223,7 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             is_lead: true,
             requested_model: model.clone(),
             served_model: None,
+            model_source: None,
         }];
         let all = o.get_all_agents();
         let mut finished: Vec<_> = all.iter().filter(|a| !a.is_active()).cloned().collect();
@@ -230,14 +235,18 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             .chain(finished.into_iter().take(6))
             .take(16);
         for a in shown {
-            let (slot, configured) = {
+            let (slot, configured, source) = {
                 let s = a.state();
                 (
                     s.slot.clone().or_else(|| s.last_slot.clone()),
+                    // A named provider's model once resolved, else the agent's own choice
+                    // (fixed at spawn: a later model pick does not change it).
                     s.provider_model
                         .clone()
+                        .or_else(|| s.model_choice.model.clone())
                         .or_else(|| s.model_tag.clone())
                         .or_else(|| model.clone()),
+                    s.model_choice.source.as_str().to_string(),
                 )
             };
             list.push(LiveAgent {
@@ -258,6 +267,7 @@ impl orca_webui::live::AgentHost for WebAgentHost {
                 is_lead: false,
                 requested_model: configured,
                 served_model: None,
+                model_source: Some(source),
             });
         }
         list

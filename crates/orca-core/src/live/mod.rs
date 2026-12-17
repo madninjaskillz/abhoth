@@ -535,6 +535,10 @@ pub struct LiveAgent {
     pub is_lead: bool,
     pub requested_model: Option<String>,
     pub served_model: Option<String>,
+    /// Why a helper runs on its model (`spawn`: set for it, `role`, `schedule`, `lead`:
+    /// inherited from the Lead, `parent`, `default`); None for the Lead and bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

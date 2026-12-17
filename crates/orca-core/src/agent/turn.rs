@@ -144,6 +144,9 @@ impl AgentSession {
     ) -> Result<TurnEnd, AgentError> {
         self.messages.push(user_message);
         self.begin_turn();
+        // Agents this turn spawns run on the model it asks for (`/model` changes only the
+        // session's settings): bring them to the session's client, settings and model.
+        self.sync_agents();
         // A new request: no Lead mode chosen yet, and the Lead's bar starts at 0%.
         if let Some(o) = &self.orchestrator {
             o.reset_lead_progress();

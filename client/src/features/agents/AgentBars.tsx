@@ -396,6 +396,7 @@ function Bar({ agent, live, localModel }: { agent: LiveAgent; live: LiveLayout |
           <span className="truncate">
             {agent.slot ? `${agent.slot} · ` : ""}
             <span data-testid="agent-model" data-source={model.source}>{model.text}</span>
+            {model.why === "set for this agent" && <span className="text-[10px]"> · own</span>}
           </span>
         </span>
       </Tip>

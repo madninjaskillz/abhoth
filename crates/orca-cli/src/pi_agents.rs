@@ -208,6 +208,7 @@ fn to_task(t: PiSubagentTask) -> SubagentTask {
         label: t.label,
         size: t.size,
         after: t.after,
+        model: t.model,
     }
 }
 

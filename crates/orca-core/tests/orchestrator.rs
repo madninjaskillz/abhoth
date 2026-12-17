@@ -309,6 +309,7 @@ fn spec(
         label: label.map(str::to_string),
         size,
         after,
+        model: None,
     }
 }
 
@@ -3748,4 +3749,209 @@ async fn finished_agent_without_its_conversation_refuses_a_message() {
         AgentMessageResult::NotAccepting
     );
     assert_eq!(result(&agent), "done");
+}
+
+
+// ── the model an agent runs on (model_choice) ────────────────────────────────
+
+fn config_on(model: &str) -> OrcaConfig {
+    let mut c = OrcaConfig::default();
+    c.lm_studio.models = vec![model.to_string()];
+    c
+}
+
+fn models_sent(client: &FuncClient) -> Vec<Option<String>> {
+    client.options().into_iter().map(|o| o.model).collect()
+}
+
+/// The Lead picked another model than the server's default (the chat's picker, /model): an
+/// agent it spawns without a model of its own runs on the Lead's, and says so.
+#[tokio::test]
+async fn a_spawned_agent_runs_on_the_model_the_lead_chose() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    o.set_lead_model(Some("qwen4-35b-a3b".into()));
+    let c = spawn_at(&o, "Look around", "general", 0).await;
+    assert_eq!(c.status(), AgentStatus::Completed);
+    assert_eq!(
+        c.model_choice(),
+        AgentModelChoice::new(Some("qwen4-35b-a3b".into()), AgentModelSource::Lead)
+    );
+    let sent = models_sent(&client);
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|m| m.as_deref() == Some("qwen4-35b-a3b")),
+        "{sent:?}"
+    );
+    // its requests keep the sub-agent shape (the model right after the messages)
+    assert!(client.options().iter().all(|o| o.model_from_client));
+}
+
+/// A model given for the spawn wins over the Lead's.
+#[tokio::test]
+async fn an_explicit_model_for_the_agent_wins_over_the_leads() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    o.set_lead_model(Some("qwen4-35b-a3b".into()));
+    let c = spawn_opts(
+        &o,
+        "Find the config loader",
+        SpawnOptions {
+            model: Some("caveling-2-mini".into()),
+            ..SpawnOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        c.model_choice(),
+        AgentModelChoice::new(Some("caveling-2-mini".into()), AgentModelSource::Spawn)
+    );
+    assert!(
+        models_sent(&client)
+            .iter()
+            .all(|m| m.as_deref() == Some("caveling-2-mini"))
+    );
+}
+
+/// spawn_agents: each task inherits the Lead's model unless it names its own.
+#[tokio::test]
+async fn parallel_agents_inherit_the_leads_model_unless_given_one() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    o.set_lead_model(Some("qwen4-35b-a3b".into()));
+    let batch = vec![
+        ParallelAgentSpec::new("Build the map", "general"),
+        ParallelAgentSpec {
+            model: Some("caveling-2-mini".into()),
+            ..ParallelAgentSpec::new("Search the docs", "explore")
+        },
+    ];
+    let agents = o.spawn_parallel(&batch, 0, &none()).await.unwrap();
+    assert_eq!(agents[0].model_choice().model.as_deref(), Some("qwen4-35b-a3b"));
+    assert_eq!(agents[0].model_choice().source, AgentModelSource::Lead);
+    assert_eq!(agents[1].model_choice().model.as_deref(), Some("caveling-2-mini"));
+    assert_eq!(agents[1].model_choice().source, AgentModelSource::Spawn);
+    let sent = models_sent(&client);
+    assert!(sent.iter().any(|m| m.as_deref() == Some("qwen4-35b-a3b")));
+    assert!(sent.iter().any(|m| m.as_deref() == Some("caveling-2-mini")));
+    assert!(sent.iter().all(|m| m.is_some()), "{sent:?}");
+}
+
+/// The Lead asked for "auto": its agents ask for "auto" too (what was asked for, not what
+/// answered).
+#[tokio::test]
+async fn an_auto_lead_hands_auto_to_its_agents() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    o.set_lead_model(Some("auto".into()));
+    let c = spawn_at(&o, "Look around", "general", 0).await;
+    assert_eq!(c.model_choice().model.as_deref(), Some("auto"));
+    assert!(models_sent(&client).iter().all(|m| m.as_deref() == Some("auto")));
+}
+
+/// A follow-up (or a message from its tab) keeps the model the agent was spawned on, even
+/// after the Lead moved to another.
+#[tokio::test]
+async fn a_continued_agent_keeps_its_model() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    o.set_lead_model(Some("qwen4-35b-a3b".into()));
+    let c = spawn_opts(&o, "Write the parser", retain()).await;
+    o.set_lead_model(Some("other-model".into()));
+    let before = client.options().len();
+    o.follow_up(&c.letter().to_string(), "Fix the off-by-one", &none())
+        .await
+        .unwrap();
+    let after = client.options();
+    assert!(after.len() > before);
+    assert!(
+        after[before..]
+            .iter()
+            .all(|o| o.model.as_deref() == Some("qwen4-35b-a3b"))
+    );
+    // a new agent follows the Lead's new model
+    let d = spawn_at(&o, "Look around", "general", 0).await;
+    assert_eq!(d.model_choice().model.as_deref(), Some("other-model"));
+}
+
+/// No model picked: the session's configured one, which the client already names (nothing
+/// pinned, as before).
+#[tokio::test]
+async fn without_a_lead_model_an_agent_uses_the_default_and_pins_nothing() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    let c = spawn_at(&o, "Look around", "general", 0).await;
+    assert_eq!(
+        c.model_choice(),
+        AgentModelChoice::new(Some("inkling2-mini".into()), AgentModelSource::Default)
+    );
+    assert!(models_sent(&client).iter().all(|m| m.is_none()));
+}
+
+/// Rule 2's hook: a configured model per role sits between the spawn's and the Lead's.
+#[tokio::test]
+async fn a_role_model_sits_between_the_spawns_and_the_leads() {
+    let client = FuncClient::stub("Done.");
+    let o = orchestrator(client.clone(), config_on("inkling2-mini"));
+    o.set_lead_model(Some("qwen4-35b-a3b".into()));
+    o.set_role_model_hook(Some(Arc::new(|r: &RoleModelRequest<'_>| {
+        (r.agent_type == "explore").then(|| "caveling-2-mini".to_string())
+    })));
+    let scout = spawn_at(&o, "Find X", "explore", 0).await;
+    assert_eq!(
+        scout.model_choice(),
+        AgentModelChoice::new(Some("caveling-2-mini".into()), AgentModelSource::Role)
+    );
+    let worker = spawn_at(&o, "Build X", "general", 0).await;
+    assert_eq!(worker.model_choice().source, AgentModelSource::Lead);
+    let given = spawn_opts(
+        &o,
+        "Find Y",
+        SpawnOptions {
+            model: Some("big-one".into()),
+            ..SpawnOptions::default()
+        },
+    )
+    .await;
+    assert_eq!(given.model_choice().source, AgentModelSource::Spawn);
+}
+
+/// Outside router mode a spawn's model is taken as given; a blank one is refused.
+#[tokio::test]
+async fn a_spawn_model_outside_router_mode_is_taken_as_given() {
+    let o = default_orch();
+    assert_eq!(o.validate_agent_model(" qwen ").await.unwrap(), "qwen");
+    assert!(o.validate_agent_model("  ").await.is_err());
+    assert!(o.validate_agent_model("a\nb").await.is_err());
+}
+
+/// `/model` in the CLI changes only the session's settings: syncing (each turn does) hands the
+/// Lead's pick to its agents, and the client's own default no longer decides.
+#[tokio::test]
+async fn the_sessions_model_pick_reaches_its_agents() {
+    use orca_core::agent::{AgentSession, ToolRegistry};
+    use orca_core::client::{ClientSettings, OpenAiClient, served_models::ServedModels};
+    let client = OpenAiClient::new(
+        ClientSettings::new("http://127.0.0.1:9/v1", "k", Some("inkling2-mini".into())),
+        Arc::new(ServedModels::default()),
+    );
+    let mut session = AgentSession::new(
+        config_on("inkling2-mini"),
+        client,
+        ToolRegistry::new(),
+        orca_abstractions::ToolContext::new(std::env::temp_dir()),
+    );
+    let o = default_orch();
+    session.orchestrator = Some(o.clone());
+    session.sync_agents();
+    assert_eq!(o.lead_model().as_deref(), Some("inkling2-mini"));
+    // what `/model qwen4` does
+    session.config.lm_studio.models = vec!["qwen4-35b-a3b".into()];
+    session.primary_model_override = Some("qwen4-35b-a3b".into());
+    assert_eq!(session.requested_model().as_deref(), Some("qwen4-35b-a3b"));
+    session.sync_agents();
+    assert_eq!(o.lead_model().as_deref(), Some("qwen4-35b-a3b"));
+    let c = spawn_at(&o, "Look around", "general", 0).await;
+    assert_eq!(c.model_choice().model.as_deref(), Some("qwen4-35b-a3b"));
+    assert_eq!(c.model_choice().source, AgentModelSource::Lead);
 }

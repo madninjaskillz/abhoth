@@ -140,6 +140,9 @@ pub struct SpawnOptions {
     pub schedule_position: Option<i32>,
     /// Run on this named provider instead of the schedule's (takes no place in the order).
     pub provider: Option<String>,
+    /// Run on this model (rule 1 of [`super::model_choice`]): it wins over the agent type's
+    /// model, the provider schedule and the Lead's model. None = inherit.
+    pub model: Option<String>,
     pub max_iterations: Option<i32>,
     pub max_output_tokens: Option<i32>,
     pub effort: Option<String>,
@@ -159,6 +162,8 @@ pub struct ParallelAgentSpec {
     pub label: Option<String>,
     pub size: Option<i32>,
     pub after: Option<Vec<usize>>,
+    /// The model for this task (rule 1 of [`super::model_choice`]); None = inherit.
+    pub model: Option<String>,
 }
 
 impl ParallelAgentSpec {
@@ -195,6 +200,20 @@ struct Ambient {
 
 tokio::task_local! {
     static AMBIENT: Ambient;
+}
+
+/// The spawner of an async flow ([`AgentOrchestrator::capture_spawner`]).
+#[derive(Clone, Default)]
+pub struct SpawnerScope(Option<Ambient>);
+
+impl SpawnerScope {
+    /// Run `fut` as that flow (nothing changes when it was the Lead's or the user's).
+    pub async fn run<F: std::future::Future>(self, fut: F) -> F::Output {
+        match self.0 {
+            Some(a) => AMBIENT.scope(a, fut).await,
+            None => fut.await,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -236,6 +255,11 @@ pub struct AgentOrchestrator {
     tool_images: Mutex<HashMap<String, Vec<crate::client::ImagePart>>>,
     cwd: PathBuf,
     platform: String,
+    /// The model the Lead asked for in this conversation (its model picker or `/model`): what
+    /// agents it spawns inherit (rule 4 of [`super::model_choice`]). None = the config's.
+    lead_model: RwLock<Option<String>>,
+    /// Rule 2's hook (a configured model per role); None = no such rule.
+    role_model_hook: RwLock<Option<super::model_choice::RoleModelHook>>,
     /// A follow-up after at least this pause gets the thinking-aware compaction first.
     pub resume_compaction_idle: Mutex<Duration>,
     /// How long the report after a timeout may take.
@@ -269,6 +293,8 @@ impl AgentOrchestrator {
             tool_images: Mutex::new(HashMap::new()),
             cwd: cwd.into(),
             platform: crate::agent::system_prompt::os_version_string(),
+            lead_model: RwLock::new(None),
+            role_model_hook: RwLock::new(None),
             resume_compaction_idle: Mutex::new(Duration::from_secs(120)),
             timeout_report_grace: Mutex::new(Duration::from_secs(180)),
         })
@@ -290,6 +316,98 @@ impl AgentOrchestrator {
 
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
+    }
+
+    /// The model the Lead asked for in this conversation (the session sets it before each turn
+    /// and when its model changes); agents spawned from then on inherit it.
+    pub fn set_lead_model(&self, model: Option<String>) {
+        *self.lead_model.write().unwrap_or_else(|e| e.into_inner()) =
+            model.filter(|m| !m.trim().is_empty());
+    }
+
+    /// The Lead's model: the one set by [`Self::set_lead_model`], else the config's.
+    pub fn lead_model(&self) -> Option<String> {
+        self.lead_model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.config().lm_studio.primary_model().map(str::to_string))
+    }
+
+    /// Rule 2 of [`super::model_choice`]: a model per agent role or kind of task.
+    pub fn set_role_model_hook(&self, hook: Option<super::model_choice::RoleModelHook>) {
+        *self
+            .role_model_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// The model for a new agent and the rule that picked it ([`super::model_choice`]).
+    /// `spawn`: the model given for this spawn. Called with the spawner's ambient (a nested
+    /// spawn inherits the spawning agent's model).
+    pub fn resolve_agent_model(
+        &self,
+        type_def: &AgentTypeDefinition,
+        task: &str,
+        spawn: Option<&str>,
+    ) -> super::model_choice::AgentModelChoice {
+        let hook = self
+            .role_model_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let role = type_def.model.clone().or_else(|| {
+            hook.and_then(|h| {
+                h(&super::model_choice::RoleModelRequest {
+                    agent_type: &type_def.name,
+                    task,
+                })
+            })
+        });
+        let parent = Self::current_agent().and_then(|a| a.model_choice().model);
+        let lead = self
+            .lead_model
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let config = self.config();
+        super::model_choice::resolve(&super::model_choice::ModelInputs {
+            spawn,
+            role: role.as_deref(),
+            parent: parent.as_deref(),
+            lead: lead.as_deref(),
+            default: config.lm_studio.primary_model(),
+        })
+    }
+
+    /// A spawn's `model` checked against what the server offers (router mode: the router's
+    /// model list; an alias maps to its id). Elsewhere, or when the router can't be asked, it
+    /// is taken as given. Err: the message for the Lead.
+    pub async fn validate_agent_model(&self, model: &str) -> Result<String, String> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("'model' is empty; leave it out to use the Lead's model.".into());
+        }
+        if model.len() > 200 || model.chars().any(char::is_control) {
+            return Err("'model' is not a model name.".into());
+        }
+        let config = self.config();
+        if config.demo_mode || !config.lm_studio.is_router() {
+            return Ok(model.to_string());
+        }
+        match crate::router_mode::models_cached(
+            &config.lm_studio.base_url,
+            &config.lm_studio.resolve_api_key(),
+            &crate::router_mode::probe_client(),
+        )
+        .await
+        {
+            Ok(models) => super::model_choice::check_against_router(&models, model),
+            Err(e) => {
+                tracing::warn!("could not list the router's models to check '{model}': {e}");
+                Ok(model.to_string())
+            }
+        }
     }
 
     /// The agent type registry (custom agents are registered through it).
@@ -403,6 +521,12 @@ impl AgentOrchestrator {
     /// The sub-agent whose tool call is running in this async flow, if any.
     pub fn current_agent() -> Option<Arc<AgentContext>> {
         AMBIENT.try_with(|a| a.agent.clone()).ok().flatten()
+    }
+
+    /// The spawner of this async flow, to carry into a task started from it (a background
+    /// hand-off): its agents then count as spawned by it (depth, inherited model).
+    pub fn capture_spawner() -> SpawnerScope {
+        SpawnerScope(AMBIENT.try_with(|a| a.clone()).ok())
     }
 
     /// `ToolResultImages.From`: keep the images of a native call's result for its tool message
@@ -855,6 +979,12 @@ impl AgentOrchestrator {
             );
             return (ctx, None);
         }
+        let spawn_model = options
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
         let position = if options.provider.is_some() {
             -1
         } else if let Some(reserved) = options.schedule_position {
@@ -879,8 +1009,15 @@ impl AgentOrchestrator {
         };
 
         let type_def = self.resolve_type(agent_type);
+        // The model (super::model_choice): a spawn's own model wins over everything; a named
+        // provider (rule 3) over the Lead's model.
+        let mut model_choice = self.resolve_agent_model(&type_def, task, spawn_model.as_deref());
         let scheduled_provider = options.provider.clone().or_else(|| {
-            if type_def.model.is_none() {
+            if !matches!(
+                model_choice.source,
+                super::model_choice::AgentModelSource::Spawn
+                    | super::model_choice::AgentModelSource::Role
+            ) {
                 self.config().agent.provider_at(position.max(0) as usize)
             } else {
                 None
@@ -892,6 +1029,14 @@ impl AgentOrchestrator {
             .provider_schedule
             .as_ref()
             .is_some_and(|s| !s.is_empty());
+        // On a named provider (a spawn's own, or the schedule's when no spawn or role model
+        // was given) the provider's model answers.
+        if scheduled_provider.is_some() {
+            model_choice = super::model_choice::AgentModelChoice::new(
+                scheduled_provider.clone(),
+                super::model_choice::AgentModelSource::Schedule,
+            );
+        }
         let model_tag = options.provider.clone().or_else(|| {
             has_schedule.then(|| {
                 scheduled_provider
@@ -933,6 +1078,7 @@ impl AgentOrchestrator {
             let mut s = ctx.state();
             s.provider = scheduled_provider;
             s.model_tag = model_tag;
+            s.model_choice = model_choice;
             s.started_at = Some(SystemTime::now());
             s.max_iterations = max_iterations;
             s.current_activity = Some("starting".into());
@@ -1102,6 +1248,7 @@ impl AgentOrchestrator {
                         &ct,
                         SpawnOptions {
                             label: spec.label.clone(),
+                            model: spec.model.clone(),
                             heavy: is_heavy,
                             on_placed: on_placed.map(|tx| {
                                 Box::new(move || {
@@ -1211,6 +1358,20 @@ impl AgentOrchestrator {
         resume_message: Option<&str>,
         ct: &CancelToken,
     ) {
+        // A model given for this spawn wins over its type's model (super::model_choice).
+        let choice = context.model_choice();
+        let overridden;
+        let type_def = if choice.source == super::model_choice::AgentModelSource::Spawn
+            && type_def.model.is_some()
+        {
+            overridden = AgentTypeDefinition {
+                model: None,
+                ..type_def.clone()
+            };
+            &overridden
+        } else {
+            type_def
+        };
         let timeout_seconds = context
             .timeout_seconds_override
             .or(type_def.timeout_seconds)
@@ -1283,6 +1444,7 @@ impl AgentOrchestrator {
         });
 
         // A slot first (may queue): the agent's timeout starts once it can run.
+        let mut on_slot = false;
         if type_def.model.is_none() && context.provider().is_none() {
             let waiting_ctx = context.clone();
             let me = self.clone();
@@ -1309,6 +1471,7 @@ impl AgentOrchestrator {
             };
             match lease {
                 Some(Some(lease)) => {
+                    on_slot = true;
                     client = lease.client;
                     own_client = Some(client.clone());
                     let mut s = context.state();
@@ -1347,6 +1510,27 @@ impl AgentOrchestrator {
             }
         }
         context.signal_placed();
+        // On the session's client its requests name the agent's model (the Lead's choice when
+        // it was spawned, or its own); a slot is a copy of one model, a provider or type model
+        // has its own.
+        // (The default model is the client's own: nothing to name.)
+        let request_model = (type_def.model.is_none()
+            && context.provider().is_none()
+            && !on_slot
+            && choice.source != super::model_choice::AgentModelSource::Default)
+            .then(|| choice.model.clone())
+            .flatten();
+        if on_slot
+            && choice.source == super::model_choice::AgentModelSource::Spawn
+            && let Some(m) = &choice.model
+        {
+            context.transcript.add(
+                super::transcript::AgentTranscriptKind::Status,
+                &format!("model {m} not applied: it runs on a copy of the local model"),
+                false,
+            );
+        }
+        context.state().request_model = request_model;
 
         let ambient = self.provider.ambient_backend(own_client.as_ref());
         let run = self.run_agent(
@@ -1784,6 +1968,7 @@ impl AgentOrchestrator {
                 temperature: Some(self.config().lm_studio.temperature),
                 max_output_tokens: self.max_output_tokens_for(context, route),
                 tools: request_tools.clone(),
+                model: context.state().request_model.clone(),
                 model_from_client: true,
                 ..ChatOptions::default()
             };
@@ -2457,10 +2642,12 @@ impl AgentOrchestrator {
         context: &AgentContext,
     ) {
         if type_def.model.is_none() && context.provider().is_none() {
+            let config = self.config();
+            let request_model = context.state().request_model.clone();
             request_parameters::apply(
                 options,
-                &self.config(),
-                self.config().lm_studio.primary_model(),
+                &config,
+                request_model.as_deref().or(config.lm_studio.primary_model()),
                 false,
             );
             request_parameters::apply_effort(
@@ -2511,6 +2698,7 @@ impl AgentOrchestrator {
             temperature: Some(self.config().lm_studio.temperature),
             max_output_tokens: self.max_output_tokens_for(context, None),
             tools: tools.to_vec(),
+            model: context.state().request_model.clone(),
             model_from_client: true,
             ..ChatOptions::default()
         };

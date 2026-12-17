@@ -78,6 +78,7 @@ impl Repl {
     pub(super) fn use_model_from_now(&mut self, model: &str) {
         self.session.client.settings_mut().default_model = Some(model.to_string());
         self.session.primary_model_override = Some(model.to_string());
+        self.session.sync_agents();
     }
 }
 

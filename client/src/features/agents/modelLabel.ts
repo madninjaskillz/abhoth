@@ -9,6 +9,28 @@ export interface ModelAgent {
   requestedModel?: string | null;
   /** What answered its last request; null = not known yet (or the server only echoed the alias). */
   servedModel?: string | null;
+  /** Why a helper runs on its model (spawn, role, schedule, lead, parent, default); none for the Lead. */
+  modelSource?: string | null;
+}
+
+/** Words for why an agent runs on its model ("from lead", "set for this agent"); null = not said. */
+export function modelSourceText(source: string | null | undefined): string | null {
+  switch (source) {
+    case "spawn":
+      return "set for this agent";
+    case "role":
+      return "its agent type's model";
+    case "schedule":
+      return "provider schedule";
+    case "lead":
+      return "from lead";
+    case "parent":
+      return "from the agent that started it";
+    case "default":
+      return "default model";
+    default:
+      return null;
+  }
 }
 
 /** The parts of the live server layout the label needs (LiveLayout from the profiles API). */
@@ -26,6 +48,8 @@ export interface ModelLabel {
   source: "served" | "layout" | "config";
   /** The card it ran on, when the slot says. */
   card: string | null;
+  /** Why it runs on that model ("from lead", "set for this agent"); null for the Lead. */
+  why: string | null;
 }
 
 /** "B3" → "B"; "A" → "A"; "waiting", "—", "claude" → null (only when the layout has that card). */
@@ -47,6 +71,12 @@ export function cardModel(c: { engine?: string | null; model?: string | null; op
  * for the same one runs on the local server, so the live layout may stand in for a reply not seen yet.
  */
 export function modelLabel(agent: ModelAgent, layout?: ModelLayout | null, localModel?: string | null): ModelLabel {
+  const l = baseLabel(agent, layout, localModel);
+  const why = modelSourceText(agent.modelSource);
+  return why ? { ...l, why, tip: `${l.tip} (${why})` } : { ...l, why: null };
+}
+
+function baseLabel(agent: ModelAgent, layout?: ModelLayout | null, localModel?: string | null): Omit<ModelLabel, "why"> {
   const requested = agent.requestedModel ?? null;
   const card = cardOfSlot(agent.slot, layout);
   const onCard = card ? ` (card ${card})` : "";

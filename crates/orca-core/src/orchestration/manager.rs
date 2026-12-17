@@ -21,6 +21,8 @@ pub struct SubagentTask {
     pub label: Option<String>,
     pub size: Option<i32>,
     pub after: Option<Vec<usize>>,
+    /// The model for this task; None = inherit ([`super::model_choice`]).
+    pub model: Option<String>,
 }
 
 /// What a Pi-style spawn hands back (`PiSubagentOutcome`): the agent type, success, and the
@@ -83,13 +85,19 @@ impl AgentManager {
     // ── model tools ──────────────────────────────────────────────────────────
 
     /// spawn_agent: run one agent and return its result text, tagged with its letter.
+    /// `model`: the model for this agent (checked first); None = inherit the Lead's.
     pub async fn run_spawn_tool(
         &self,
         task: &str,
         agent_type: &str,
         label: Option<&str>,
+        model: Option<&str>,
         ct: &CancelToken,
     ) -> String {
+        let model = match self.checked_model(model).await {
+            Ok(m) => m,
+            Err(e) => return format!("Sub-agent not started: {e}"),
+        };
         let depth = AgentOrchestrator::current_depth();
         self.print_line(&format!("    {agent_type}: {}", preview(task, 80)), depth);
         let context = self
@@ -101,6 +109,7 @@ impl AgentManager {
                 ct,
                 SpawnOptions {
                     label: label.map(str::to_string),
+                    model,
                     ..SpawnOptions::default()
                 },
             )
@@ -109,12 +118,41 @@ impl AgentManager {
         tool_result_text(&context)
     }
 
+    /// A spawn's model checked against what the server offers (see
+    /// [`AgentOrchestrator::validate_agent_model`]); None stays None (inherit).
+    pub async fn checked_model(&self, model: Option<&str>) -> Result<Option<String>, String> {
+        match model.map(str::trim).filter(|m| !m.is_empty()) {
+            None => Ok(None),
+            Some(m) => self.orchestrator.validate_agent_model(m).await.map(Some),
+        }
+    }
+
+    /// Every spec's model checked ([`Self::checked_model`]), mapped to the server's ids.
+    async fn checked_specs(
+        &self,
+        specs: &[ParallelAgentSpec],
+    ) -> Result<Vec<ParallelAgentSpec>, String> {
+        let mut out = Vec::with_capacity(specs.len());
+        for (i, spec) in specs.iter().enumerate() {
+            let model = self
+                .checked_model(spec.model.as_deref())
+                .await
+                .map_err(|e| format!("task {}: {e}", i + 1))?;
+            out.push(ParallelAgentSpec {
+                model,
+                ..spec.clone()
+            });
+        }
+        Ok(out)
+    }
+
     /// spawn_agents: run agents in parallel and return a markdown digest.
     pub async fn run_parallel_tool(
         &self,
         specs: &[ParallelAgentSpec],
         ct: &CancelToken,
     ) -> Result<String, String> {
+        let specs = &self.checked_specs(specs).await?;
         // Children run one level below the depth ceiling so they can't fan out again.
         let caller_depth = AgentOrchestrator::current_depth();
         let config = self.orchestrator.config();
@@ -182,6 +220,16 @@ impl AgentManager {
 
     /// Pi profile subagent tool: one task.
     pub async fn run_pi_one(&self, task: &SubagentTask, ct: &CancelToken) -> SubagentOutcome {
+        let model = match self.checked_model(task.model.as_deref()).await {
+            Ok(m) => m,
+            Err(e) => {
+                return SubagentOutcome {
+                    agent: task.agent.clone(),
+                    ok: false,
+                    output: format!("Sub-agent not started: {e}"),
+                };
+            }
+        };
         let depth = AgentOrchestrator::current_depth();
         self.print_line(
             &format!("    {}: {}", task.agent, preview(&task.task, 80)),
@@ -196,6 +244,7 @@ impl AgentManager {
                 ct,
                 SpawnOptions {
                     label: task.label.clone(),
+                    model,
                     ..SpawnOptions::default()
                 },
             )
@@ -219,9 +268,10 @@ impl AgentManager {
             ),
             depth,
         );
+        let specs = self.checked_specs(&to_specs(tasks)).await?;
         let contexts = self
             .orchestrator
-            .spawn_parallel(&to_specs(tasks), self.pi_child_depth(depth), ct)
+            .spawn_parallel(&specs, self.pi_child_depth(depth), ct)
             .await?;
         for c in &contexts {
             self.print_finish(c, depth);
@@ -288,12 +338,16 @@ impl AgentManager {
         let count = tasks.len();
         let me = self.clone();
         let child_depth = self.pi_child_depth(depth);
+        // Its agents are the caller's (a helper's hand-off inherits that helper's model).
+        let spawner = AgentOrchestrator::capture_spawner();
         let run = tokio::spawn(async move {
-            match me
-                .orchestrator
-                .spawn_parallel(&to_specs(&tasks), child_depth, &ct)
-                .await
-            {
+            let started = spawner.run(async {
+                let specs = me.checked_specs(&to_specs(&tasks)).await?;
+                me.orchestrator
+                    .spawn_parallel(&specs, child_depth, &ct)
+                    .await
+            });
+            match started.await {
                 Ok(contexts) => {
                     for c in &contexts {
                         me.print_finish(c, depth);
@@ -519,6 +573,7 @@ fn to_specs(tasks: &[SubagentTask]) -> Vec<ParallelAgentSpec> {
             label: t.label.clone(),
             size: t.size,
             after: t.after.clone(),
+            model: t.model.clone(),
         })
         .collect()
 }

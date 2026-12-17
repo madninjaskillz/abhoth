@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/misc";
 import { agentColor, cn } from "@/lib/utils";
 import { statusLabel, tabState, transcriptItems } from "./agentTabs";
+import { modelLabel } from "./modelLabel";
 import { agentTranscriptKey, useAgentTranscripts, useAgentUi } from "./agentStore";
 
 /**
@@ -30,6 +31,7 @@ export function AgentChat({ agent }: { agent: LiveAgent }) {
 
   const items = t ? transcriptItems(t) : [];
   const color = agentColor(agent.letter);
+  const model = modelLabel(agent);
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 border-b px-4 py-1.5 text-xs sm:px-6" data-testid="agent-chat-header">
@@ -65,6 +67,12 @@ export function AgentChat({ agent }: { agent: LiveAgent }) {
           {statusLabel(agent.status)}
           {state === "running" && agent.progress != null ? ` ${Math.round(agent.progress * 100)}%` : ""}
         </span>
+        {model.text && (
+          <span className="truncate text-muted-foreground" title={model.tip} data-testid="agent-chat-model" data-source={agent.modelSource ?? ""}>
+            {model.text}
+            {model.why ? `, ${model.why}` : ""}
+          </span>
+        )}
         {agent.activity && active && <span className="hidden truncate text-muted-foreground sm:inline">{agent.activity}</span>}
         {active && (
           <Button
