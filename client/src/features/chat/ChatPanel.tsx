@@ -16,7 +16,6 @@ import { useModelPickerRequest } from "./pickerRequest";
 import { modelLock } from "./statusModel";
 import { AttachmentChips, useAttachments } from "./Attachments";
 import { EngineBanner, EnginePicker, useEngineFlow } from "./EnginePicker";
-import { ProfilePicker } from "@/features/profiles/Profiles";
 import { MediaEngines, ServedByBadge } from "./MediaEngines";
 import { QuestionPrompts } from "./QuestionPrompts";
 import { MediaPreviews, useInlineMedia } from "./InlineMedia";
@@ -643,7 +642,6 @@ function Composer() {
         </div>
         <div className="mt-1.5 flex min-h-4 flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           <EnginePicker flow={engineFlow} />
-          <ProfilePicker pid={pid} busy={busy} />
           <MediaEngines />
           <InlineMediaToggle />
           <MoodsToggle />

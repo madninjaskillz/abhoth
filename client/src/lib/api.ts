@@ -199,13 +199,50 @@ export interface RouterModel {
   sampling?: Record<string, number>;
   /** Other names requests may use for it (an engine's served id), not listed on their own. */
   aliases?: string[];
+  /** The catalog's display name (routers from 0.16.89). */
+  title?: string;
+  /** Would a request from this key be served now (live, cloud, or loaded on request)? */
+  canLoad?: boolean;
+  /** Why not, in plain words. */
+  whyNot?: string;
+  /** The card a load would take now (the router picks it when the message comes). */
+  loadsOn?: string;
+  /** The catalog model on that card that would unload. */
+  replaces?: string;
+}
+
+/** A card and what runs on it (`GET /v1/abhoth/models` `cards`; for every key from 0.16.89). */
+export interface RouterCard {
+  id: string;
+  /** The engine id (`ninfer-merged`). */
+  engine?: string;
+  /** The catalog model it runs. */
+  model?: string;
+  online: boolean;
+  server?: string;
+  label?: string;
+  device?: string;
+  memoryGib?: number;
+  engineTitle?: string;
+  modelTitle?: string;
+  /** serving, busy, switching, offline, service (always-on services only), off. */
+  state?: string;
+  /** Replies running now. */
+  busy?: number;
+  lanes?: number;
+  context?: number;
+  heldBy?: string;
+  services?: string[];
+  serviceKinds?: string[];
+  /** The admin's note (admin keys only). */
+  note?: string;
 }
 
 export interface RouterModelsDoc {
   principal: string;
   models: RouterModel[];
   claude: boolean;
-  cards?: { id: string; engine?: string; model?: string; online: boolean }[];
+  cards?: RouterCard[];
   rev?: string;
   /** The model this config uses. */
   chosen?: string | null;

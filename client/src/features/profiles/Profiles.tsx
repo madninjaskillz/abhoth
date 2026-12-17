@@ -316,6 +316,50 @@ function LayoutTable({ data, onSwitch, onDelete }: { data: ProfileList; onSwitch
   );
 }
 
+/**
+ * "Switch all cards…" (the chat's model picker, admins only): the saved layouts, each with a
+ * switch, and this project's profile. Switching a single card is choosing a model in the picker.
+ */
+export function SwitchAllCardsDialog({ pid, busy, open, onClose }: { pid: string; busy: boolean; open: boolean; onClose: () => void }) {
+  const profiles = useProfiles(open);
+  const sw = useServerSwitch();
+  const d = profiles.data;
+  const live = d?.live?.layout ?? null;
+  return (
+    <>
+      <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+        <DialogContent className="max-w-2xl" data-testid="switch-all-cards">
+          <DialogTitle>Switch all cards</DialogTitle>
+          <DialogDescription>
+            Puts a saved set of models on every card at once, for everyone using them. To load one model, choose it in the model list instead: the router
+            switches one card. Now: <span className="font-mono text-foreground">{live ?? "unknown"}</span>
+            {live && d?.layouts?.[live] && <> ({layoutSummary(d.layouts[live])})</>}
+            {d?.offline && " · offline copy of the list"}
+          </DialogDescription>
+          {!d && <Loader2 className="size-4 animate-spin" />}
+          {d && !d.available && <p className="text-sm text-destructive">{d.error ?? "The layouts can't be read now."}</p>}
+          {d?.available && (
+            <>
+              <div className="flex flex-wrap items-center gap-2 rounded-md border p-2 text-[11px] text-muted-foreground" data-testid="switch-all-profile">
+                <span className="font-medium text-foreground">This conversation</span>
+                <ProfilePicker pid={pid} busy={busy} />
+              </div>
+              <LayoutTable
+                data={d}
+                onSwitch={(p) => {
+                  onClose();
+                  void sw.start(p);
+                }}
+              />
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+      <ServerSwitchDialog sw={sw} />
+    </>
+  );
+}
+
 export const MODE_HELP =
   "auto: the Lead decides when to hand work to helpers. hands-on: the Lead does the work itself. orchestrator: the Lead plans and delegates. peer: parallel pieces go to equal helpers.";
 

@@ -1,11 +1,15 @@
 // The chat's model picker (StatusStrip.tsx): the router's models for this project's session,
-// grouped by what choosing one does. Choosing sends nothing to the router: the next message
-// asks for the model, and a model that is not loaded is loaded then (about a minute).
+// grouped by what choosing one costs: Running (loaded now), Switch a card (your message waits
+// while the router loads it), Cloud (no card), Not now (can't be served now, with the reason).
+// Choosing sends nothing to the router: the next message asks for the model, and a model that
+// is not loaded is loaded then, on the card the router picks.
 // No imports, so node --test can load it.
 
 /** A model as the router lists it (`GET /v1/abhoth/models`, lib/api.ts RouterModel). */
 export interface PickerModel {
   id: string;
+  /** The catalog's display name ("Qwen4 35B-A3B"; routers from 0.16.89). */
+  title?: string;
   /** local (a GPU card), cloud (Claude and other providers) or relay (another router). */
   kind?: string;
   /** live, cold or switching. */
@@ -16,15 +20,33 @@ export interface PickerModel {
   serving?: string[];
   engine?: string;
   contextWindow?: number;
+  effortLevels?: string[];
   /** Other names requests may use for it (`inkling-2-mini` for `inkling2-mini`). */
   aliases?: string[];
+  /** Would a request from this key be served now (routers from 0.16.89)? */
+  canLoad?: boolean;
+  /** Why not, in plain words. */
+  whyNot?: string;
+  /** The card a load would take now (the router picks it when the message comes). */
+  loadsOn?: string;
+  /** The catalog model on that card that would unload. */
+  replaces?: string;
+}
+
+/** A card as the router lists it (lib/api.ts RouterCard). */
+export interface PickerCard {
+  id: string;
+  model?: string;
+  modelTitle?: string;
+  engine?: string;
+  online: boolean;
 }
 
 export interface PickerDoc {
   models: PickerModel[];
   claude?: boolean;
-  /** The cards, when this key may see them. */
-  cards?: { id: string; model?: string; online: boolean }[];
+  /** The cards (routers from 0.16.89: for every key; before, for admin keys only). */
+  cards?: PickerCard[];
   /** The session's default model (lmStudio.models[0]). */
   chosen?: string | null;
 }
@@ -33,6 +55,10 @@ export type RowState = "auto" | "loaded" | "switching" | "load" | "fallback" | "
 
 export interface PickerRow {
   id: string;
+  /** What the row is called: the model's title, else its id. */
+  name: string;
+  /** Other names it answers to, folded into this row. */
+  aliases: string[];
   state: RowState;
   /** One line on what choosing it does. */
   detail: string;
@@ -45,8 +71,10 @@ export interface PickerRow {
   window: string | null;
 }
 
+export type GroupKey = "auto" | "running" | "switch" | "cloud" | "notnow" | "other";
+
 export interface PickerGroup {
-  key: "auto" | "loaded" | "load" | "cloud" | "unavailable" | "other";
+  key: GroupKey;
   title: string;
   rows: PickerRow[];
 }
@@ -71,7 +99,36 @@ export function cardList(ids: string[]): string {
   return `cards ${ids.slice(0, -1).join(", ")} and ${ids[ids.length - 1]}`;
 }
 
-/** The cards serving `m`: the router's own list, else the cards table (admin keys). */
+/** "claude-opus" -> "Claude Opus": a readable name for a model the catalog gives no title. */
+export function modelName(m: Pick<PickerModel, "id" | "title">): string {
+  if (m.title?.trim()) return m.title.trim();
+  if (/^claude-[a-z]+$/i.test(m.id)) return m.id.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+  return m.id;
+}
+
+/**
+ * One row per model: a listed name that is another listed model's alias (an engine's served id,
+ * `inkling-2-mini` for `inkling2-mini`) folds into that model's row. Routers from 0.16.87 fold
+ * these themselves; this also covers older ones that list an alias with the same title.
+ */
+export function foldAliases(models: PickerModel[]): PickerModel[] {
+  const out: PickerModel[] = models.map((m) => ({ ...m, aliases: [...(m.aliases ?? [])] }));
+  const gone = new Set<number>();
+  out.forEach((m, i) => {
+    if (gone.has(i)) return;
+    out.forEach((o, j) => {
+      if (i === j || gone.has(j) || gone.has(i)) return;
+      // `o` is an alias of `m`: listed under m's aliases
+      if ((m.aliases ?? []).some((a) => same(a, o.id))) {
+        gone.add(j);
+        for (const a of o.aliases ?? []) if (!names(m, a)) m.aliases!.push(a);
+      }
+    });
+  });
+  return out.filter((_, i) => !gone.has(i));
+}
+
+/** The cards serving `m`: the router's own list, else the cards table. */
 export function servingCards(m: PickerModel, doc: PickerDoc): string[] {
   if (m.serving?.length) return m.serving;
   return (doc.cards ?? []).filter((c) => c.online && names(m, c.model)).map((c) => c.id);
@@ -79,46 +136,74 @@ export function servingCards(m: PickerModel, doc: PickerDoc): string[] {
 
 const isCloud = (m: PickerModel) => m.kind === "cloud";
 
+/** "none…high". */
+const effortRange = (l?: string[]) => (l && l.length > 1 ? `effort ${l[0]}…${l[l.length - 1]}` : null);
+
+/** The title of the model on `card` (what a load there unloads), else the router's id for it. */
+function onCard(doc: PickerDoc, card: string, model?: string): string | null {
+  const c = (doc.cards ?? []).find((x) => x.id === card);
+  const id = model ?? c?.model;
+  if (!id) return null;
+  if (c && same(c.model, id) && c.modelTitle) return c.modelTitle;
+  const m = doc.models.find((x) => names(x, id));
+  return m ? modelName(m) : id;
+}
+
+/** What a load does, as far as the router says: the card it takes and what unloads there. */
+export function switchText(m: PickerModel, doc: PickerDoc): string {
+  if (!m.loadsOn) return "Switches a card to it (the router picks the card).";
+  const gone = onCard(doc, m.loadsOn, m.replaces);
+  return gone ? `Takes card ${m.loadsOn}: ${gone} unloads there.` : `Takes card ${m.loadsOn}.`;
+}
+
 /** One row's state and its line. */
 export function rowOf(m: PickerModel, doc: PickerDoc): Pick<PickerRow, "state" | "detail" | "disabled"> {
   if (isCloud(m)) {
     const claude = (m.engine ?? "").startsWith("claude");
     return {
       state: "cloud",
-      detail: claude ? "Claude, through the router's Claude Code. Uses no card and loads nothing." : "A cloud model through the router. Uses no card.",
+      detail: claude ? "Claude, through the router's Claude Code. No card." : "A cloud model through the router. No card.",
       disabled: false,
     };
   }
   if (m.status === "live") {
     const cards = servingCards(m, doc);
-    return { state: "loaded", detail: cards.length ? `Loaded now on ${cardList(cards)}.` : "Loaded now.", disabled: false };
+    const parts = [cards.length ? `On ${cards.join(" + ")}` : "Loaded now", m.engine, effortRange(m.effortLevels)].filter(Boolean);
+    return { state: "loaded", detail: parts.join(" · "), disabled: false };
   }
-  if (m.status === "switching")
-    return { state: "switching", detail: "The cards are switching models now: it may be loading. Sending waits for it or loads it.", disabled: false };
-  if (m.cold === "reject") return { state: "unavailable", detail: "Not loaded, and the router doesn't load it on request.", disabled: true };
-  if (m.cold === "fallback") return { state: "fallback", detail: "Not loaded: the router answers with a loaded model instead.", disabled: false };
-  if (m.cold === "on_demand" || m.status === "cold")
-    return {
-      state: "load",
-      detail: "Not loaded. Your next message loads it onto a card (about a minute), replacing the model on that card.",
-      disabled: false,
-    };
+  if (m.status === "switching") return { state: "switching", detail: "A card is switching to it now: your message waits for it.", disabled: false };
+  if (m.cold === "fallback") return { state: "fallback", detail: m.whyNot ?? "Not loaded: a loaded model answers instead.", disabled: false };
+  if (m.canLoad === false || m.cold === "reject")
+    return { state: "unavailable", detail: m.whyNot ?? "Not loaded, and the router doesn't load it on request.", disabled: true };
+  if (m.cold === "on_demand" || m.status === "cold") return { state: "load", detail: switchText(m, doc), disabled: false };
   return { state: "unknown", detail: "The router doesn't say whether it is loaded.", disabled: false };
 }
 
 /** The live models' names (what `auto` answers with now). */
 export function loadedNow(doc: PickerDoc): string[] {
-  return doc.models.filter((m) => !isCloud(m) && m.status === "live").map((m) => m.id);
+  return foldAliases(doc.models)
+    .filter((m) => !isCloud(m) && m.status === "live")
+    .map(modelName);
 }
 
+export const GROUP_TITLES: Record<Exclude<GroupKey, "auto" | "other">, string> = {
+  running: "Running",
+  switch: "Switch a card (your message waits)",
+  cloud: "Cloud",
+  notnow: "Not now",
+};
+
 /**
- * The picker's groups: auto, loaded now, loaded when you send, Claude / cloud, not available.
- * `current`: the model this conversation asks for (the status line's); a name the router does
- * not list for this key gets its own row so it can be seen and left.
+ * The picker's groups: auto, Running, Switch a card, Cloud, Not now. `current`: the model this
+ * conversation asks for (the status line's); a name the router does not list for this key gets
+ * its own row so it can be seen and left.
  */
 export function pickerGroups(doc: PickerDoc, current: string | null | undefined): PickerGroup[] {
+  const models = foldAliases(doc.models);
   const mk = (id: string, r: Pick<PickerRow, "state" | "detail" | "disabled">, window?: number, m?: PickerModel): PickerRow => ({
     id,
+    name: m ? modelName(m) : id,
+    aliases: m?.aliases ?? [],
     ...r,
     current: m ? names(m, current) : same(id, current),
     isDefault: m ? names(m, doc.chosen) : same(id, doc.chosen),
@@ -138,20 +223,21 @@ export function pickerGroups(doc: PickerDoc, current: string | null | undefined)
       ],
     },
   ];
-  const buckets: Record<"loaded" | "load" | "cloud" | "unavailable", PickerRow[]> = { loaded: [], load: [], cloud: [], unavailable: [] };
-  for (const m of doc.models) {
+  const buckets: Record<"running" | "switch" | "cloud" | "notnow", PickerRow[]> = { running: [], switch: [], cloud: [], notnow: [] };
+  for (const m of models) {
     if (same(m.id, "auto")) continue;
     const r = rowOf(m, doc);
-    const b = r.state === "loaded" ? "loaded" : r.state === "cloud" ? "cloud" : r.state === "unavailable" ? "unavailable" : "load";
+    const b =
+      r.state === "loaded" ? "running" : r.state === "cloud" ? "cloud" : r.state === "load" || r.state === "switching" ? "switch" : "notnow";
     buckets[b].push(mk(m.id, r, m.contextWindow, m));
   }
-  const byName = (a: PickerRow, b: PickerRow) => a.id.localeCompare(b.id);
-  const add = (key: PickerGroup["key"], title: string, rows: PickerRow[]) => rows.length && groups.push({ key, title, rows: rows.sort(byName) });
-  add("loaded", "Loaded now", buckets.loaded);
-  add("load", "Loads when you send", buckets.load);
-  add("cloud", doc.claude ? "Claude (cloud)" : "Cloud", buckets.cloud);
-  add("unavailable", "Not available now", buckets.unavailable);
-  if (current && !same(current, "auto") && !doc.models.some((m) => names(m, current)))
+  const byName = (a: PickerRow, b: PickerRow) => a.name.localeCompare(b.name);
+  const add = (key: keyof typeof buckets, rows: PickerRow[]) => rows.length && groups.push({ key, title: GROUP_TITLES[key], rows: rows.sort(byName) });
+  add("running", buckets.running);
+  add("switch", buckets.switch);
+  add("cloud", buckets.cloud);
+  add("notnow", buckets.notnow);
+  if (current && !same(current, "auto") && !models.some((m) => names(m, current)))
     groups.push({
       key: "other",
       title: "Not offered to this key",
@@ -165,16 +251,16 @@ export function selectable(groups: PickerGroup[]): PickerRow[] {
   return groups.flatMap((g) => g.rows).filter((r) => !r.disabled);
 }
 
-/** What choosing `id` will do, said before the next message (null: nothing worth saying). */
+/** What choosing `row` will do, said before the next message (null: nothing worth saying). */
 export function choiceNote(row: PickerRow | undefined): string | null {
   if (!row) return null;
   switch (row.state) {
     case "load":
-      return `${row.id} isn't loaded: your next message loads it (about a minute) and takes a card from the model on it. If every card is busy, the router refuses the message and says why.`;
+      return `${row.name} isn't loaded: your next message waits while it loads. ${row.detail} If no card can switch now, the router says why.`;
     case "switching":
-      return `${row.id} may be loading now: your next message waits for it.`;
+      return `${row.name} may be loading now: your next message waits for it.`;
     case "fallback":
-      return `${row.id} isn't loaded: a loaded model answers instead.`;
+      return `${row.name} isn't loaded: a loaded model answers instead.`;
     default:
       return null;
   }

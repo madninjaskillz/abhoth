@@ -7,9 +7,11 @@ import { Check, ChevronDown, Cpu, FoldVertical, Loader2, Users } from "lucide-re
 import { api } from "@/lib/api";
 import { useProject, useSession } from "@/store/session";
 import { cn } from "@/lib/utils";
-import { MODE_HELP, useProfiles } from "@/features/profiles/Profiles";
+import { MODE_HELP, SwitchAllCardsDialog, useProfiles } from "@/features/profiles/Profiles";
+import { isAdmin } from "@/lib/auth";
 import { contextView, modeView, modelLock, modelView, type Level, type ModelView } from "./statusModel";
 import { choiceNote, pickerGroups, scopeNote, selectable, type PickerRow } from "./modelPicker";
+import { cardChips, cloudLine, panelRows, panelTitle, phoneSummary, type Dot } from "./cardStrip";
 import { useModelPickerRequest } from "./pickerRequest";
 
 const barColour: Record<Level, string> = { ok: "bg-success", warn: "bg-warning", full: "bg-destructive" };
@@ -53,7 +55,10 @@ export function StatusStrip() {
           disabledWhy={why}
         />
       )}
-      {model && !lock && <ModelChip pid={pid} view={model} asked={status?.model ?? null} host={remote ?? null} />}
+      {model && <CardStrip pid={pid} />}
+      {model && !lock && (
+        <ModelChip pid={pid} view={model} asked={status?.model ?? null} host={remote ?? null} switchAll={!remote && !!info.data?.profiles && isAdmin()} busy={busy} />
+      )}
       {model && lock && (
         <Pop
           testId="status-model"
@@ -86,7 +91,7 @@ export function StatusStrip() {
           label={
             <>
               {status && status.compactions > 0 && <FoldVertical className="size-3 shrink-0 text-primary" aria-label="compacted" />}
-              <span className="relative h-1.5 w-10 overflow-hidden rounded-full bg-muted sm:w-16" aria-hidden>
+              <span className="relative hidden h-1.5 w-16 overflow-hidden rounded-full bg-muted sm:block" aria-hidden>
                 <span className={cn("absolute inset-y-0 left-0 rounded-full", barColour[ctx.level])} style={{ width: `${Math.max(2, ctx.percent)}%` }} />
               </span>
               <span className={cn("tabular-nums", textColour[ctx.level])} data-testid="status-context-text" data-level={ctx.level}>
@@ -243,12 +248,154 @@ function ModeChip({
   );
 }
 
+/** The router's models and cards for this project's session (a cached read through this server: it loads nothing). */
+function useRouterModels(pid: string, enabled: boolean, poll = false) {
+  return useQuery({
+    queryKey: ["project-models", pid],
+    queryFn: () => api.projectModels(pid),
+    enabled,
+    staleTime: 10000,
+    retry: false,
+    // The strip follows the cards; a server that isn't a router answers an error: stop asking.
+    refetchInterval: poll ? (q) => (q.state.error ? false : 15000) : false,
+  });
+}
+
+const dotClass: Record<Dot, string> = {
+  serving: "bg-success",
+  busy: "bg-warning",
+  switching: "animate-pulse bg-primary",
+  offline: "bg-destructive",
+  service: "border border-muted-foreground/70 bg-transparent",
+  off: "bg-muted-foreground/40",
+};
+
+const dotWord: Record<Dot, string> = {
+  serving: "serving",
+  busy: "busy",
+  switching: "switching",
+  offline: "offline",
+  service: "always on",
+  off: "nothing loaded",
+};
+
+/** The folded strip's one dot: the state that most needs seeing. */
+function worst(dots: Dot[]): Dot {
+  for (const d of ["offline", "switching", "busy", "serving"] as Dot[]) if (dots.includes(d)) return d;
+  return dots[0] ?? "off";
+}
+
+function CardDot({ dot }: { dot: Dot }) {
+  return <span className={cn("inline-block size-2 shrink-0 rounded-full", dotClass[dot])} role="img" aria-label={dotWord[dot]} />;
+}
+
+/**
+ * What runs on which card: a chip per card (letter, model and engine, a state dot) on wide
+ * screens, folded to "A·B Qwen4" on narrow ones. A tap opens the card panel.
+ */
+function CardStrip({ pid }: { pid: string }) {
+  const models = useRouterModels(pid, true, true);
+  const [open, setOpen] = useState(false);
+  const ref = useDismiss(open, () => setOpen(false));
+  const doc = models.data;
+  const chips = doc ? cardChips(doc) : [];
+  if (!doc || !chips.length) return null;
+  const rows = panelRows(doc);
+  const cloud = cloudLine(doc);
+  const folded = phoneSummary(doc) ?? chips.map((c) => c.id).join("·");
+  const toggle = () => setOpen((o) => !o);
+  return (
+    <span ref={ref} className="relative flex min-w-0 shrink-0 lg:shrink" data-testid="card-strip">
+      <button
+        type="button"
+        className={cn(
+          "flex min-w-0 max-w-[7.5rem] items-center gap-1 rounded-full border border-border bg-background/40 px-1.5 py-0.5 hover:bg-accent hover:text-foreground lg:hidden",
+          open && "bg-accent text-foreground",
+        )}
+        title="What runs on each card"
+        aria-label={`Cards: ${folded}. Show the cards`}
+        aria-expanded={open}
+        onClick={toggle}
+        data-testid="card-strip-folded"
+      >
+        <CardDot dot={worst(chips.filter((c) => c.dot !== "service").map((c) => c.dot))} />
+        <span className="truncate">{folded}</span>
+        <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
+      </button>
+      <span className="hidden min-w-0 items-center gap-1 lg:flex">
+        {chips.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            className={cn("flex min-w-0 max-w-[12rem] items-center gap-1 rounded px-1 py-0.5 hover:bg-accent hover:text-foreground", open && "bg-accent/60")}
+            title={c.title}
+            aria-expanded={open}
+            onClick={toggle}
+            data-testid={`card-chip-${c.id}`}
+          >
+            <CardDot dot={c.dot} />
+            <span className="font-semibold text-foreground">{c.id}</span>
+            <span className={cn("truncate", c.dot === "service" && "opacity-70")}>{c.text}</span>
+          </button>
+        ))}
+      </span>
+      {open && (
+        <div
+          className="fixed inset-x-2 bottom-32 z-50 rounded-md border bg-panel p-2 sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:mb-1 sm:w-[30rem] sm:max-w-[calc(100vw-2rem)] text-[11px] leading-snug text-muted-foreground shadow-lg"
+          role="dialog"
+          aria-label={panelTitle(doc)}
+          data-testid="card-panel"
+        >
+          <div className="mb-1 text-xs font-medium text-foreground">{panelTitle(doc)}</div>
+          <div className="space-y-1">
+            {rows.map((r) => (
+              <div key={r.id} className="grid grid-cols-[2.6rem_1fr] gap-x-1.5" data-testid={`card-panel-${r.id}`}>
+                <span className="flex items-center gap-1 pt-px font-semibold text-foreground">
+                  <CardDot dot={r.dot} />
+                  {r.id}
+                </span>
+                <span className="min-w-0">
+                  <span className="flex flex-wrap items-baseline gap-x-2">
+                    <span className="text-foreground">{r.runs}</span>
+                    {r.engine && <span className="font-mono">{r.engine}</span>}
+                    {r.lanes && <span>{r.lanes}</span>}
+                    {r.context && <span className="font-mono">{r.context}</span>}
+                  </span>
+                  <span className="block">
+                    {r.label} · {r.state}
+                    {r.note && <span className="text-warning"> · {r.note}</span>}
+                  </span>
+                </span>
+              </div>
+            ))}
+          </div>
+          {cloud && <div className="mt-1.5 border-t pt-1.5">{cloud}</div>}
+          <div className="mt-1.5 border-t pt-1.5 text-[10px]">
+            To use another model, choose it in the model list: the router switches a card to it when you send.
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
 /**
  * The model, as a control: a tap (or Enter) opens the router's models for this session, grouped
  * by what choosing one does. Choosing asks for it from the next message (POST …/model, as
  * `/model <name>` in the CLI); it is not saved, and nothing is loaded until a message is sent.
  */
-function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; asked: string | null; host: string | null }) {
+function ModelChip({
+  pid, view, asked, host, switchAll, busy,
+}: {
+  pid: string;
+  view: ModelView;
+  asked: string | null;
+  host: string | null;
+  /** Offer "Switch all cards…" (admins, local tabs with the layouts API). */
+  switchAll: boolean;
+  busy: boolean;
+}) {
+  const [allCards, setAllCards] = useState(false);
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState<string | null>(null);
@@ -275,14 +422,8 @@ function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; a
     document.addEventListener("keydown", onKey, true);
     return () => document.removeEventListener("keydown", onKey, true);
   }, [open]);
-  // Read only while open (a cached read-only GET through this server: it loads nothing).
-  const models = useQuery({
-    queryKey: ["project-models", pid],
-    queryFn: () => api.projectModels(pid),
-    enabled: open,
-    staleTime: 10000,
-    retry: false,
-  });
+  // Read while open (shared with the card strip, which keeps it fresh).
+  const models = useRouterModels(pid, open);
   const groups = models.data ? pickerGroups(models.data, asked) : [];
   const rows = selectable(groups);
 
@@ -333,7 +474,7 @@ function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; a
   const defaultModel = models.data?.chosen ?? null;
   const onDefault = !asked || !defaultModel || asked.toLowerCase() === defaultModel.toLowerCase();
   return (
-    <span ref={ref} className="relative flex min-w-0 flex-1">
+    <span ref={ref} className="relative flex min-w-[5.5rem] flex-1">
       <button
         ref={button}
         type="button"
@@ -372,7 +513,7 @@ function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; a
       {open && (
         <div
           ref={list}
-          className="absolute bottom-full left-0 z-50 mb-1 flex max-h-[min(70vh,28rem)] w-[22rem] max-w-[calc(100vw-2rem)] flex-col rounded-md border bg-panel text-xs text-foreground shadow-lg"
+          className="fixed inset-x-2 bottom-32 z-50 flex max-h-[70vh] flex-col sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:mb-1 sm:max-h-[min(70vh,30rem)] sm:w-[26rem] sm:max-w-[calc(100vw-2rem)] rounded-md border bg-panel text-xs text-foreground shadow-lg"
           role="listbox"
           aria-label="Models"
           onKeyDown={onKey}
@@ -418,7 +559,17 @@ function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; a
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5">
                         <span className={cn("size-1.5 shrink-0 rounded-full", dot[r.state])} aria-hidden />
-                        <span className="truncate font-mono">{r.id}</span>
+                        <span className="truncate">{r.name}</span>
+                        {r.name !== r.id && (
+                          <span className="shrink truncate font-mono text-[10px] text-muted-foreground" title={[r.id, ...r.aliases].join(" = ")} data-testid="status-model-row-id">
+                            {[r.id, ...r.aliases].join(" = ")}
+                          </span>
+                        )}
+                        {r.name === r.id && r.aliases.length > 0 && (
+                          <span className="shrink truncate font-mono text-[10px] text-muted-foreground" data-testid="status-model-row-id">
+                            = {r.aliases.join(" = ")}
+                          </span>
+                        )}
                         {r.isDefault && <span className="rounded bg-muted px-1 text-[10px] text-muted-foreground">default</span>}
                         {r.window && (
                           <span className="ml-auto shrink-0 font-mono text-[10px] text-muted-foreground" title={`Context window ${r.window} tokens (prompt and reply), as the router serves it`}>
@@ -448,10 +599,25 @@ function ModelChip({ pid, view, asked, host }: { pid: string; view: ModelView; a
               </button>
             )}
             <div data-testid="status-model-scope">{scopeNote(defaultModel)}</div>
+            {switchAll && (
+              <button
+                type="button"
+                data-model-row
+                className="rounded px-1 text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+                onClick={() => {
+                  close(false);
+                  setAllCards(true);
+                }}
+                data-testid="status-model-switch-all"
+              >
+                Admins: Switch all cards…
+              </button>
+            )}
             {error && <div className="text-destructive">{error}</div>}
           </div>
         </div>
       )}
+      {switchAll && <SwitchAllCardsDialog pid={pid} busy={busy} open={allCards} onClose={() => setAllCards(false)} />}
     </span>
   );
 }
