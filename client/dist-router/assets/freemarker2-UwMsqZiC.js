@@ -1,4 +1,4 @@
-import{m as f}from"./ConfigEditor-DC6-PvdQ.js";import"./index-2zazIkCx.js";/*!-----------------------------------------------------------------------------
+import{m as f}from"./ConfigEditor-BRiXPc_m.js";import"./index-BmKlAUUu.js";/*!-----------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Version: 0.52.0(f6dc0eb8fce67e57f6036f4769d92c1666cdf546)
  * Released under the MIT license

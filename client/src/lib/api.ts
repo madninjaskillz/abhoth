@@ -1,5 +1,6 @@
 // REST calls to the server. Auth is the session's HttpOnly cookie, plus its CSRF header on
 // state-changing requests.
+import type { LoadEstimate, ModelPlan } from "@/features/chat/modelPicker";
 import { csrfHeaders, sessionEnded } from "@/lib/auth";
 import { connectionPath, type RouterAdminDoc } from "@/features/settings/connection";
 import type { OverridesDoc } from "@/features/settings/overridesModel";
@@ -209,6 +210,8 @@ export interface RouterModel {
   loadsOn?: string;
   /** The catalog model on that card that would unload. */
   replaces?: string;
+  /** How long loading it should take, learned from past loads (routers from 0.16.93). */
+  loadEstimate?: LoadEstimate;
 }
 
 /** A card and what runs on it (`GET /v1/abhoth/models` `cards`; for every key from 0.16.89). */
@@ -992,6 +995,9 @@ export const api = {
   profileDelete: (profile: string) => request<{ deleted: string }>("POST", "/api/profiles/delete", { profile }),
   setProjectMode: (pid: string, mode: string | null) =>
     request<{ ok: boolean; mode: string | null; message?: string | null }>("POST", `/api/projects/${encodeURIComponent(pid)}/mode`, { mode }),
+  /** What asking for `model` would do now: the card, what unloads, replies there, the estimate (read-only). */
+  projectPlan: (pid: string, model: string) =>
+    request<ModelPlan>("GET", `/api/projects/${encodeURIComponent(pid)}/plan?model=${encodeURIComponent(model)}`),
   /** The router's models as this project's session sees them (read-only: loads nothing). */
   projectModels: (pid: string) => request<RouterModelsDoc>("GET", `/api/projects/${encodeURIComponent(pid)}/models`),
   /** The model this project's session asks for from its next message (null: its default); not saved. */

@@ -32,6 +32,8 @@ use crate::config::OrcaConfig;
 pub const WELL_KNOWN_PATH: &str = "/.well-known/abhoth-router";
 /// The per-model metadata path.
 pub const MODELS_PATH: &str = "/v1/abhoth/models";
+/// What loading a model would do, before asking for it (`GET ?model=X`; routers from 0.16.93).
+pub const PLAN_PATH: &str = "/v1/abhoth/plan";
 /// The media engines a client may prefer per kind (`GET`; the router's `media/choices.rs`).
 pub const ENGINES_PATH: &str = "/v1/abhoth/engines";
 /// Asking for a key (unauthenticated; an admin approves it): `POST` [`KeyRequestStart`].
@@ -180,6 +182,27 @@ pub struct RouterModel {
     /// The model on that card that loading this one would unload.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// How long loading it should take, learned from past loads (routers from 0.16.93). A
+    /// guess, never a promise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_estimate: Option<LoadEstimate>,
+}
+
+/// A load's or switch's time as the router estimates it (routers from 0.16.93).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoadEstimate {
+    /// The typical time, seconds.
+    pub seconds: u64,
+    pub low: u64,
+    pub high: u64,
+    /// Past loads it is learned from; 0 when it is the config's guess.
+    pub samples: u32,
+    /// `history`, `similar` (another card), `engine` (other models of the engine) or `config`.
+    pub source: String,
+    /// The switch goes card by card (longer in all, but some card keeps serving).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub staggered: bool,
 }
 
 /// One card (a GPU or a server's CPU), as the chat's card strip shows it: what runs there and
@@ -398,6 +421,52 @@ pub async fn fetch_engines(
     }
     let text = response.text().await.map_err(|e| short_error(&e))?;
     serde_json::from_str(&text).map_err(|e| format!("unreadable engine list: {e}"))
+}
+
+/// `s` for a URL query value (RFC 3986 unreserved characters kept, the rest `%XX`).
+pub fn query_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// `GET /v1/abhoth/plan?model=X` of the router at `base_url` (what loading `model` would do:
+/// the card, what unloads, replies running there, the estimate), as `api_key` (blank: none).
+/// Read-only: never loads or switches anything.
+pub async fn fetch_plan(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    http: &reqwest::Client,
+) -> Result<(u16, serde_json::Value), String> {
+    let root = root_of(base_url);
+    let mut req = http
+        .get(format!("{root}{PLAN_PATH}?model={}", query_escape(model)))
+        .header(NO_SWITCH_HEADER, "1")
+        .header("accept", "application/json");
+    if is_router_key(api_key) {
+        req = req.bearer_auth(api_key.trim());
+    }
+    let response = req.send().await.map_err(|e| short_error(&e))?;
+    let status = response.status().as_u16();
+    if status == 404
+        && !response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("json"))
+    {
+        return Err("this router has no switch preview (it is older than 0.16.93)".into());
+    }
+    let text = response.text().await.map_err(|e| short_error(&e))?;
+    let v = serde_json::from_str(&text)
+        .map_err(|_| format!("the router answered {status} without a plan"))?;
+    Ok((status, v))
 }
 
 /// LM Studio's default key (`lm-studio`): a placeholder, never sent to a router.

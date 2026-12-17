@@ -3,14 +3,14 @@
 // session's `status` events (orca-core live::LiveStatus), so remote tabs show the server's.
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, ChevronDown, Cpu, FoldVertical, Loader2, Star, Users } from "lucide-react";
+import { Check, ChevronDown, Cpu, FoldVertical, Info, Loader2, Star, Users } from "lucide-react";
 import { api, overridesApi, settingsApi } from "@/lib/api";
 import { useProject, useSession } from "@/store/session";
 import { cn } from "@/lib/utils";
 import { MODE_HELP, SwitchAllCardsDialog, useProfiles } from "@/features/profiles/Profiles";
 import { isAdmin } from "@/lib/auth";
 import { contextView, modeView, modelLock, modelView, type Level, type ModelView } from "./statusModel";
-import { DEFAULT_KEY, choiceNote, defaultName, defaultPlace, defaultSave, pickerGroups, scopeLabel, scopeNote, selectable, type PickerRow } from "./modelPicker";
+import { DEFAULT_KEY, choiceNote, defaultName, defaultPlace, defaultSave, pickerGroups, previewLines, previewText, scopeLabel, scopeNote, selectable, type PickerRow } from "./modelPicker";
 import { cardChips, cloudLine, panelRows, panelTitle, phoneSummary, type Dot } from "./cardStrip";
 import { useModelPickerRequest } from "./pickerRequest";
 
@@ -437,6 +437,25 @@ function ModelChip({
   const [starring, setStarring] = useState<string | null>(null);
   const [starNote, setStarNote] = useState<string | null>(null);
   const rows = selectable(groups);
+  // The switch preview (GET /v1/abhoth/plan through this server): for the "Switch a card" row
+  // that has the focus or the pointer, or whose info button was tapped (touch).
+  const [peek, setPeek] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open) setPeek(null);
+  }, [open]);
+  const plan = useQuery({
+    queryKey: ["model-plan", pid, peek],
+    queryFn: () => api.projectPlan(pid, peek!),
+    enabled: open && !!peek,
+    staleTime: 10000,
+    retry: false,
+  });
+  const previewable = (r: PickerRow) => r.state === "load" || r.state === "switching";
+  // An opened preview is scrolled into view (the last rows' would open below the fold).
+  useEffect(() => {
+    if (!peek || !plan.data) return;
+    list.current?.querySelector(`#model-preview-${CSS.escape(peek)}`)?.scrollIntoView({ block: "nearest" });
+  }, [peek, plan.data]);
 
   // Focus the current model's row (else the first) when the list arrives.
   useEffect(() => {
@@ -594,6 +613,9 @@ function ModelChip({
                     data-state={r.state}
                     className="flex min-w-0 flex-1 items-start gap-2 rounded px-2 py-1.5 text-left hover:bg-accent focus-visible:bg-accent focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={() => (r.current ? close() : void pick(r))}
+                    onFocus={() => previewable(r) && setPeek(r.id)}
+                    onMouseEnter={() => previewable(r) && setPeek(r.id)}
+                    aria-describedby={peek === r.id ? `model-preview-${r.id}` : undefined}
                     data-testid={`status-model-row-${r.id}`}
                   >
                     <Check className={cn("mt-0.5 size-3.5 shrink-0 text-primary", !r.current && "invisible")} aria-hidden />
@@ -624,8 +646,49 @@ function ModelChip({
                         {saving === r.id && <Loader2 className="size-3 animate-spin" />}
                       </span>
                       <span className="block text-[11px] leading-snug text-muted-foreground">{r.detail}</span>
+                      {peek === r.id && previewable(r) && (
+                        <span
+                          id={`model-preview-${r.id}`}
+                          className="mt-1 block rounded border border-border/60 bg-background/60 px-1.5 py-1 text-[11px] leading-snug text-foreground/80"
+                          title={plan.data ? previewText(plan.data) : undefined}
+                          data-testid="status-model-preview"
+                        >
+                          {plan.isLoading && (
+                            <span className="flex items-center gap-1 text-muted-foreground">
+                              <Loader2 className="size-3 animate-spin" /> Asking the router what this switch does…
+                            </span>
+                          )}
+                          {plan.isError && (
+                            <span className="text-muted-foreground">
+                              The router can't preview this switch: {planError(plan.error)}
+                            </span>
+                          )}
+                          {plan.data &&
+                            previewLines(plan.data).map((l, i) => (
+                              <span key={i} className={cn("block", i === 0 && "font-medium text-foreground")}>
+                                {i === 0 ? l : `· ${l}`}
+                              </span>
+                            ))}
+                        </span>
+                      )}
                     </span>
                   </button>
+                  {previewable(r) && (
+                    <button
+                      type="button"
+                      className={cn(
+                        "flex w-8 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
+                        peek === r.id && "text-primary",
+                      )}
+                      title={`What switching to ${r.name} does`}
+                      aria-label={`What switching to ${r.name} does`}
+                      aria-expanded={peek === r.id}
+                      onClick={() => setPeek((p) => (p === r.id ? null : r.id))}
+                      data-testid={`status-model-preview-${r.id}`}
+                    >
+                      <Info className="size-3.5" aria-hidden />
+                    </button>
+                  )}
                   {r.id !== "auto" && g.key !== "other" && (place.canSet || r.isDefault) && (
                     <button
                       type="button"
@@ -688,6 +751,14 @@ function ModelChip({
       {switchAll && <SwitchAllCardsDialog pid={pid} busy={busy} open={allCards} onClose={() => setAllCards(false)} />}
     </span>
   );
+}
+
+/** The router's or this server's words for a failed preview. */
+function planError(e: unknown): string {
+  const d = (e as { data?: { error?: string | { message?: string } } }).data?.error;
+  if (typeof d === "string") return d;
+  if (d?.message) return d.message;
+  return e instanceof Error ? e.message : String(e);
 }
 
 const dot: Record<PickerRow["state"], string> = {

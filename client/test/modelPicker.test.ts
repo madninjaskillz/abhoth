@@ -22,6 +22,11 @@ import {
   DEFAULT_KEY,
   servingCards,
   switchText,
+  estimateText,
+  previewLines,
+  previewText,
+  secsText,
+  type ModelPlan,
   type PickerDoc,
 } from "../src/features/chat/modelPicker.ts";
 
@@ -77,7 +82,7 @@ test("a loaded model says which cards, its engine and its effort levels", () => 
   assert.equal(cardList(["A", "B", "C"]), "cards A, B and C");
 });
 
-test("a cold model says it switches a card, and no made-up time", () => {
+test("a cold model says it switches a card, and no time until the router has timed a load", () => {
   const r = rowOf(doc.models[2], doc);
   assert.equal(r.state, "load");
   assert.equal(r.disabled, false);
@@ -303,4 +308,84 @@ test("rows are named by the model's title, with the id beside it", () => {
   const rows = pickerGroups({ models: [{ id: "b-model", title: "Zed" }, { id: "a-model", title: "Alpha", status: "live" }, { id: "c", title: "Beta", status: "live" }] }, null).flatMap((g) => g.rows);
   // sorted by the name shown
   assert.deepEqual(rows.map((r) => r.name), ["auto", "Alpha", "Beta", "Zed"]);
+});
+
+// ── the switch preview (0.16.93): GET /v1/abhoth/plan, with times learned from past loads ──
+
+// What the router answered for Inkling 2 Mini with Swift on both cards (17 Dec 2026's loads).
+const inkling: ModelPlan = {
+  model: "inkling2-mini",
+  title: "Inkling 2 Mini",
+  status: "cold",
+  allowed: true,
+  card: "B",
+  unloads: [{ card: "B", model: "swift-qwen4-35b-a3b", title: "Swift" }],
+  keepsServing: [{ card: "A", model: "swift-qwen4-35b-a3b", title: "Swift" }],
+  restarts: ["B"],
+  midReply: 0,
+  order: [["B"]],
+  estimate: { seconds: 45, low: 40, high: 50, samples: 2, source: "history" },
+  minStaySeconds: 300,
+};
+
+test("the preview says where it goes, what unloads, who is mid-reply and how long it usually takes", () => {
+  assert.equal(previewText(inkling), "Inkling 2 Mini → card B · unloads Swift from B, A keeps serving · nobody mid-reply · usually 40–50 s");
+  assert.deepEqual(previewLines(inkling), [
+    "Inkling 2 Mini → card B",
+    "unloads Swift from B, A keeps serving",
+    "nobody mid-reply",
+    "usually 40–50 s (from the last 2 loads). Stays at least 5 min once loaded.",
+  ]);
+  // replies running on the card it takes: a count, and they finish first
+  const busy = { ...inkling, midReply: 2, waits: ["2 replies running on card B finish first", "another switch is running"] };
+  assert.match(previewText(busy), / · 2 replies running there finish first · /);
+  assert.ok(previewLines(busy).includes("Would wait: another switch is running."));
+});
+
+test("estimates read as guesses, with where they come from", () => {
+  const e = (seconds: number, low: number, high: number, samples: number, source: string, staggered = false) => ({ seconds, low, high, samples, source, staggered });
+  assert.equal(estimateText(e(45, 40, 50, 2, "history")), "usually 40–50 s (from the last 2 loads)");
+  assert.equal(estimateText(e(42, 42, 42, 1, "history")), "about 42 s (from 1 load)");
+  assert.equal(estimateText(e(44, 44, 44, 1, "similar")), "about 44 s (timed on another card)");
+  assert.equal(estimateText(e(90, 90, 90, 0, "config")), "about 1 min 30 s (a guess: not timed yet)");
+  assert.equal(estimateText(e(90, 90, 90, 0, "config"), true), "about 1 min 30 s (a guess)");
+  assert.equal(estimateText(e(199, 190, 210, 1, "history", true)), "about 3 min 10 s – 3 min 30 s (from 1 load, card by card)");
+  assert.equal(secsText(109), "1 min 49 s");
+  assert.equal(secsText(120), "2 min");
+});
+
+test("a switch row says how long once the router has timed it, and no time before", () => {
+  const m = { id: "inkling2-mini", title: "Inkling 2 Mini", kind: "local", status: "cold", cold: "on_demand", canLoad: true, loadsOn: "B", replaces: "swift" };
+  const d: PickerDoc = { models: [], cards: [{ id: "B", model: "swift", modelTitle: "Swift", online: true }] };
+  assert.equal(switchText(m, d), "Takes card B: Swift unloads there.");
+  assert.doesNotMatch(switchText(m, d), /\d+ ?s|min/);
+  const timed = { ...m, loadEstimate: { seconds: 45, low: 40, high: 50, samples: 2, source: "history" } };
+  assert.equal(switchText(timed, d), "Takes card B: Swift unloads there. Usually 40–50 s.");
+  const guessed = { ...m, loadEstimate: { seconds: 90, low: 90, high: 90, samples: 0, source: "config" } };
+  assert.equal(switchText(guessed, d), "Takes card B: Swift unloads there. About 1 min 30 s (a guess).");
+});
+
+test("a switch over both cards goes card by card, or says why it can't", () => {
+  const both: ModelPlan = {
+    ...inkling,
+    model: "swift",
+    title: "Swift",
+    unloads: [
+      { card: "B", model: "inkling2-mini", title: "Inkling 2 Mini" },
+      { card: "A", model: "qwen4", title: "Qwen4 35B-A3B" },
+    ],
+    keepsServing: [],
+    restarts: ["B", "A"],
+    order: [["B"], ["A"]],
+    estimate: { seconds: 199, low: 199, high: 199, samples: 1, source: "history", staggered: true },
+  };
+  const lines = previewLines(both);
+  assert.equal(lines[0], "Swift → card B (cards B, then A, one at a time)");
+  assert.equal(lines[1], "unloads Inkling 2 Mini from B and Qwen4 35B-A3B from A, one card keeps serving while the other switches");
+  const tp: ModelPlan = { ...both, order: [["A", "B"]], together: "one server spans cards A and B (tensor parallel), so they restart together" };
+  assert.ok(previewLines(tp).includes("All at once: one server spans cards A and B (tensor parallel), so they restart together."));
+  // not allowed: just why
+  assert.equal(previewText({ ...inkling, allowed: false, whyNot: "Only admins can load it." }), "Can't load Inkling 2 Mini now: Only admins can load it.");
+  // live: nothing to switch
+  assert.equal(previewText({ ...inkling, status: "live", serving: ["A", "B"] }), "Inkling 2 Mini is loaded on cards A and B: nothing to switch.");
 });

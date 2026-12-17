@@ -553,6 +553,7 @@ fn load_preview(
                     .upstreams
                     .get(&card)
                     .and_then(|u| u.catalog_model.clone());
+                m.load_estimate = crate::user_plan::load_estimate(st, snap, &m.id, &card);
                 m.loads_on = Some(card).filter(|c| !c.is_empty());
             }
             Err(why) => no(m, &why),
@@ -731,7 +732,7 @@ fn err(status: u16, message: &str) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -910,7 +911,7 @@ mod tests {
 
     /// A router with the control plane over the sample config: `dense` ready on A and B (A
     /// with two replies running), `small-model` loadable on request, card C unmanaged.
-    fn router_with_cards() -> (
+    pub(crate) fn router_with_cards() -> (
         tempfile::TempDir,
         Arc<AppState>,
         Vec<crate::state::CardGuard>,

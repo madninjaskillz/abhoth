@@ -31,6 +31,58 @@ export interface PickerModel {
   loadsOn?: string;
   /** The catalog model on that card that would unload. */
   replaces?: string;
+  /** How long loading it should take, learned from past loads (routers from 0.16.93). */
+  loadEstimate?: LoadEstimate;
+}
+
+/** A switch's time as the router estimates it (routers from 0.16.93): always a guess. */
+export interface LoadEstimate {
+  seconds: number;
+  low: number;
+  high: number;
+  /** Past loads it is learned from; 0: the config's guess. */
+  samples: number;
+  /** history (these loads), similar (another card), engine (other models of the engine) or config. */
+  source: string;
+  /** Card by card: longer in all, but some card keeps serving. */
+  staggered?: boolean;
+}
+
+/** A card and the model on it, in a switch preview. */
+export interface PlanCard {
+  card: string;
+  model: string;
+  title?: string;
+}
+
+/** What asking for a model would do now (`GET /v1/abhoth/plan?model=X`, routers from 0.16.93). */
+export interface ModelPlan {
+  model: string;
+  title?: string;
+  /** live, cold or switching. */
+  status: string;
+  /** Served now, or the router would load it for this key (it may still wait). */
+  allowed: boolean;
+  whyNot?: string;
+  /** The card it takes (a preview: the router picks it when the message comes). */
+  card?: string;
+  /** Live: the cards serving it. */
+  serving?: string[];
+  unloads?: PlanCard[];
+  keepsServing?: PlanCard[];
+  /** The cards that restart. */
+  restarts?: string[];
+  /** Replies running on those cards now (a count, never whose). */
+  midReply: number;
+  /** What would hold it up now. */
+  waits?: string[];
+  /** The restart order: card by card, or all at once. */
+  order?: string[][];
+  /** Why the cards restart together. */
+  together?: string;
+  estimate?: LoadEstimate;
+  estimateText?: string;
+  minStaySeconds?: number;
 }
 
 /** A card as the router lists it (lib/api.ts RouterCard). */
@@ -149,11 +201,95 @@ function onCard(doc: PickerDoc, card: string, model?: string): string | null {
   return m ? modelName(m) : id;
 }
 
-/** What a load does, as far as the router says: the card it takes and what unloads there. */
+/** 45 -> "45 s", 109 -> "1 min 49 s", 120 -> "2 min". */
+export function secsText(s: number): string {
+  const n = Math.max(0, Math.round(s));
+  if (n < 90) return `${n} s`;
+  return n % 60 === 0 ? `${n / 60} min` : `${Math.floor(n / 60)} min ${n % 60} s`;
+}
+
+/** "40–50 s", "3 min – 3 min 30 s", or one time when the range is narrow. */
+function rangeText(e: LoadEstimate): string {
+  if (e.low + 2 >= e.high) return secsText(e.seconds);
+  return e.high < 90 ? `${e.low}–${e.high} s` : `${secsText(e.low)} – ${secsText(e.high)}`;
+}
+
+/**
+ * An estimate in words, always as a guess, with where it comes from: "usually 40–50 s (from
+ * the last 2 loads)", "about 1 min 30 s (a guess: not timed yet)". `short`: the row's few words.
+ */
+export function estimateText(e: LoadEstimate, short = false): string {
+  const r = rangeText(e);
+  const lead = e.source === "history" && e.samples >= 2 ? `usually ${r}` : `about ${e.source === "config" ? secsText(e.seconds) : r}`;
+  if (short) return e.source === "config" ? `${lead} (a guess)` : lead;
+  const stagger = e.staggered ? ", card by card" : "";
+  const from =
+    e.source === "history"
+      ? e.samples >= 2
+        ? `from the last ${e.samples} loads`
+        : "from 1 load"
+      : e.source === "similar"
+        ? "timed on another card"
+        : e.source === "engine"
+          ? "from other models on this engine"
+          : "a guess: not timed yet";
+  return `${lead} (${from}${stagger})`;
+}
+
+const cap = (s: string) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+/** What a load does, as far as the router says: the card it takes, what unloads there, and how long it usually takes. */
 export function switchText(m: PickerModel, doc: PickerDoc): string {
-  if (!m.loadsOn) return "Switches a card to it (the router picks the card).";
+  const time = m.loadEstimate ? ` ${cap(estimateText(m.loadEstimate, true))}.` : "";
+  if (!m.loadsOn) return `Switches a card to it (the router picks the card).${time}`;
   const gone = onCard(doc, m.loadsOn, m.replaces);
-  return gone ? `Takes card ${m.loadsOn}: ${gone} unloads there.` : `Takes card ${m.loadsOn}.`;
+  return (gone ? `Takes card ${m.loadsOn}: ${gone} unloads there.` : `Takes card ${m.loadsOn}.`) + time;
+}
+
+const planName = (c: PlanCard) => c.title?.trim() || c.model;
+
+/** "A keeps serving", "A and C keep serving". */
+function keepsText(k: PlanCard[]): string {
+  const ids = k.map((c) => c.card);
+  return ids.length === 1 ? `${ids[0]} keeps serving` : `${ids.slice(0, -1).join(", ")} and ${ids[ids.length - 1]} keep serving`;
+}
+
+/**
+ * The switch preview, a line each (the picker shows it on a "Switch a card" row, on focus, hover
+ * or a tap on its info button): where it goes, what unloads and what keeps serving, who is
+ * mid-reply there, how long it usually takes; or why it can't be loaded now.
+ */
+export function previewLines(p: ModelPlan): string[] {
+  const name = p.title?.trim() || p.model;
+  if (p.status === "live") return [`${name} is loaded${p.serving?.length ? ` on ${cardList(p.serving)}` : ""}: nothing to switch.`];
+  if (!p.allowed) return [`Can't load ${name} now: ${p.whyNot ?? "the router doesn't say why."}`];
+  const order = (p.order ?? []).map((w) => w.join(" + "));
+  const lines: string[] = [];
+  lines.push(order.length > 1 ? `${name} → card ${p.card} (cards ${order.join(", then ")}, one at a time)` : `${name} → card ${p.card ?? "?"}`);
+  const parts: string[] = [];
+  const unloads = p.unloads ?? [];
+  if (unloads.length) parts.push(`unloads ${unloads.map((u) => `${planName(u)} from ${u.card}`).join(" and ")}`);
+  else if (p.card) parts.push(`nothing to unload on ${p.card}`);
+  if (p.keepsServing?.length) parts.push(keepsText(p.keepsServing));
+  else if (order.length > 1) parts.push("one card keeps serving while the other switches");
+  lines.push(parts.join(", "));
+  if (p.together) lines.push(`All at once: ${p.together}.`);
+  lines.push(p.midReply === 1 ? "1 reply running there finishes first" : p.midReply > 1 ? `${p.midReply} replies running there finish first` : "nobody mid-reply");
+  if (p.estimate) {
+    const stay = p.minStaySeconds ? ` Stays at least ${secsText(p.minStaySeconds)} once loaded.` : "";
+    lines.push(`${estimateText(p.estimate)}.${stay}`);
+  }
+  const waits = (p.waits ?? []).filter((w) => !/finish(es)? first$/.test(w));
+  if (waits.length) lines.push(`Would wait: ${waits.join("; ")}.`);
+  return lines;
+}
+
+/** The preview on one line: "Inkling 2 Mini → card B · unloads Swift from B, A keeps serving · nobody mid-reply · usually 40–50 s". */
+export function previewText(p: ModelPlan): string {
+  if (p.status === "live" || !p.allowed) return previewLines(p)[0];
+  const base = previewLines({ ...p, estimate: undefined, waits: [], together: undefined, order: (p.order?.length ?? 0) > 1 ? p.order : undefined });
+  const time = p.estimate ? [estimateText(p.estimate, true)] : [];
+  return [...base, ...time].join(" · ");
 }
 
 /** One row's state and its line. */

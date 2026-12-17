@@ -148,7 +148,7 @@ fn add_cookie(r: &mut Response, c: &str) {
     }
 }
 
-fn query_param(q: Option<&str>, name: &str) -> Option<String> {
+pub(crate) fn query_param(q: Option<&str>, name: &str) -> Option<String> {
     q?.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
         (k == name).then(|| percent_decode(v))

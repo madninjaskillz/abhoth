@@ -174,6 +174,10 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
         (Method::GET, orca_core::router_mode::MODELS_PATH) => {
             crate::discovery::models(&st, &headers, peer.map(|p| p.ip())).await
         }
+        (Method::GET, orca_core::router_mode::PLAN_PATH) if st.control.get().is_some() => {
+            let q = path_q.split_once('?').map(|(_, q)| q);
+            crate::user_plan::handle(&st, q, &headers, peer.map(|p| p.ip())).await
+        }
         // D149: asking for a key (an admin approves it in the web UI); never switches.
         (Method::POST, orca_core::router_mode::KEY_REQUESTS_PATH) => {
             crate::key_requests::start(&st, peer.map(|p| p.ip()), &raw).await

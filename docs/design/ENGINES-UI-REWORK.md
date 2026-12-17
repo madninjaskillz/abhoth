@@ -576,6 +576,12 @@ Ordered by user value. Sizes: S ≈ a day, M ≈ 2–4 days, L ≈ a week or mor
 
 Steps 1–4 touch no config and can ship in any order after step 1. Step 5 is independent.
 
+Step 3 shipped in 0.16.93-0.16.94: `GET /v1/abhoth/plan`, estimates learned from `router.db`
+(`load_times`, filled once from past jobs), the preview on the picker's switch rows (focus, hover
+or the row's info button, for touch), and switches of several cards going card by card so chat
+never goes fully dark (ROUTER-CONFIG.md 5.4). Step 4's progress row is next: the router's stream
+note still has no machine-readable companion.
+
 ---
 
 ## 6. Open questions

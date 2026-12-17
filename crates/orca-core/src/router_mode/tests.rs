@@ -527,3 +527,9 @@ async fn a_config_made_while_the_router_was_down_gets_its_model_when_asked_again
     server.lm_studio.connection = None;
     assert!(resolve_model(&server, &probe_client()).await.is_none());
 }
+
+#[test]
+fn a_plan_query_escapes_the_model_name() {
+    assert_eq!(query_escape("inkling2-mini"), "inkling2-mini");
+    assert_eq!(query_escape("Qwen4 35B/A3B&x"), "Qwen4%2035B%2FA3B%26x");
+}

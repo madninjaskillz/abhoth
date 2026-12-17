@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -101,6 +101,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(project_models),
         )
         .route("/api/projects/{pid}/models", get(project_models))
+        .route("/api/projects/{pid}/plan", get(project_plan))
         .route("/api/projects/{pid}/model", post(project_model))
         .route(
             "/api/projects/{pid}/settings/connection/use",
@@ -288,6 +289,50 @@ async fn models_for(lm: &LmStudioConfig) -> Response {
             v["chosen"] = json!(lm.primary_model());
             axum::Json(v).into_response()
         }
+        Err(e) => bad(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PlanQuery {
+    model: String,
+}
+
+/// The chat's switch preview: what asking for `model` would do (the card, what unloads, replies
+/// running there, the estimate), from the router this project's session uses, as its key.
+/// Read-only: it never loads or switches anything.
+async fn project_plan(
+    State(state): State<Arc<AppState>>,
+    Path(pid): Path<String>,
+    Query(q): Query<PlanQuery>,
+) -> Response {
+    let model = q.model.trim();
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        return bad(StatusCode::BAD_REQUEST, "Not a model name.");
+    }
+    let lm = match project_lm(&state, &pid).await {
+        Ok(lm) => lm,
+        Err((code, why)) => return bad(code, why),
+    };
+    if !lm.is_router() {
+        return bad(
+            StatusCode::NOT_FOUND,
+            "This project's session doesn't use a router.",
+        );
+    }
+    match router_mode::fetch_plan(
+        &lm.base_url,
+        &lm.resolve_api_key(),
+        model,
+        &router_mode::probe_client(),
+    )
+    .await
+    {
+        Ok((status, v)) => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            axum::Json(v),
+        )
+            .into_response(),
         Err(e) => bad(StatusCode::BAD_GATEWAY, e),
     }
 }

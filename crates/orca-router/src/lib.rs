@@ -34,6 +34,7 @@ pub mod slots;
 pub mod state;
 pub mod status;
 pub mod switch;
+pub mod user_plan;
 
 /// Per-process services next to the snapshot (slots registry, admission, affinity, on-demand).
 pub struct Extensions {
