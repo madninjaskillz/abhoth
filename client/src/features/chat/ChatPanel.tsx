@@ -21,6 +21,7 @@ import { QuestionPrompts } from "./QuestionPrompts";
 import { MediaPreviews, useInlineMedia } from "./InlineMedia";
 import { FileLink, MediaViewer } from "./FileLink";
 import { argPath, asPath, itemMedia, mediaKind, planMedia } from "./media";
+import { isShellTool, toolArgsView } from "./toolArgs";
 import { rawUrl } from "@/lib/api";
 import type { Components } from "react-markdown";
 import { Button } from "@/components/ui/button";
@@ -362,7 +363,7 @@ function summarizeArgs(name: string, args: string): string {
  */
 function ToolCard({ item, media }: { item: Extract<ChatItem, { kind: "tool" }>; media: string[] }) {
   const [open, setOpen] = useState(false);
-  const Icon = item.name === "bash" || item.name === "shell" ? TerminalSquare : Wrench;
+  const Icon = isShellTool(item.name) ? TerminalSquare : Wrench;
   const path = argPath(item.args);
   return (
     <div className="space-y-2">
@@ -388,9 +389,7 @@ function ToolCard({ item, media }: { item: Extract<ChatItem, { kind: "tool" }>; 
       </div>
       {open && (
         <div className="space-y-2 border-t px-3 py-2">
-          {item.args && (
-            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-muted-foreground">{prettyJson(item.args)}</pre>
-          )}
+          {item.args && <ToolArgs name={item.name} args={item.args} />}
           {item.result != null && (
             <pre className={cn("max-h-80 overflow-auto whitespace-pre-wrap break-words font-mono", item.isError && "text-destructive")}>
               {item.result || "(no output)"}
@@ -405,12 +404,28 @@ function ToolCard({ item, media }: { item: Extract<ChatItem, { kind: "tool" }>; 
   );
 }
 
-function prettyJson(s: string): string {
-  try {
-    return JSON.stringify(JSON.parse(s), null, 2);
-  } catch {
-    return s;
+/** A tool call's arguments: a shell command as a script with its other arguments as chips, else indented JSON (toolArgs.ts). */
+function ToolArgs({ name, args }: { name: string; args: string }) {
+  const v = useMemo(() => toolArgsView(name, args), [name, args]);
+  if (v.kind !== "command") {
+    return <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-muted-foreground">{v.text}</pre>;
   }
+  return (
+    <div className="space-y-1.5">
+      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded border bg-muted/40 px-2 py-1.5 font-mono" data-testid="tool-command">
+        {v.command}
+      </pre>
+      {v.rest.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 text-muted-foreground">
+          {v.rest.map(([k, val]) => (
+            <span key={k} className="max-w-full truncate rounded border px-1.5 py-0.5 font-mono" title={val}>
+              {k}: <span className="text-foreground">{val}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function PermissionPrompts() {
