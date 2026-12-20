@@ -193,6 +193,27 @@ pub trait AgentClientProvider: Send + Sync {
         false
     }
 
+    /// Every agent leases for *its own* model (router mode: a lane of the model's cards, or a
+    /// session of its engine) through [`Self::acquire_model`], whatever model it runs on;
+    /// [`Self::acquire`] is then not used.
+    fn leases_per_model(&self) -> bool {
+        false
+    }
+
+    /// Called once an agent running `model` (its resolved model: its type's, the spawn's, the
+    /// Lead's or the default) can run; may wait for a lane, and says so through `waiting`.
+    /// `Ok(None)` = no lease (run on the client it has); `Err` = it can't run on that model now
+    /// (the message says why and what is loaded): the agent fails before its first request.
+    async fn acquire_model(
+        &self,
+        _agent: &Arc<AgentContext>,
+        _model: &str,
+        _spawner: Option<&Arc<AgentContext>>,
+        _waiting: &(dyn Fn() + Send + Sync),
+    ) -> Result<Option<AgentLease>, String> {
+        Ok(None)
+    }
+
     /// The app-wide client inside an agent's flow (its compaction calls): `client` is the
     /// agent's slot or provider client, None = it has neither. None = leave it as it is.
     fn ambient_backend(

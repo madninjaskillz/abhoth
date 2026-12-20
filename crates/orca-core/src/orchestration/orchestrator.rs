@@ -1553,7 +1553,20 @@ impl AgentOrchestrator {
 
         // A slot first (may queue): the agent's timeout starts once it can run.
         let mut on_slot = false;
-        if type_def.model.is_none() && context.provider().is_none() {
+        // Per-model leases (router mode): the model this agent runs on, alias resolved. A type
+        // model that names a provider of its own ("provider/model") keeps that client.
+        let own_provider_model = type_def
+            .model
+            .as_deref()
+            .is_some_and(|m| self.provider.client_for_model(m).is_some());
+        let lease_model = (self.provider.leases_per_model()
+            && context.provider().is_none()
+            && !own_provider_model)
+            .then(|| type_def.model.clone().or_else(|| choice.model.clone()))
+            .flatten()
+            .map(|m| self.resolve_model_alias(&m))
+            .filter(|m| !m.trim().is_empty());
+        if lease_model.is_some() || (type_def.model.is_none() && context.provider().is_none()) {
             let waiting_ctx = context.clone();
             let me = self.clone();
             let waiting = move || {
@@ -1573,12 +1586,27 @@ impl AgentOrchestrator {
                     note: waiting_ctx.progress_note(),
                 });
             };
-            let lease = tokio::select! {
-                l = self.provider.acquire(context, spawner.as_ref(), &waiting) => Some(l),
-                _ = agent_ct.cancelled() => None,
+            // Router mode: a lane (or engine session) of the agent's own model; else a slot
+            // of the session's model for agents on it.
+            let lease = match &lease_model {
+                Some(model) => tokio::select! {
+                    l = self.provider.acquire_model(context, model, spawner.as_ref(), &waiting) => Some(l),
+                    _ = agent_ct.cancelled() => None,
+                },
+                None => tokio::select! {
+                    l = self.provider.acquire(context, spawner.as_ref(), &waiting) => Some(Ok(l)),
+                    _ = agent_ct.cancelled() => None,
+                },
             };
             match lease {
-                Some(Some(lease)) => {
+                Some(Err(why)) => {
+                    tracing::warn!("Sub-agent {} can't start: {why}", context.id);
+                    guard.disarm();
+                    self.finish_run(context, type_def, RunEnd::Failed(why), &client, &agent_ct)
+                        .await;
+                    return;
+                }
+                Some(Ok(Some(lease))) => {
                     on_slot = true;
                     client = lease.client;
                     own_client = Some(client.clone());
@@ -1602,7 +1630,7 @@ impl AgentOrchestrator {
                         );
                     }
                 }
-                Some(None) => {}
+                Some(Ok(None)) => {}
                 None => {
                     guard.disarm();
                     self.finish_run(
@@ -1629,6 +1657,7 @@ impl AgentOrchestrator {
             .then(|| choice.model.clone())
             .flatten();
         if on_slot
+            && lease_model.is_none()
             && choice.source == super::model_choice::AgentModelSource::Spawn
             && let Some(m) = &choice.model
         {

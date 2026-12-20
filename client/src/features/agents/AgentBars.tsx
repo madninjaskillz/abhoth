@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useProject, useSession, type LiveAgent } from "@/store/session";
 import { api, type LiveLayout } from "@/lib/api";
 import { useProfiles } from "@/features/profiles/Profiles";
-import { modelLabel } from "@/features/agents/modelLabel";
+import { modelLabel, placeText } from "@/features/agents/modelLabel";
 import { agentColor, cn } from "@/lib/utils";
 import { Tip, menuRow } from "@/components/ui/misc";
 import { ConfirmDialog } from "@/components/ui/dialog";
@@ -410,8 +410,7 @@ function Bar({ agent, live, localModel }: { agent: LiveAgent; live: LiveLayout |
         <span className="hidden sm:inline-flex items-center gap-1 text-muted-foreground max-w-[14rem] truncate">
           <Cpu className="size-3 shrink-0" />
           <span className="truncate">
-            {agent.slot ? `${agent.slot} · ` : ""}
-            <span data-testid="agent-model" data-source={model.source}>{model.text}</span>
+            <span data-testid="agent-model" data-source={model.source}>{placeText(model)}</span>
             {model.why === "set for this agent" && <span className="text-[10px]"> · own</span>}
           </span>
         </span>

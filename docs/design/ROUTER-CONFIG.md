@@ -2010,6 +2010,12 @@ each lease's card, and feeds lease-aware placement and Lead-priority admission (
 - **Principal:** claims through the native API record the user/key; claims through the shim
   record the shim's principal (anonymous LAN or a service key).
 
+- **Lanes per model (0.17.11, LAYOUTS-V2.md 9.2).** Abhoth's agents lease here in router mode,
+  one lane of their own model: a claim names a card serving that model (`copy`), and a slot on
+  any other card is given back at once. Requests carry the lease key in `x-abhoth-slot-key`.
+  Models with no slots (subscription engines, Cloud) queue client-side against the `maxSessions`
+  that `/v1/abhoth/available` reports for loaded engine models.
+
 ### 8.3 New lease kinds
 
 - `kind: guard` with a `reason` (bench, video, maintenance): blocks switches and on-demand

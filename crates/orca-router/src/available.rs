@@ -159,6 +159,7 @@ fn chat_models(
         .get()
         .map(|cp| cp.backend.routes())
         .unwrap_or_default();
+    let snap = st.snapshot();
     listed
         .models
         .into_iter()
@@ -189,6 +190,9 @@ fn chat_models(
                 m.serving.clone()
             };
             AvailableModel {
+                max_sessions: (state == "loaded")
+                    .then(|| sessions_at_once(&snap.config.upstreams, m.engine.as_deref()))
+                    .flatten(),
                 speed: st.metrics.model_speed(&m.id),
                 aliases: aliases_of(aliases, &m.id),
                 card: card_of(c, &catalog).or_else(|| card_of(c, &m.id)),
@@ -204,6 +208,20 @@ fn chat_models(
             }
         })
         .collect()
+}
+
+/// "Sessions at once" of the subscription engine (Claude, Codex) or Cloud provider behind
+/// `engine`: the lanes of its upstream (`claude.maxSessions`, `codex.maxSessions`, a Cloud
+/// upstream's `lanes`). None for an engine on cards: their lanes are the slot registry's.
+pub fn sessions_at_once(
+    upstreams: &indexmap::IndexMap<String, crate::config::Upstream>,
+    engine: Option<&str>,
+) -> Option<u32> {
+    let engine = engine.filter(|e| !e.trim().is_empty())?;
+    upstreams
+        .values()
+        .find(|u| (u.is_virtual() || u.cloud) && u.engine.eq_ignore_ascii_case(engine))
+        .map(|u| u.lanes.max(1))
 }
 
 /// Can `engine` run media model `m` (by its config: primary, preferences, artifacts; a ComfyUI
@@ -312,6 +330,7 @@ async fn media(
                 why_not,
                 replaces: None,
                 load_estimate: None,
+                max_sessions: None,
                 speed: st.metrics.model_speed(id),
                 aliases: aliases_of(aliases, id),
                 card: m.card.as_ref().map(|k| k.wire()),
@@ -461,5 +480,41 @@ mod tests {
         assert!(!other.aliases.contains_key("fast"));
         // the models a resolved alias names list it
         assert_eq!(aliases_of(&now.aliases, "dense"), ["big", "lead"]);
+    }
+
+    #[test]
+    fn sessions_at_once_are_the_subscription_engines_lanes_and_never_a_cards() {
+        let up = |url: &str, engine: &str, lanes: u32, cloud: bool| crate::config::Upstream {
+            url: url.into(),
+            engine: engine.into(),
+            served_id: String::new(),
+            lanes,
+            key_file: None,
+            online: true,
+            catalog_model: None,
+            held: false,
+            cloud,
+            key_env: None,
+        };
+        let mut u = indexmap::IndexMap::new();
+        u.insert("A".to_string(), up("http://a:8080", "vxd", 1, false));
+        u.insert(
+            "claude".to_string(),
+            up("claude-cli://local", "claude-cli", 32, false),
+        );
+        u.insert(
+            "codex".to_string(),
+            up(crate::codex::VIRTUAL_URL, "codex-cli", 4, false),
+        );
+        u.insert(
+            "oai".to_string(),
+            up("https://api.example", "cloud-openai", 8, true),
+        );
+        assert_eq!(sessions_at_once(&u, Some("claude-cli")), Some(32));
+        assert_eq!(sessions_at_once(&u, Some("CODEX-CLI")), Some(4));
+        assert_eq!(sessions_at_once(&u, Some("cloud-openai")), Some(8));
+        // a card's engine: its lanes are the slot registry's
+        assert_eq!(sessions_at_once(&u, Some("vxd")), None);
+        assert_eq!(sessions_at_once(&u, None), None);
     }
 }

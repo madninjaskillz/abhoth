@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/misc";
 import { agentColor, cn } from "@/lib/utils";
 import { statusLabel, tabState, transcriptItems } from "./agentTabs";
-import { modelLabel } from "./modelLabel";
+import { modelLabel, placeText } from "./modelLabel";
 import { agentTranscriptKey, useAgentTranscripts, useAgentUi } from "./agentStore";
 
 /**
@@ -69,7 +69,7 @@ export function AgentChat({ agent }: { agent: LiveAgent }) {
         </span>
         {model.text && (
           <span className="truncate text-muted-foreground" title={model.tip} data-testid="agent-chat-model" data-source={agent.modelSource ?? ""}>
-            {model.text}
+            {placeText(model)}
             {model.why ? `, ${model.why}` : ""}
           </span>
         )}

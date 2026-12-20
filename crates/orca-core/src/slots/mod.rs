@@ -11,6 +11,7 @@ pub mod client;
 pub mod copy_models;
 pub mod http;
 pub mod local;
+pub mod model_lanes;
 pub mod registry;
 pub mod runtime;
 pub mod testing;

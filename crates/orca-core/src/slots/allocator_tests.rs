@@ -72,6 +72,7 @@ impl Rig {
                 host: Some("box".into()),
                 pid: Some(4242),
                 agents_may_share_lead_copy: false,
+                only_configured_copies: false,
             },
         );
         Self {
@@ -861,4 +862,45 @@ async fn speaks_the_pig_slots_protocol_with_buffered_bodies() {
     assert_eq!(first["avoid"][0], "A");
     assert_eq!(seen[1].1["copy"], "A");
     assert_eq!(seen[3].1["pid"], 42);
+}
+
+/// Per-model lanes (router mode): the registry also holds other models' cards; an allocator
+/// for one model's cards never keeps a slot on another card, and waits instead.
+#[tokio::test]
+async fn an_allocator_for_some_cards_never_keeps_a_slot_on_another() {
+    let registry = Arc::new(FakeSlotRegistry::new(&["A1", "B1", "C1"]));
+    let allocator = super::model_lanes::model_allocator(
+        super::model_lanes::lanes_config("swift", &[("C".into(), 1)], "http://r/v1", None),
+        Some(registry.clone() as Arc<dyn SlotRegistry>),
+        Arc::new(FakeSlotRegistry::new(&["C1"])),
+        AllocatorOptions {
+            owner: Some("tester@box".into()),
+            host: Some("box".into()),
+            pid: Some(9),
+            ..AllocatorOptions::default()
+        },
+    );
+    let one = allocator
+        .try_acquire(&SlotRequest::agent("one", "one"))
+        .await
+        .expect("C1 is free");
+    assert_eq!(one.slot().as_deref(), Some("C1"));
+    // C is full; A1 and B1 are free but serve another model.
+    assert!(
+        allocator
+            .try_acquire(&SlotRequest::agent("two", "two"))
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        registry.snapshot().keys().cloned().collect::<Vec<_>>(),
+        ["C1"],
+        "nothing was kept on A or B"
+    );
+    allocator.release(&one).await;
+    let two = allocator
+        .try_acquire(&SlotRequest::agent("two", "two"))
+        .await
+        .expect("C1 is free again");
+    assert_eq!(two.slot().as_deref(), Some("C1"));
 }

@@ -304,3 +304,40 @@ add §4–5.
   again. A restored tab already in Team mode with a pick keeps it. The web client switches at the
   first turn after the mode changes (as a pick in the model picker); the CLI starts on it (it
   sets the mode only at startup; `/model` picks another). Router mode only.
+
+### 9.2 Lanes per model (0.17.11)
+
+Before 0.17.11 only agents on the session's model leased (and only with client-side `slots`, so
+never in router mode); a Team member on its own model went straight to the router, with no
+queue, no balancing across cards, no cache stickiness and no check that its model was loaded.
+In router mode every agent now leases for the model it actually runs on: its type's, the
+spawn's, the Lead's or the default, aliases and `auto` resolved by the router.
+
+- **Models on cards lease a lane.** The router's slot registry (`/slots/list`) has one slot per
+  lane of every card; `/v1/abhoth/available` says which cards serve which model. A model's lanes
+  are the slots of its cards (Glimmer on A and B with one lane each: `A1`, `B1`). The agent leases
+  one through the usual allocator (`slots::model_lanes`, one allocator per model, rebuilt when a
+  layout switch changes the model's cards), so the rules are the ones same-model agents always
+  had: least-loaded card first (every lease counts, other users' too), the heavy task of a batch
+  counts twice, a follow-up asks for its last lane again, a nested spawn of the same model borrows
+  its spawner's lane, and an agent with no free lane shows "waiting for slot" until one frees.
+  Its requests carry the lease key (`x-abhoth-slot-key`), and the router's lease-aware placement
+  sends them to the leased card (sticky KV cache). A lane on a card that serves another model is
+  never kept.
+- **Models without lanes** (`claude-*`, `codex-*`, Cloud providers) queue for a session of their
+  engine: the router's `maxSessions` (new in `/v1/abhoth/available`: the Claude or Codex engine's
+  `maxSessions`, a Cloud upstream's `lanes`), shared by every model of that engine; without it, 4 per
+  model. The agent shows "waiting for slot" while it queues.
+- **Not loaded: decided at spawn.** A model that is `down`, or `on_demand` only by switching a
+  card away from a loaded model (`replaces`), fails the agent before its first request, with a
+  message naming the model, the cost (card, what it stops, the load estimate) and what is loaded
+  now. Agents never switch a card on their own (4.4): they report it to the Lead. A model the
+  router loads on a free card (nothing replaced) runs when the session sends a router key (else
+  it is refused: the switch needs the permission), and the agent is told it loads and how long
+  that takes. Every request of an agent on a loaded model carries `x-abhoth-no-switch`, so a later
+  layout change can't make it switch either.
+- **Shown.** The agent's transcript says what it leased ("leased muse-glimmer-1.5-30b · card B
+  (lane B1)", "running on claude-haiku (claude-cli engine: up to 32 at once)"); the bar and the
+  tab show "muse-glimmer-1.5-30b · card B".
+- Client-side `slots` (CLI with local copies) are unchanged: agents on the session's model lease
+  copies as before, and agents on other models take no slot.

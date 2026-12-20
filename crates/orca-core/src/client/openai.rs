@@ -730,6 +730,10 @@ impl OpenAiClient {
             .post(&url)
             .bearer_auth(&self.settings.api_key)
             .json(body);
+        // An agent's lease and its no-switch rule (request_headers::with_headers).
+        for (name, value) in super::request_headers::current() {
+            req = req.header(name, value);
+        }
         // The user chose to wait for a card (the router's `model_busy`): queue, don't fail.
         // A request that is not streamed has no headers until the card is free and loaded.
         let mut limit = self.settings.request_timeout;

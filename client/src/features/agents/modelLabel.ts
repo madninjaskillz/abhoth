@@ -60,6 +60,12 @@ export function cardOfSlot(slot: string | null | undefined, layout?: ModelLayout
   return layout?.cards && !layout.cards[card] ? null : card;
 }
 
+/** "glimmer · card B": the model and the card its lane is on (just the model when no card is known). */
+export function placeText(label: Pick<ModelLabel, "text" | "card">): string {
+  if (!label.text) return label.card ? `card ${label.card}` : "";
+  return label.card ? `${label.text} · card ${label.card}` : label.text;
+}
+
 /** The name a live card serves: its engine's alias, else its model file. */
 export function cardModel(c: { engine?: string | null; model?: string | null; options?: { alias?: string | null } | null } | null | undefined): string | null {
   if (!c || c.engine === "off") return null;

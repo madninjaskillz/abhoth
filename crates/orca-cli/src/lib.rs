@@ -320,6 +320,12 @@ pub fn wire_agents(
     ));
     if let Some(rt) = slots {
         provider = Arc::new(SlotClientProvider::new(provider, rt.clone()));
+    } else if config.lm_studio.is_router() && !config.demo_mode {
+        // Router mode: every agent leases a lane (or engine session) of its own model from the
+        // router's slot registry (LAYOUTS-V2.md 9.2).
+        provider = Arc::new(orca_core::orchestration::ModelSlotProvider::for_router(
+            provider, &config,
+        ));
     }
     let orchestrator = AgentOrchestrator::new(provider, config.clone(), types, cwd);
     let manager = AgentManager::new(orchestrator.clone());

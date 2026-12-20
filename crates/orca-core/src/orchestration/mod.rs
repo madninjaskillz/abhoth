@@ -9,6 +9,7 @@ pub mod custom_agents;
 pub mod events;
 pub mod labels;
 pub mod model_choice;
+pub mod model_slots;
 pub mod orchestrator;
 pub mod palette;
 pub mod prompt_loader;
@@ -34,6 +35,7 @@ pub use model_choice::{
 };
 pub use orchestrator::*;
 pub use provider_routes::{ProviderClientFactory, ProviderRoutes};
+pub use model_slots::ModelSlotProvider;
 pub use slot_provider::SlotClientProvider;
 pub mod manager;
 pub use manager::{AgentManager, SubagentOutcome, SubagentTask};

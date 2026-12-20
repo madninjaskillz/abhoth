@@ -194,6 +194,10 @@ pub struct AllocatorOptions {
     /// `agent.minFreeCopiesToDelegate <= 0`: with slots.wholeCopyPerAgent an agent may also
     /// take a slot on the Lead's copy, after every copy the Lead is not on.
     pub agents_may_share_lead_copy: bool,
+    /// The registry also holds other copies' slots (the router's registry, where each card
+    /// serves its own model): a slot it hands out on a copy this allocator is not configured
+    /// for is given back and counts as no free slot (per-model lanes, `model_lanes`).
+    pub only_configured_copies: bool,
 }
 
 /// `Environment.MachineName`.
@@ -231,6 +235,7 @@ pub struct SlotAllocator {
     host: String,
     pid: u32,
     agents_may_share_lead_copy: bool,
+    only_configured_copies: bool,
     held: Mutex<HashMap<String, Arc<SlotLease>>>,
     copy_down_until: Mutex<HashMap<String, Instant>>,
     io: tokio::sync::Mutex<()>,
@@ -268,6 +273,7 @@ impl SlotAllocator {
             host,
             pid: options.pid.unwrap_or_else(std::process::id),
             agents_may_share_lead_copy: options.agents_may_share_lead_copy,
+            only_configured_copies: options.only_configured_copies,
             held: Mutex::new(HashMap::new()),
             copy_down_until: Mutex::new(HashMap::new()),
             io: tokio::sync::Mutex::new(()),
@@ -990,8 +996,38 @@ impl SlotAllocator {
         Some(any)
     }
 
-    /// One claim through the registry, or the local file while the registry is down.
+    /// One claim through the registry, or the local file while the registry is down. With
+    /// `only_configured_copies`, a slot on another copy is given back: no free slot.
     async fn claim(
+        &self,
+        lease: &Arc<SlotLease>,
+        request: &SlotRequest,
+        copy: Option<&str>,
+        slot: Option<&str>,
+        avoid: Option<Vec<String>>,
+    ) -> (SlotClaimResult, bool) {
+        let r = self.claim_once(lease, request, copy, slot, avoid).await;
+        if !self.only_configured_copies || !r.0.ok {
+            return r;
+        }
+        let got =
+            r.0.copy
+                .clone()
+                .or_else(|| r.0.slot.as_deref().map(first_char))
+                .unwrap_or_default();
+        if self
+            .config
+            .copies
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(&got))
+        {
+            return r;
+        }
+        self.release_key(&lease.key, r.1).await;
+        (SlotClaimResult::full(), r.1)
+    }
+
+    async fn claim_once(
         &self,
         lease: &Arc<SlotLease>,
         request: &SlotRequest,

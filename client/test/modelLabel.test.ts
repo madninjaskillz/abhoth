@@ -1,7 +1,7 @@
 // The agent bars' model name: what served the agent, not the config's alias (modelLabel.ts has no imports).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardModel, cardOfSlot, modelLabel } from "../src/features/agents/modelLabel.ts";
+import { cardModel, cardOfSlot, modelLabel, placeText } from "../src/features/agents/modelLabel.ts";
 
 const inkling = { engine: "ninfer", model: "inkling2-mini-q8.ninfer", options: { alias: "inkling-2-mini" } };
 const layout = { layout: "merged-inkling-x2", cards: { A: inkling, B: inkling } };
@@ -74,4 +74,12 @@ test("a helper's bar says why it runs on its model", () => {
   assert.equal(own.why, "set for this agent");
   assert.equal(modelLabel({ requestedModel: "x" }).why, null);
   assert.equal(modelLabel({ requestedModel: "x", modelSource: "weird" }).why, null);
+});
+
+test("an agent's place is its model and the card of its lane", () => {
+  assert.equal(placeText(modelLabel({ slot: "B1", requestedModel: "glimmer", model: "glimmer" })), "glimmer · card B");
+  // borrowed, or no lane (an engine model): just the model
+  assert.equal(placeText(modelLabel({ slot: "B1*", requestedModel: "glimmer", model: "glimmer" })), "glimmer");
+  assert.equal(placeText(modelLabel({ slot: null, requestedModel: "claude-haiku", model: "claude-haiku" })), "claude-haiku");
+  assert.equal(placeText({ text: "", card: "A" }), "card A");
 });

@@ -84,6 +84,12 @@ pub struct AvailableModel {
     pub load_estimate: Option<LoadEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<ModelSpeed>,
+    /// For a model served by a subscription engine (Claude, Codex) or a Cloud provider: how
+    /// many requests its engine runs at once ("sessions at once", shared by every model of that
+    /// engine); the rest queue. None for models on cards (their lanes are the slot registry's)
+    /// and from routers older than 0.17.11.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
     /// The layout aliases that name it now (`["big"]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,

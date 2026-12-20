@@ -10,6 +10,7 @@ pub mod model_busy;
 pub mod ollama;
 pub mod openai;
 pub mod reconnect;
+pub mod request_headers;
 pub mod request_parameters;
 pub mod served_models;
 pub mod server_identity;
