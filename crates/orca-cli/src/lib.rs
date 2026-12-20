@@ -832,6 +832,21 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
             return Ok(2);
         }
     }
+    // Team mode (LAYOUTS-V2.md 9.1): the session starts on the Lead's model (the `lead` alias
+    // resolved by the router); /model still picks another for this session.
+    if router_mode && !args.demo_mode && orca_core::agent::policies::is_team_lead(&manager.config) {
+        let name = orca_core::orchestration::team::lead_model_name(&manager.config, &config_dir);
+        if let Some(lead) = orca_core::router_mode::team_lead_model(&manager.config, &name).await {
+            // like the router's own choices, it never reaches config.json
+            match manager.apply_router(&[(
+                "lmStudio.models".to_string(),
+                serde_json::json!([lead.model]),
+            )]) {
+                Ok(()) => profile_notices.push(lead.notice()),
+                Err(e) => tracing::warn!("Team mode: the Lead's model: {e}"),
+            }
+        }
+    }
     // Router mode: the router's metadata for the chosen model, over config.json (never saved).
     if router_mode && !args.demo_mode {
         let notices =

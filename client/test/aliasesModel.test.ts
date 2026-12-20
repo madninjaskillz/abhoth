@@ -70,6 +70,11 @@ test("an alias resolves to the layout's, then the default, then the name", () =>
   assert.deepEqual(resolveAlias("big", own, defs), { model: "dense", source: "layout" });
   assert.deepEqual(resolveAlias("lead", own, defs), { model: "claude-opus", source: "default" });
   assert.deepEqual(resolveAlias("fast", own, defs), { model: "fast", source: "none" });
+  // `lead` set nowhere: big's model, the layout's big first
+  assert.deepEqual(resolveAlias("lead", own, {}), { model: "dense", source: "fallback" });
+  assert.deepEqual(resolveAlias("lead", {}, { big: "swift" }), { model: "swift", source: "fallback" });
+  assert.deepEqual(resolveAlias("lead", {}, {}), { model: "lead", source: "none" });
+  assert.equal(defaultOptionLabel(undefined, "lead"), "use default (none: falls back to big)");
   assert.deepEqual(layoutAliases(data, "music"), {});
 });
 
@@ -99,6 +104,9 @@ test("Settings › Team shows where the Lead's model comes from", () => {
   assert.equal(aliasLine(a, "claude-sonnet"), null);
   assert.deepEqual(aliasLine({ layout: null, aliases: {}, sources: {} }, "lead", true), { alias: "lead", text: "lead → not set (passed on as a model name)", hash: "#setup/aliases" });
   assert.equal(aliasLine(null, "lead", true), null);
+  // `lead` falls back to `big`: the router says so, or (an older router) the line works it out
+  assert.deepEqual(aliasLine({ layout: "daily", aliases: { lead: "dense", big: "dense" }, sources: { lead: "fallback", big: "layout" } }, "lead", true), { alias: "lead", text: "lead → dense (fallback: big)", hash: "#setup/aliases" });
+  assert.deepEqual(aliasLine({ layout: "daily", aliases: { big: "dense" } }, "lead", true), { alias: "lead", text: "lead → dense (fallback: big)", hash: "#setup/aliases" });
   assert.match(aliasLine({ error: "could not connect" }, "lead", true)!.text, /can't be asked: could not connect/);
   assert.equal(routerAdminLink("/sothoth/admin/", "#setup/aliases"), "/sothoth/admin/#setup/aliases");
   assert.equal(routerAdminLink(null, "#setup/aliases"), null);

@@ -617,6 +617,35 @@ fn an_alias_resolves_to_the_layouts_then_the_default() {
 }
 
 #[test]
+fn lead_set_nowhere_falls_back_to_big() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[model_aliases]\nbig = \"dense\"\n\
+         [layouts.dense-x2.model_aliases]\nbig = \"small\"\n\
+         [layouts.flash-x2.model_aliases]\nlead = \"flash\"\n"
+    ))
+    .expect("parses");
+    let lead = |l: Option<&str>| {
+        c.resolved_model_aliases(l)
+            .into_iter()
+            .find(|a| a.alias == "lead")
+            .map(|a| (a.target, a.source))
+    };
+    // the layout's `big` when it sets one, else the default's
+    assert_eq!(
+        lead(Some("dense-x2")),
+        Some(("small".into(), AliasSource::Fallback))
+    );
+    assert_eq!(lead(None), Some(("dense".into(), AliasSource::Fallback)));
+    // a layout that sets `lead` keeps it
+    assert_eq!(
+        lead(Some("flash-x2")),
+        Some(("flash".into(), AliasSource::Layout))
+    );
+    // nothing sets `big` either: no `lead`
+    assert_eq!(sample().resolved_model_aliases(None), []);
+}
+
+#[test]
 fn the_drafted_model_cards_fit_the_schema() {
     // docs/design/model-cards-draft.toml: each card must paste into [models.X.card] as it is
     let draft: toml::Table = toml::from_str(include_str!(

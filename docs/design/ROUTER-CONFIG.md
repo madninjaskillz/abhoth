@@ -1581,6 +1581,7 @@ music = "sa3"
 - **Resolution:** the active layout's `model_aliases`, else `[model_aliases]`, else the name as
   given (an alias nothing defines is passed on as a model name). A layout that doesn't mention
   `lead` still resolves it from the default; with no layout active the defaults alone apply.
+  `lead` set by neither falls back to what `big` names, with the source `fallback` (0.17.6).
 - **Validation:** an alias must name a model this router knows: a `[models]` id or one of its
   `aliases`, a route, a Cloud upstream's model, or a name `router.json` serves (its deployments,
   the Claude and Codex engines' routes when they are on). Anything else is an error

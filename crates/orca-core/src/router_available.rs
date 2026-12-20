@@ -127,6 +127,10 @@ pub struct AvailableModels {
 pub fn alias_text(alias: &str, target: &str, source: Option<&str>, layout: Option<&str>) -> String {
     match (source, layout) {
         (Some("default"), _) => format!("{alias} -> {target} (default)"),
+        (Some("fallback"), _) => format!(
+            "{alias} -> {target} (fallback: {})",
+            crate::router_mode::LEAD_FALLBACK
+        ),
         (Some("layout"), Some(l)) => format!("{alias} -> {target} (layout {l})"),
         (Some("layout"), None) => format!("{alias} -> {target} (layout)"),
         _ => format!("{alias} -> {target}"),
@@ -577,6 +581,10 @@ mod tests {
         assert_eq!(
             alias_text("big", "swift", Some("layout"), Some("daily")),
             "big -> swift (layout daily)"
+        );
+        assert_eq!(
+            alias_text("lead", "swift", Some("fallback"), Some("daily")),
+            "lead -> swift (fallback: big)"
         );
         // a router before 0.17.5 sends no sources
         assert_eq!(alias_text("big", "swift", None, None), "big -> swift");

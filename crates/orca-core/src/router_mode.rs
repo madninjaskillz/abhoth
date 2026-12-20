@@ -305,12 +305,53 @@ impl RouterModels {
 
     /// What `name` means under the active layout: its alias target, else `None`.
     pub fn alias_target(&self, name: &str) -> Option<&str> {
+        alias_in(&self.layout_aliases, name)
+    }
+
+    /// [`Self::alias_target`] with where it comes from: `layout`, `default` or `fallback`
+    /// (`lead` set nowhere: `big`'s model; LAYOUTS-V2.md 9.1); `None` for a router before
+    /// 0.17.5, which sends no sources.
+    pub fn alias_with_source(&self, name: &str) -> Option<(String, Option<String>)> {
         let name = name.trim();
-        self.layout_aliases
+        if let Some((a, t)) = self
+            .layout_aliases
             .iter()
             .find(|(a, _)| a.eq_ignore_ascii_case(name))
-            .map(|(_, t)| t.as_str())
+        {
+            return Some((t.clone(), self.alias_sources.get(a).cloned()));
+        }
+        // an older router: `lead` falls back to `big` here
+        if name.eq_ignore_ascii_case(LEAD_ALIAS) {
+            return self
+                .alias_target(LEAD_FALLBACK)
+                .map(|t| (t.to_string(), Some("fallback".to_string())));
+        }
+        None
     }
+}
+
+/// The Lead's model alias, and the alias it falls back to when neither the layout nor the
+/// router-wide defaults set it (LAYOUTS-V2.md 9.1).
+pub const LEAD_ALIAS: &str = "lead";
+pub const LEAD_FALLBACK: &str = "big";
+
+/// `name`'s target in `aliases` (any case); `lead` set nowhere: `big`'s.
+fn alias_in<'a>(
+    aliases: &'a std::collections::BTreeMap<String, String>,
+    name: &str,
+) -> Option<&'a str> {
+    let name = name.trim();
+    let find = |n: &str| {
+        aliases
+            .iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(n))
+            .map(|(_, t)| t.as_str())
+    };
+    find(name).or_else(|| {
+        name.eq_ignore_ascii_case(LEAD_ALIAS)
+            .then(|| find(LEAD_FALLBACK))
+            .flatten()
+    })
 }
 
 /// The active layout's aliases from the last model list fetched for this router and key, at
@@ -339,11 +380,73 @@ pub fn resolve_alias_cached(lm: &crate::config::LmStudioConfig, name: &str) -> S
         return name.to_string();
     }
     let aliases = cached_layout_aliases(&lm.base_url, &lm.resolve_api_key());
-    aliases
-        .iter()
-        .find(|(a, _)| a.eq_ignore_ascii_case(name.trim()))
-        .map(|(_, t)| t.clone())
+    alias_in(&aliases, name)
+        .map(str::to_string)
         .unwrap_or_else(|| name.to_string())
+}
+
+/// The model Team mode moves a session to (LAYOUTS-V2.md 9.1): the Lead's model with its alias
+/// resolved, and where that comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadModel {
+    pub model: String,
+    /// `layout`, `default` or `fallback` when the Lead's model is an alias; None otherwise.
+    pub source: Option<String>,
+    /// The active layout, for `(from layout X)`.
+    pub layout: Option<String>,
+}
+
+impl LeadModel {
+    /// What the Lead's model name `name` means with the router's `models`: an alias resolved
+    /// (with its source), else the name itself. None for an alias-like `lead` nothing resolves.
+    pub fn of(models: &RouterModels, name: &str) -> Option<LeadModel> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        match models.alias_with_source(name) {
+            Some((model, source)) => Some(LeadModel {
+                model,
+                source,
+                layout: models.layout.clone(),
+            }),
+            // `lead` with neither `lead` nor `big` set: nothing to run on
+            None if name.eq_ignore_ascii_case(LEAD_ALIAS) => None,
+            None => Some(LeadModel {
+                model: name.to_string(),
+                source: None,
+                layout: None,
+            }),
+        }
+    }
+
+    /// "Team mode: Lead runs on claude-opus (default)".
+    pub fn notice(&self) -> String {
+        let why = match (self.source.as_deref(), self.layout.as_deref()) {
+            (Some("layout"), Some(l)) => format!(" (from layout {l})"),
+            (Some("default"), _) => " (default)".to_string(),
+            (Some("fallback"), _) => format!(" (fallback: {LEAD_FALLBACK})"),
+            _ => String::new(),
+        };
+        format!("Team mode: Lead runs on {}{why}", self.model)
+    }
+}
+
+/// The model Team mode moves a session in `config` to: the Lead's model (`lead_name`, its
+/// definition's, usually the `lead` alias) resolved against the router's aliases. None outside
+/// router mode, when the router can't be asked, or when nothing resolves it.
+pub async fn team_lead_model(
+    config: &crate::config::OrcaConfig,
+    lead_name: &str,
+) -> Option<LeadModel> {
+    let lm = &config.lm_studio;
+    if config.demo_mode || !lm.is_router() {
+        return None;
+    }
+    let models = models_cached(&lm.base_url, &lm.resolve_api_key(), &probe_client())
+        .await
+        .ok()?;
+    LeadModel::of(&models, lead_name)
 }
 
 /// The root of a base URL: `http://h:8010/v1/` -> `http://h:8010`. A URL without a scheme gets

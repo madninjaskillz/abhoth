@@ -283,3 +283,13 @@ add §4–5.
   image, music, and any other the config uses), filtered by kind (chat for lead/big/fast, image,
   music), first option "use default (X)". Both go through the forms' audited config edit and
   review. ROUTER-CONFIG.md 4.16.
+- **Fallback (0.17.6, decided).** `lead` set neither by the layout nor the defaults resolves as
+  `big`, shown as `lead -> swift (fallback: big)`; the client does the same with an older router.
+- **Team mode runs the Lead's model (0.17.6, decided).** When a session enters Team mode (the
+  mode picker, a profile or `--mode team`), it moves to the Lead's model: its definition's model
+  (`agent.team.lead.model`, an edited `lead.md`, else `lead`) resolved by the router, with the
+  notice "Team mode: Lead runs on claude-opus (default)". A model picked by hand afterwards wins
+  for that session until it leaves Team mode; entering Team mode again applies the Lead's model
+  again. A restored tab already in Team mode with a pick keeps it. The web client switches at the
+  first turn after the mode changes (as a pick in the model picker); the CLI starts on it (it
+  sets the mode only at startup; `/model` picks another). Router mode only.

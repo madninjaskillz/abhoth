@@ -455,7 +455,7 @@ function LayoutsSection({ d, submit, busy, error, focus }: SectionProps & { focu
           <div className="text-sm font-medium">Team models: defaults</div>
           <div className="text-muted-foreground">The model each alias the agent team names (lead, big, fast, image, music) gets when the active layout doesn't set it.</div>
           <div className="mt-1 font-mono" data-testid="alias-defaults-summary">
-            {aliasNames(data).map((a) => `${a} → ${defs[a] ?? "(not set)"}`).join(" · ")}
+            {aliasNames(data).map((a) => `${a} → ${defs[a] ?? (a === "lead" && defs.big ? `(fallback: big, ${defs.big})` : "(not set)")}`).join(" · ")}
           </div>
         </div>
         <button className="rounded px-2 py-1 text-xs text-primary hover:bg-accent/50" onClick={() => setDefaults(true)} data-testid="alias-defaults-edit">Edit</button>
@@ -602,10 +602,10 @@ function LayoutDialog({ state, existing, data, served, busy, error, onClose, onS
           served={served}
           values={aliases}
           onChange={setAliases}
-          fallback={(a) => defaultOptionLabel(defs[a])}
+          fallback={(a) => defaultOptionLabel(defs[a], a)}
           resolved={(a) => {
             const r = resolveAlias(a, aliases, defs);
-            return r.source === "layout" ? "from this layout" : r.source === "default" ? `from the default: ${r.model}` : "not set anywhere: passed on as the name";
+            return r.source === "layout" ? "from this layout" : r.source === "default" ? `from the default: ${r.model}` : r.source === "fallback" ? `not set: falls back to big (${r.model})` : "not set anywhere: passed on as the name";
           }}
         />
       </div>

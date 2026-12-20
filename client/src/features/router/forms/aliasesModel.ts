@@ -92,14 +92,19 @@ export function aliasOptions(choices: string[], current: string, fallback: { lab
 }
 
 /** The first option's words in a layout: what the alias falls back to. */
-export function defaultOptionLabel(def: string | undefined): string {
-  return def ? `use default (${def})` : "use default (none: the name as given)";
+export function defaultOptionLabel(def: string | undefined, alias?: string): string {
+  if (def) return `use default (${def})`;
+  return alias === "lead" ? "use default (none: falls back to big)" : "use default (none: the name as given)";
 }
 
-/** What an alias resolves to under a layout, and where from. */
-export function resolveAlias(alias: string, own: Record<string, string>, defaults: Record<string, string>): { model: string; source: "layout" | "default" | "none" } {
+/** What an alias resolves to under a layout, and where from. `lead` set nowhere: `big`'s model. */
+export function resolveAlias(alias: string, own: Record<string, string>, defaults: Record<string, string>): { model: string; source: "layout" | "default" | "fallback" | "none" } {
   if (own[alias]) return { model: own[alias], source: "layout" };
   if (defaults[alias]) return { model: defaults[alias], source: "default" };
+  if (alias === "lead") {
+    const big = resolveAlias("big", own, defaults);
+    if (big.source !== "none") return { model: big.model, source: "fallback" };
+  }
   return { model: alias, source: "none" };
 }
 

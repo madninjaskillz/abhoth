@@ -56,10 +56,17 @@ export function aliasLine(a: TeamAliases | null | undefined, model: string | und
   const alias = (model ?? "").trim();
   if (!a || !alias) return null;
   const layout = a.layout ?? null;
-  const target = Object.entries(a.aliases ?? {}).find(([k]) => k.toLowerCase() === alias.toLowerCase());
+  const find = (n: string) => Object.entries(a.aliases ?? {}).find(([k]) => k.toLowerCase() === n.toLowerCase());
   if (a.error) return isLead ? { alias, text: `${alias} → ? (the router can't be asked: ${a.error})`, hash: "#setup/aliases" } : null;
+  let target = find(alias);
+  // `lead` set nowhere runs on `big` (a router before 0.17.5 doesn't say so itself)
+  let source = target ? a.sources?.[target[0]] : undefined;
+  if (!target && alias.toLowerCase() === "lead" && find("big")) {
+    target = find("big");
+    source = "fallback";
+  }
   if (!target) return isLead ? { alias, text: `${alias} → not set (passed on as a model name)`, hash: "#setup/aliases" } : null;
-  const source = a.sources?.[target[0]];
+  if (source === "fallback") return { alias, text: `${alias} → ${target[1]} (fallback: big)`, hash: "#setup/aliases" };
   if (source === "layout" && layout) return { alias, text: `${alias} → ${target[1]} (from layout ${layout})`, hash: `#setup/layouts/${encodeURIComponent(layout)}` };
   if (source === "default") return { alias, text: `${alias} → ${target[1]} (default)`, hash: "#setup/aliases" };
   // a router before 0.17.5: layout aliases only, no sources

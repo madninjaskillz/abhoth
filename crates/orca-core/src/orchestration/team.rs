@@ -352,6 +352,29 @@ pub fn list(config_dir: &Path) -> Vec<TeamAgentDoc> {
     out
 }
 
+/// The Lead's model name (usually the `lead` alias): `agent.team.lead.model`, else its
+/// definition's (an edited `<config_dir>/agents/lead.md`, else the starter's), else `lead`.
+pub fn lead_model_name(config: &crate::config::OrcaConfig, config_dir: &Path) -> String {
+    let configured = config
+        .agent
+        .team
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(LEAD))
+        .and_then(|(_, v)| v.model.clone())
+        .filter(|m| !m.trim().is_empty());
+    configured
+        .or_else(|| {
+            list(config_dir)
+                .into_iter()
+                .find(|d| d.name.eq_ignore_ascii_case(LEAD))
+                .map(|d| d.model)
+                .filter(|m| !m.trim().is_empty())
+        })
+        .unwrap_or_else(|| crate::router_mode::LEAD_ALIAS.to_string())
+        .trim()
+        .to_string()
+}
+
 /// Write `doc` to `<config_dir>/agents/<name>.md` (creating the folder). Err: why it can't be
 /// saved (a bad name, no description, no prompt).
 pub fn save(config_dir: &Path, doc: &TeamAgentDoc) -> Result<PathBuf, String> {
@@ -499,6 +522,30 @@ mod tests {
         assert!(s.contains("- **reviewer** (claude-sonnet; watches llm; limited tools)"));
         assert!(!s.contains("- **lead**"));
         assert!(!s.contains("{{TEAM}}") && !s.contains("{{NOTES}}"));
+    }
+
+    #[test]
+    fn the_leads_model_name_is_its_alias_unless_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::OrcaConfig::default();
+        assert_eq!(lead_model_name(&config, tmp.path()), "lead");
+        // an edited lead.md
+        let mut lead = list(tmp.path())
+            .into_iter()
+            .find(|d| d.name == LEAD)
+            .unwrap();
+        lead.model = "claude-sonnet".into();
+        save(tmp.path(), &lead).unwrap();
+        assert_eq!(lead_model_name(&config, tmp.path()), "claude-sonnet");
+        // agent.team.lead.model over the file
+        config.agent.team.insert(
+            "lead".into(),
+            crate::config::model::TeamMemberConfig {
+                model: Some("big".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(lead_model_name(&config, tmp.path()), "big");
     }
 
     #[test]

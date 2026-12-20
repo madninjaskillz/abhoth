@@ -822,6 +822,16 @@ impl ControlConfig {
                 out.push(ResolvedAlias::layout(a, t));
             }
         }
+        // `lead` set nowhere: the Lead runs on `big` (LAYOUTS-V2.md 9.1)
+        if !out.iter().any(|r| r.alias == LEAD_ALIAS)
+            && let Some(big) = out.iter().find(|r| r.alias == LEAD_FALLBACK).cloned()
+        {
+            out.push(ResolvedAlias {
+                alias: LEAD_ALIAS.into(),
+                target: big.target,
+                source: AliasSource::Fallback,
+            });
+        }
         out
     }
 
@@ -841,6 +851,10 @@ impl ControlConfig {
     }
 }
 
+/// The Lead's alias, and the alias it falls back to when nothing sets it.
+pub const LEAD_ALIAS: &str = "lead";
+pub const LEAD_FALLBACK: &str = "big";
+
 /// Where a resolved model alias came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AliasSource {
@@ -848,6 +862,8 @@ pub enum AliasSource {
     Layout,
     /// The router-wide `[model_aliases]`.
     Default,
+    /// `lead` set nowhere: what `big` names.
+    Fallback,
 }
 
 impl AliasSource {
@@ -855,6 +871,7 @@ impl AliasSource {
         match self {
             AliasSource::Layout => "layout",
             AliasSource::Default => "default",
+            AliasSource::Fallback => "fallback",
         }
     }
 }

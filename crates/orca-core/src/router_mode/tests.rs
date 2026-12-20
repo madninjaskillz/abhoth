@@ -533,3 +533,75 @@ fn a_plan_query_escapes_the_model_name() {
     assert_eq!(query_escape("inkling2-mini"), "inkling2-mini");
     assert_eq!(query_escape("Qwen4 35B/A3B&x"), "Qwen4%2035B%2FA3B%26x");
 }
+
+// ── LAYOUTS-V2.md 9.1: the Lead's model in Team mode ───────────────────────────────────────
+
+fn with_aliases(pairs: &[(&str, &str, &str)], layout: Option<&str>) -> RouterModels {
+    RouterModels {
+        layout: layout.map(str::to_string),
+        layout_aliases: pairs
+            .iter()
+            .map(|(a, t, _)| (a.to_string(), t.to_string()))
+            .collect(),
+        alias_sources: pairs
+            .iter()
+            .filter(|(_, _, s)| !s.is_empty())
+            .map(|(a, _, s)| (a.to_string(), s.to_string()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_lead_model_says_where_it_comes_from() {
+    let m = with_aliases(
+        &[
+            ("lead", "claude-opus", "default"),
+            ("big", "swift", "layout"),
+        ],
+        Some("daily"),
+    );
+    let lead = LeadModel::of(&m, "lead").unwrap();
+    assert_eq!(lead.model, "claude-opus");
+    assert_eq!(
+        lead.notice(),
+        "Team mode: Lead runs on claude-opus (default)"
+    );
+    let big = LeadModel::of(&m, "BIG").unwrap();
+    assert_eq!(
+        big.notice(),
+        "Team mode: Lead runs on swift (from layout daily)"
+    );
+    // a Lead edited to a model by name: that model
+    assert_eq!(
+        LeadModel::of(&m, "claude-sonnet").unwrap().notice(),
+        "Team mode: Lead runs on claude-sonnet"
+    );
+    let fb = with_aliases(
+        &[("lead", "swift", "fallback"), ("big", "swift", "layout")],
+        None,
+    );
+    assert_eq!(
+        LeadModel::of(&fb, "lead").unwrap().notice(),
+        "Team mode: Lead runs on swift (fallback: big)"
+    );
+}
+
+#[test]
+fn lead_set_nowhere_falls_back_to_big_with_an_older_router() {
+    // a router before 0.17.5: no sources, no `lead`
+    let m = with_aliases(&[("big", "swift", "")], Some("daily"));
+    assert_eq!(m.alias_target("lead"), Some("swift"));
+    assert_eq!(
+        m.alias_with_source("lead"),
+        Some(("swift".into(), Some("fallback".into())))
+    );
+    assert_eq!(
+        LeadModel::of(&m, "lead").unwrap().notice(),
+        "Team mode: Lead runs on swift (fallback: big)"
+    );
+    // neither: nothing to move to
+    let none = with_aliases(&[], None);
+    assert_eq!(LeadModel::of(&none, "lead"), None);
+    assert_eq!(none.alias_target("fast"), None);
+}

@@ -835,6 +835,8 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
     // Router mode: the router's metadata for the model, once the router answers.
     rt.spawn(refresh_router_metadata(shared.clone()));
     let mut prepared = false;
+    // Team mode (LAYOUTS-V2.md 9.1): entering it moves the session to the Lead's model.
+    let mut team = TeamEntry::default();
     while let Some(work) = shared.queue.wait() {
         // A restored conversation (restore tabs on launch) becomes the model's context.
         let restored = shared
@@ -933,6 +935,13 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
             let system = session.default_system_prompt();
             session.set_system_prompt(system);
             prepared = true;
+        }
+        let picked = shared.model_choice.lock().unwrap().is_some();
+        if team.enters(
+            orca_core::agent::policies::is_team_lead(&session.config),
+            picked,
+        ) {
+            enter_team_mode(&session, &shared, &rt);
         }
         apply_model_choice(&mut session, &shared, &rt);
         // The agents were wired with the client and settings the session started with; it may
@@ -1097,6 +1106,55 @@ async fn refresh_router_metadata(shared: Arc<Shared>) {
         }
         return;
     }
+}
+
+/// When a session enters Team mode (LAYOUTS-V2.md 9.1): on each turn, whether its mode just
+/// became Team. A session that starts in Team mode enters it on its first turn, unless a model
+/// was already picked for it (a restored tab keeps its pick). A pick made in Team mode wins
+/// until the session leaves Team mode; entering it again moves to the Lead's model again.
+#[derive(Debug, Default)]
+struct TeamEntry {
+    /// None before the first turn.
+    was_team: Option<bool>,
+}
+
+impl TeamEntry {
+    fn enters(&mut self, is_team: bool, picked: bool) -> bool {
+        let before = self.was_team.replace(is_team);
+        is_team
+            && match before {
+                None => !picked,
+                Some(was) => !was,
+            }
+    }
+}
+
+/// Move the session to the Lead's model (its alias resolved by the router) as a pick in the
+/// chat would, and say so: "Team mode: Lead runs on claude-opus (default)". Nothing changes
+/// outside router mode or when the router can't resolve it.
+fn enter_team_mode(session: &AgentSession, shared: &Shared, rt: &tokio::runtime::Runtime) {
+    if EngineHost::is_bridge(&session.config) {
+        return;
+    }
+    let dir = shared
+        .config_home
+        .clone()
+        .unwrap_or_else(orca_core::config::manager::default_config_dir);
+    let name = orca_core::orchestration::team::lead_model_name(&session.config, &dir);
+    let Some(lead) = rt.block_on(orca_core::router_mode::team_lead_model(
+        &session.config,
+        &name,
+    )) else {
+        return;
+    };
+    *shared.model_choice.lock().unwrap() = Some(lead.model.clone());
+    let mut status = shared.status.lock().unwrap().clone().unwrap_or_default();
+    status.model = Some(lead.model.clone());
+    publish_status(&shared.bus, &shared.status, status);
+    shared.bus.publish(
+        types::NOTICE,
+        json!({"level": "info", "text": lead.notice()}),
+    );
 }
 
 /// The model picked in the chat (`set_model`) onto the session, as `/model <name>` does in the
@@ -1931,6 +1989,26 @@ pub fn clean_assistant(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_mode_moves_to_the_lead_on_entry_only() {
+        // started in Team mode with nothing picked: entered on the first turn, once
+        let mut t = TeamEntry::default();
+        assert!(t.enters(true, false));
+        // a pick by hand afterwards wins while it stays in Team mode
+        assert!(!t.enters(true, true));
+        // leaving and coming back applies the Lead's model again, pick or not
+        assert!(!t.enters(false, true));
+        assert!(t.enters(true, true));
+        // a restored tab already in Team mode with a pick keeps it
+        let mut r = TeamEntry::default();
+        assert!(!r.enters(true, true));
+        assert!(!r.enters(true, true));
+        // never in Team mode: never
+        let mut n = TeamEntry::default();
+        assert!(!n.enters(false, false));
+        assert!(!n.enters(false, true));
+    }
 
     #[test]
     fn turn_end_reasons_come_from_the_error_kind() {
