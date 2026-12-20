@@ -1,4 +1,4 @@
-import{m}from"./ConfigEditor-BRiXPc_m.js";import"./index-BmKlAUUu.js";/*!-----------------------------------------------------------------------------
+import{m}from"./ConfigEditor-SvVsccw3.js";import"./index-MFqZVi0U.js";/*!-----------------------------------------------------------------------------
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Version: 0.52.0(f6dc0eb8fce67e57f6036f4769d92c1666cdf546)
  * Released under the MIT license
