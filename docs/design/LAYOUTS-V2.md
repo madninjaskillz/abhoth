@@ -1,0 +1,226 @@
+# Layouts v2: cards with several roles, an agent team, and layouts built from a prompt (proposal)
+
+Status: draft from the design interview of 2026-12-20. Decisions marked **(decided)** came from
+the user; the rest are proposals.
+
+## 1. Goals
+
+1. A card can hold **several roles** at once, e.g. card B = LLM (ninfer, Qwen3 9B) **and**
+   image (ComfyUI, Qwen-Image 2.1).
+2. A new layout can **start from what is loaded now**.
+3. A **team of agents** (lead, researcher, engineer, …), each with its own prompt, tools and
+   model — local models, Claude and Codex alike.
+4. A layout can be **built from a prompt** ("35B on A, 9B and image gen on B").
+
+## 2. Today (what this builds on)
+
+- `Layout.cards` maps each card to **one** `CardSpec {engine, profile, model, devices}`
+  (`crates/orca-router/src/control/schema.rs:1690-1732`). The switch orchestrator assumes one
+  switchable engine per card ("never two engines on one card", ROUTER-CONFIG.md:2505).
+- Sharing a card exists only through **standing engines** (ComfyUI, TTS, STT), which never
+  switch; their `memory_gib` is taken off the card's budget (schema.rs:743-757).
+- Fit is a static check: model + profile VRAM ≤ card − reserve − standing
+  (`control/validate.rs:1109-1134`).
+- Layout definitions live in the router TOML; the router DB keeps the active one.
+- The router's **Claude engine** (`crates/orca-router/src/claude/`, feature `claude-engine`)
+  already serves `claude-opus/sonnet/haiku` as plain models through the subscription CLI, with
+  the client's tools offered to Claude. There is no Codex equivalent.
+- Agent types (`orchestration/types.rs`, custom `.md` agents) carry `model` but no engine.
+  `RoleModelHook` (`model_choice.rs:97`) is an unused extension point.
+- The chat footer's "Build a setup" only knows cards A and B and its save path answers 501.
+
+## 3. Layouts with several roles per card
+
+```toml
+[layouts.daily]
+A = [{ role = "llm",   engine = "ninfer",  model = "swift-qwen4-35b-a3b" }]
+B = [{ role = "llm",   engine = "ninfer",  model = "qwen3-9b", vram_gib = 12 },
+     { role = "image", engine = "comfyui", model = "qwen-image-2.1", vram_gib = 18 }]
+C = [{ role = "image", engine = "jeveration", model = "jeveration", keep = true },
+     { role = "stt",   engine = "whisper", model = "whisper-acft", keep = true }]
+D = "same"
+
+[layouts.daily.aliases]
+big = "swift-qwen4-35b-a3b"
+fast = "qwen3-9b"
+image = "qwen-image-2.1"
+```
+
+- **Roles (decided):** llm, image, tts, stt, music, embedding, video — all kinds in v1.
+- **Compatibility:** a single `CardSpec` (today's form) reads as a list of one; `"same"`,
+  `"off"`, `"held"` keep their meaning for the whole card. `devices = ["A","B"]` (tensor
+  parallel) stays a property of one role.
+- **Standing engines become roles with `keep = true`**: they live in every layout until removed,
+  and a switch never touches them. The separate standing system is folded in.
+- **VRAM:** each role may declare `vram_gib`; the engine is started with a matching cap
+  (ninfer/vxd memory fraction, PyTorch `JEV_MEM_FRACTION`-style, ComfyUI `--reserve-vram`).
+  **Over budget only warns (decided)**: the plan shows the warning, the switch tries, and a
+  role that fails to start rolls back like any failed switch today.
+- **Ports:** one per role (`card` + `role` + `engine`), not one per card. The router's
+  placement table gains a role dimension.
+- **Naming:** the existing `cards.X.engines` allowlist is renamed `cards.X.allowed` in the v2
+  schema to avoid confusing it with roles.
+
+### 3.1 Switching role by role
+
+- The plan diffs **roles**, not cards: a role identical in both layouts keeps running (no
+  restart, no lost KV cache).
+- Order per card: stop roles that go away → start new roles. Across cards the existing waves
+  stay, so chat never goes dark.
+- Guards (in-flight work, never leave LLM capacity empty, quiet hours) apply per role.
+
+### 3.2 Start from what's loaded
+
+"New layout" opens pre-filled from live state: the supervisor's snapshot already knows every
+container, its card(s), model, and memory use. Each running engine becomes a role with its
+measured VRAM as the suggested `vram_gib`.
+
+### 3.3 Editor
+
+A grid of **all** cards (no A/B hard-coding). Each card shows its roles as chips and a memory
+bar (declared caps vs. card size, live use overlaid). Saving goes through the router's audited
+config-edit path; the dead compose/save_profile path is removed.
+
+## 4. The agent team
+
+### 4.1 Definitions
+
+```yaml
+# <config>/agents/researcher.md (frontmatter) — editable in files and in Settings › Team (decided)
+name: researcher
+description: Reads code, docs and the web; never edits.
+model: claude-sonnet      # any router model, or an alias: big, fast, image, …
+tools: [read, grep, web_search, web_fetch]
+effort: medium
+```
+
+- **Global team, models via aliases (decided).** Layouts map aliases (`big`, `fast`, `image`,
+  `music`, …) to real models, so switching layout never breaks the team. An agent may also name
+  a model directly (`claude-opus`).
+- **Everything runs through the router (decided):** local models, `claude-*` from the Claude
+  engine, and `codex-*` from a new Codex engine (4.2). Agents always use **Abhoth's tools**,
+  approvals and loop guards, whatever model they run on (decided).
+- Implementation: `AgentTypeDefinition` gains `effort` and alias resolution; `RoleModelHook`
+  resolves aliases against the active layout.
+- **Delegation (decided):** the lead reads each agent's description and delegates as it sees
+  fit, as orchestrator mode does now.
+- **Notes (decided):** each agent keeps notes per project (`.orca/agents/<name>/notes.md`), so
+  e.g. the Art Lead's style guide travels with the game.
+- **Visibility (decided):** unchanged — agents get their own tabs and progress bars as today.
+
+### 4.2 Codex engine in the router (decided: build our own)
+
+A sibling of the Claude engine: runs `codex` under the operator's subscription login and serves
+routes like `codex-gpt = <model>` as plain models. Client tools are offered to Codex as dynamic
+tools (as the Abhoth Codex bridge already does over `codex app-server`), so Codex never uses its
+own shell or edit tools. `pranc1ngpegasus/codex-gateway` and `getlatentic/agent-harness` are
+reference reading only; nothing third-party is run. Configured in the same "Claude & slots"
+admin page (renamed "Subscriptions").
+
+### 4.3 Starter team
+
+| Agent | Does | Default model |
+|---|---|---|
+| Lead | plans, delegates, reports; replaces orchestrator mode | big |
+| Researcher | reads code, docs and the web; never edits | fast |
+| Engineer | writes and tests code | big |
+| Reviewer | checks another agent's work before it is reported done | claude-sonnet |
+| Art Lead | plans a game's art, briefs the art specialists, keeps a style guide | big |
+| — Pixel Artist | sprites, tilesets, palettes (image tools) | image |
+| — 3D Artist | concept sheets, textures, Blender scripts | image |
+| — UI/Icon Artist | interface art, icons, logos | image |
+| Music Lead | drives the music tools (Stable Audio 3, Reaper) for themes, loops, stems | big |
+| Sound Designer | SFX and ambience | music |
+| Game Designer | mechanics, levels, balancing, design docs | big |
+| Writer | narrative, dialogue, store and web copy | fast |
+| Web/UI Designer | layouts, CSS, design systems, accessibility | big |
+| QA / Playtester | runs builds, plays, files bugs with repro steps | fast |
+| Ops | layouts, deploys, GPU/engine health; owns the layout tools (5) | big |
+
+Art and music agents make original work: their prompts tell them not to copy existing
+franchises' characters, art or music.
+
+### 4.4 Agents know what models and engines they can use
+
+Each agent declares the kinds it cares about; the Art Lead and artists `image, video`, the Music
+Lead and Sound Designer `music, tts`, Engineer and Researcher `llm`, Ops everything:
+
+```yaml
+watches: [image, video]
+```
+
+- **Model cards.** Every model in the router gets a short, structured card: what it is good and
+  bad at, prompt style, sizes and aspect ratios, speed (learned, like load times), edit or
+  inpaint support, and licence notes. Models carry it in the router TOML (`[models.X.card]`); it
+  is shown in the picker as well. **Drafted for every current model from its docs and our
+  benchmarks, then edited by the user in the admin; measured fields update from real use
+  (decided).**
+- **In the prompt, always current.** At the start of every turn the agent gets a compact
+  "Available to you" block for its kinds, built from the router's live placement:
+
+  ```
+  Image — loaded: jeveration (card C, 512², ~0.7 s, edits: yes, strong: quick concepts)
+          on demand: qwen-image-2.1 (~40 s to load; best text rendering, 1328²)
+          down: comfyui
+  ```
+
+  It is small (one line per model) and rebuilt per turn, so a layout switch mid-task is picked
+  up on the next turn. Aliases are shown resolved ("image → jeveration").
+- **A tool for detail.** `models_available(kind)` returns the full cards, what's loaded,
+  loadable on demand, and estimated load time, so an agent can choose ("needs text in the image:
+  ask for qwen-image-2.1") and pass `model` to `image_gen` / `music_gen`.
+- **Asking for a different model.** An agent that needs an unloaded model either names it and
+  lets on-demand loading handle it, or (Ops, or anyone with the layout tools) changes the layout.
+  Art and music agents report the cost ("loading qwen-image takes ~40 s and stops the 9B on B")
+  to the lead, which decides or asks the user **(decided)**. They never switch on their own.
+- **Engines too.** The same block lists engine capabilities that change behaviour: for example
+  ComfyUI workflows available (upscale, ControlNet, video), Reaper tools present, Blender
+  connected.
+
+## 5. Building a layout from a prompt
+
+Agent tools (given to Ops, and to the lead on request):
+
+- `layout_state` — cards, roles running now, live memory, available engines and models.
+- `layout_draft` — write a draft layout; runs the router's check and plan and returns fit
+  warnings and the switch estimate.
+- `layout_apply` — save and switch.
+
+**Full control (decided):** the agent may save and switch on its own when asked. The router's
+guards still apply; it may **force** past them only when the user explicitly says so in that
+request (decided). Every apply is audited under the acting user.
+
+## 6. Relation to ENGINES-UI-REWORK.md
+
+The two plans are complementary rather than competing:
+
+| ENGINES-UI-REWORK | This plan |
+|---|---|
+| **Model + Setup**: what a model is and how it runs (engine, build, lanes, VRAM, file) | unchanged; roles reference a model, and its setup supplies the defaults incl. `vram_gib` |
+| **Preset** (layouts cut to a few) | becomes the multi-role layout of §3 |
+| **Always-on service** | becomes a role with `keep = true` |
+| `client_profiles` Claude/Codex → plain CLI-backed models | same; §4.2 adds Codex |
+| Learned load times, switch preview (0.16.93–94) | kept; estimates per role |
+
+Proposal: keep Model/Setup from the old plan, replace its Preset/Always-on parts with §3, and
+add §4–5.
+
+## 7. Phasing
+
+1. **Schema**: roles as lists, `keep`, `vram_gib`, per-role ports, `allowed` rename;
+   migrate standing engines. Validation and plan only — no behaviour change yet.
+2. **Role-by-role switching** in the orchestrator, with caps passed to engines. (Riskiest.)
+3. **Editor** for all cards + "start from what's loaded".
+4. **Team**: aliases, agent definitions with models, Settings › Team, starter agents, model
+   cards, the per-turn "Available to you" block and `models_available` (§4.4). Can run in
+   parallel with 1–3; the block works with today's one-role layouts and gains roles later.
+5. **Codex engine** in the router. Parallel with 1–3.
+6. **Layout tools** for agents (§5).
+
+## 8. Decided in the interview, and still open
+
+- Layouts never override an agent's model; a per-layout difference is an alias **(decided)**.
+- Cards on machines that join through the bridge get roles the same way and appear in the
+  editor grid **(decided)**.
+- Open: what VRAM cap mechanism each engine actually supports (survey per engine, before
+  phase 2).
