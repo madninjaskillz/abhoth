@@ -12,7 +12,7 @@
 ARG RUST_VERSION=1.100.0
 ARG NODE_VERSION=26.13.1
 ARG CLAUDE_CODE_VERSION=2.1.321
-ARG CODEX_VERSION=0.167.0
+ARG CODEX_VERSION=0.177.4
 FROM node:${NODE_VERSION}-bookworm-slim AS node
 
 # Headless release build of `abhoth` (crate orca-cli, default features, no `desktop`).
