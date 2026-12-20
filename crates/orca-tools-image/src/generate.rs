@@ -50,6 +50,19 @@ pub fn resolve_image_model(
     }
 }
 
+/// The router's answer when no engine for the requested image model is up.
+fn no_backend(err: &str) -> bool {
+    err.starts_with("Server returned 503") && err.contains("no image backend available")
+}
+
+/// Whether the call itself named a model other than the configured default.
+fn names_own_model(requested: Option<&str>, configured: Option<&str>) -> bool {
+    match requested.map(str::trim).filter(|r| !r.is_empty()) {
+        None => false,
+        Some(r) => !configured.is_some_and(|c| r.eq_ignore_ascii_case(c.trim())),
+    }
+}
+
 /// `ImageGenerationConfig.ResolveOutputDirectory`.
 pub fn resolve_output_directory(config: &ImageGenerationConfig) -> PathBuf {
     if config.output_directory.trim().is_empty() {
@@ -484,15 +497,31 @@ impl Tool for GenerateImageTool {
             Ok(c) => c,
             Err(e) => return ToolResult::error(format!("HTTP request failed: {e}")),
         };
-        let request = http
-            .post(url)
-            .header("Content-Type", "application/json; charset=utf-8")
-            .body(generation_body(prompt, size, model.as_deref()));
-        let Decoded { bytes, served } =
-            match send_and_decode(config, request, "generation", r.prefer.as_deref()).await {
-                Ok(b) => b,
-                Err(e) => return ToolResult::error(e),
-            };
+        let send = |model: Option<&str>| {
+            let request = http
+                .post(&url)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(generation_body(prompt, size, model));
+            send_and_decode(config, request, "generation", r.prefer.as_deref())
+        };
+        let mut model = model;
+        let decoded = match send(model.as_deref()).await {
+            // A default model (not one the call asked for) whose engine is down: let the
+            // router pick any image engine that is up.
+            Err(e)
+                if model.is_some()
+                    && no_backend(&e)
+                    && !names_own_model(opt_str(args, "model"), config.model.as_deref()) =>
+            {
+                model = None;
+                send(None).await
+            }
+            other => other,
+        };
+        let Decoded { bytes, served } = match decoded {
+            Ok(b) => b,
+            Err(e) => return ToolResult::error(e),
+        };
 
         let output = match save_path.filter(|p| !p.trim().is_empty()) {
             Some(p) => p.to_string(),
@@ -702,6 +731,20 @@ impl Tool for EditImageTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_model_falls_back_only_when_no_backend_answers() {
+        let down = "Server returned 503 Service Unavailable: {\"error\":{\"message\":\"no image backend available: no ComfyUI is answering\"}}";
+        assert!(no_backend(down));
+        assert!(!no_backend(
+            "Server returned 500 Internal Server Error: boom"
+        ));
+        assert!(!names_own_model(None, Some("qwen-image")));
+        assert!(!names_own_model(Some(" "), None));
+        assert!(!names_own_model(Some("QWEN-image"), Some("qwen-image")));
+        assert!(names_own_model(Some("chroma"), Some("qwen-image")));
+        assert!(names_own_model(Some("chroma"), None));
+    }
 
     #[test]
     fn json_string_escapes_like_utf8_json_writer() {
