@@ -10,6 +10,14 @@
 //!   (connection lost, a timeout, an execution error) is tried once on each other one.
 //! - Edits upload the picture(s) to the chosen ComfyUI (`/upload/image`) and run the recipe's
 //!   edit workflow (the reference images through the Qwen-Image 2.1 text encoder).
+//! - A **direct** model is one an OpenAI-compatible image engine (`media_api = "openai-images"`,
+//!   e.g. Jeveration) serves whole: an image model with no `needs` whose `primary` or an
+//!   artifact names such an engine. Its requests go to that engine as they came (the engine
+//!   key as Bearer), one at a time per engine, the next one tried when it fails.
+//! - Without a model (or `auto`, or an unknown name) the default goes first and every other
+//!   model that can run after it, ComfyUI's default recipe and the direct models: a paused or
+//!   down ComfyUI falls through to Jeveration, and is used again once it answers. A model asked
+//!   for by name is strict.
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -38,6 +46,8 @@ pub const BUCKETS: [(u32, u32); 7] = [
     (768, 1376),
 ];
 const JOB_TIMEOUT: Duration = Duration::from_secs(900);
+/// A direct engine's answer (Jeveration takes about a second; a batch and a cold decoder more).
+const DIRECT_TIMEOUT: Duration = Duration::from_secs(300);
 const WAIT_TIMEOUT: Duration = Duration::from_secs(3600);
 const POLL: Duration = Duration::from_secs(2);
 const POLL_FAILS: u32 = 4;
@@ -72,6 +82,123 @@ fn model_named<'c>(c: &'c ControlConfig, name: &str) -> Option<(&'c String, &'c 
 
 fn is_recipe(m: &Model) -> bool {
     m.kind == Some(ModelKind::Image) && m.role.is_none() && !m.needs.is_empty()
+}
+
+/// Does an OpenAI-compatible image engine (`openai-images`) serve `m` whole (no workflow)?
+pub fn is_direct(c: &ControlConfig, m: &Model) -> bool {
+    m.kind == Some(ModelKind::Image)
+        && m.role.is_none()
+        && m.needs.is_empty()
+        && m.primary
+            .iter()
+            .chain(m.artifacts.keys())
+            .any(|e| place::api_of(c, e) == Some(MediaApi::OpenaiImages))
+}
+
+/// A direct model, as a request runs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Direct {
+    pub model: String,
+    pub edits: bool,
+}
+
+fn direct(c: &ControlConfig, id: &str) -> Option<Direct> {
+    let m = c.models.get(id).filter(|m| is_direct(c, m))?;
+    Some(Direct {
+        model: id.to_string(),
+        edits: m.recipe.as_ref().and_then(|r| r.edits).unwrap_or(true),
+    })
+}
+
+/// What renders a request: a ComfyUI recipe or a direct model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pick {
+    Comfy(Plan),
+    Direct(Direct),
+}
+
+impl Pick {
+    pub fn model(&self) -> &str {
+        match self {
+            Pick::Comfy(p) => &p.model,
+            Pick::Direct(d) => &d.model,
+        }
+    }
+    pub fn edits(&self) -> bool {
+        match self {
+            Pick::Comfy(p) => p.edits,
+            Pick::Direct(d) => d.edits,
+        }
+    }
+}
+
+/// The default when no model is named: a recipe or direct model with `recipe.default = true`,
+/// else ComfyUI's default recipe, else the first direct model.
+pub fn default_model(c: &ControlConfig) -> Option<&String> {
+    c.models
+        .iter()
+        .find(|(_, m)| {
+            (is_recipe(m) || is_direct(c, m)) && m.recipe.as_ref().is_some_and(|r| r.default)
+        })
+        .map(|(k, _)| k)
+        .or_else(|| default_recipe(c))
+        .or_else(|| {
+            c.models
+                .iter()
+                .find(|(_, m)| is_direct(c, m))
+                .map(|(k, _)| k)
+        })
+}
+
+/// What a client's name means, in the order to try, and the name it was redirected from
+/// (unknown names, `auto`, none). A known name is the one model; otherwise the default first,
+/// then ComfyUI's default recipe and the direct models (each once, in config order).
+pub fn choose(
+    c: &ControlConfig,
+    name: Option<&str>,
+) -> Result<(Vec<Pick>, Option<String>), String> {
+    let asked = name.map(str::trim).filter(|s| !s.is_empty());
+    if let Some((id, m)) = asked.and_then(|n| model_named(c, n)) {
+        if is_recipe(m) {
+            return Ok((vec![Pick::Comfy(plan(c, id)?)], None));
+        }
+        if let Some(d) = direct(c, id) {
+            return Ok((vec![Pick::Direct(d)], None));
+        }
+        return Err(format!(
+            "{id} is not an image recipe (it has no needs) or a model an image engine serves"
+        ));
+    }
+    let first = default_model(c).ok_or("no image recipe is configured")?;
+    let mut ids: Vec<&String> = vec![first];
+    ids.extend(default_recipe(c));
+    ids.extend(
+        c.models
+            .iter()
+            .filter(|(_, m)| is_direct(c, m))
+            .map(|(k, _)| k),
+    );
+    let mut picks: Vec<Pick> = Vec::new();
+    let mut first_err = None;
+    for id in ids {
+        if picks.iter().any(|p| p.model() == id.as_str()) {
+            continue;
+        }
+        if let Some(d) = direct(c, id) {
+            picks.push(Pick::Direct(d));
+            continue;
+        }
+        match plan(c, id) {
+            Ok(p) => picks.push(Pick::Comfy(p)),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    if picks.is_empty() {
+        return Err(first_err.unwrap_or_else(|| "no image recipe is configured".into()));
+    }
+    Ok((picks, Some(asked.unwrap_or("(default)").to_string())))
 }
 
 /// The default recipe: `recipe.default = true`, else `qwen-image`, else the first recipe.
@@ -301,6 +428,26 @@ pub fn targets(
     .collect()
 }
 
+/// The OpenAI-compatible image engines that serve the direct model `d`.
+pub fn direct_targets(
+    c: &ControlConfig,
+    d: &Direct,
+    pin: Option<&str>,
+    bridge_priority: &dyn Fn(&str) -> Option<i32>,
+) -> Vec<Target> {
+    let server = pin.map(|s| pin_server(c, s));
+    place::candidates(
+        c,
+        &Want {
+            kinds: &[ModelKind::Image],
+            apis: &[MediaApi::OpenaiImages],
+            model: Some(&d.model),
+            server: server.as_deref(),
+        },
+        bridge_priority,
+    )
+}
+
 fn claimed() -> &'static Mutex<HashSet<String>> {
     static C: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     C.get_or_init(Default::default)
@@ -317,6 +464,197 @@ impl Drop for Claim {
 fn turn() -> &'static tokio::sync::Mutex<()> {
     static T: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     T.get_or_init(Default::default)
+}
+
+/// The direct engines' own arrival order (a request waiting for a busy Jeveration does not
+/// hold up ComfyUI's).
+fn direct_turn() -> &'static tokio::sync::Mutex<()> {
+    static T: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Wait (in arrival order) for a direct engine not yet tried and not rendering for this
+/// router; claim it. The warm ones first, a preferred one (`x-abhoth-prefer`) before those.
+async fn acquire_direct(
+    ts: &[Target],
+    tried: &[String],
+    deadline: Instant,
+) -> Result<(Target, Claim), String> {
+    let _turn = direct_turn().lock().await;
+    loop {
+        let left: Vec<&Target> = ts.iter().filter(|t| !tried.contains(&t.key())).collect();
+        if left.is_empty() {
+            return Err("no image engine left to try".into());
+        }
+        let warm: Vec<&Target> = left
+            .iter()
+            .copied()
+            .filter(|t| !place::is_cooled(t))
+            .collect();
+        let mut pool = if warm.is_empty() { left } else { warm };
+        pool.sort_by_key(|t| !super::prefer::is_preferred(t));
+        for t in pool {
+            let k = t.slot();
+            let mut g = claimed().lock().unwrap();
+            if !g.contains(&k) {
+                g.insert(k.clone());
+                return Ok((t.clone(), Claim(k)));
+            }
+        }
+        if Instant::now() > deadline {
+            return Err("timed out waiting for a free image engine".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The engine key an `openai-images` engine wants (`key = "secret:…"`), as a Bearer header.
+fn engine_auth(c: &ControlConfig, engine: &str) -> Option<HeaderValue> {
+    let r = c.engines.get(engine)?.key.as_deref()?;
+    let k = crate::control_api::resolve_secret(c, r)?;
+    let k = String::from_utf8(k).ok()?;
+    let k = k.trim();
+    if k.is_empty() {
+        return None;
+    }
+    let mut v = HeaderValue::from_str(&format!("Bearer {k}")).ok()?;
+    v.set_sensitive(true);
+    Some(v)
+}
+
+/// The engine's answer as the router gives it: its `data` (b64_json images, `n` of them when
+/// asked), with the router's model name and the server, like a ComfyUI render's.
+pub fn direct_answer(model: &str, server: &str, body: &[u8]) -> Result<Value, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|e| format!("not JSON: {e}"))?;
+    let data = v
+        .get("data")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or("no images in the answer")?;
+    let mut out = json!({"created": v.get("created").cloned()
+                             .unwrap_or_else(|| json!(chrono::Utc::now().timestamp())),
+                         "backend": server, "model": model, "data": data});
+    for k in ["size", "note"] {
+        if let Some(x) = v.get(k) {
+            out[k] = x.clone();
+        }
+    }
+    Ok(out)
+}
+
+/// One request on a direct model: to each of its engines in turn until one renders it.
+/// `Err` is (status, why, the failed attempts) when none did.
+async fn run_direct(
+    cx: &super::Cx<'_>,
+    d: &Direct,
+    ts: &[Target],
+    path: &str,
+    content_type: &str,
+    raw: &Bytes,
+    deadline: Instant,
+) -> Result<Tried, (u16, String, Vec<String>)> {
+    let mut tried: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut all_job = true;
+    loop {
+        let (t, claim) = match acquire_direct(ts, &tried, deadline).await {
+            Ok(x) => x,
+            Err(e) => {
+                let status = if !failed.is_empty() && all_job {
+                    500
+                } else {
+                    503
+                };
+                let msg = if failed.is_empty() {
+                    format!("{}: {e}", d.model)
+                } else {
+                    format!("{} failed ({})", d.model, failed.join("; "))
+                };
+                return Err((status, msg, failed));
+            }
+        };
+        let mut h = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(content_type) {
+            h.insert("content-type", v);
+        }
+        if let Some(v) = engine_auth(cx.c, &t.engine) {
+            h.insert("authorization", v);
+        }
+        let p = Prepared {
+            method: "POST".into(),
+            path_q: path.to_string(),
+            headers: h,
+            body: raw.clone(),
+        };
+        let started = Instant::now();
+        let out = match send::send(cx.http, cx.hub, cx.c, &t, p, Patience(DIRECT_TIMEOUT)).await {
+            send::Sent::Retry(why, _) => Err(Fail::Down(why)),
+            send::Sent::Answer(r) => {
+                let status = r.status().as_u16();
+                match tokio::time::timeout(
+                    DIRECT_TIMEOUT,
+                    axum::body::to_bytes(r.into_body(), 256 << 20),
+                )
+                .await
+                {
+                    Err(_) => Err(Fail::Down(format!("{}: the answer stalled", t.key()))),
+                    Ok(Err(e)) => Err(Fail::Down(format!("{}: {e}", t.key()))),
+                    // the engine refused the router (its key, or no such route): another one
+                    Ok(Ok(b)) if matches!(status, 401 | 403 | 404) => Err(Fail::Down(format!(
+                        "answered {status}: {}",
+                        send::reason_in(&b).unwrap_or_default()
+                    ))),
+                    // the client's mistake (an unreadable image, n too large): theirs to see
+                    Ok(Ok(b)) if (400..500).contains(&status) => {
+                        let mut r = crate::proxy::json_response(
+                            status,
+                            &serde_json::from_slice::<Value>(&b).unwrap_or_else(|_| {
+                                json!({"error": {"message": String::from_utf8_lossy(&b),
+                                                 "type": "media_error"}})
+                            }),
+                        );
+                        send::mark(&mut r, &t);
+                        return Ok(Tried {
+                            response: r,
+                            target: Some(t),
+                            failed,
+                        });
+                    }
+                    Ok(Ok(b)) if status != 200 => Err(Fail::Job(format!(
+                        "answered {status}: {}",
+                        send::reason_in(&b).unwrap_or_default()
+                    ))),
+                    Ok(Ok(b)) => direct_answer(&d.model, &t.server, &b).map_err(Fail::Job),
+                }
+            }
+        };
+        drop(claim);
+        match out {
+            Ok(v) => {
+                tracing::info!(
+                    "media: images: {} on {} in {:.1} s",
+                    d.model,
+                    t.key(),
+                    started.elapsed().as_secs_f64()
+                );
+                let mut r = crate::proxy::json_response(200, &v);
+                send::mark(&mut r, &t);
+                return Ok(Tried {
+                    response: r,
+                    target: Some(t),
+                    failed,
+                });
+            }
+            Err(Fail::Down(e)) => {
+                place::cool(&t);
+                all_job = false;
+                failed.push(format!("{}: down: {e}", t.key()));
+            }
+            Err(Fail::Job(e)) => failed.push(format!("{}: job failed: {e}", t.key())),
+        }
+        tracing::info!("media: images: {}; trying another", failed.last().unwrap());
+        tried.push(t.key());
+    }
 }
 
 /// `(running, pending)` from ComfyUI's `/queue`.
@@ -768,12 +1106,15 @@ pub fn parse_edit(content_type: &str, raw: &Bytes) -> Result<Ask, String> {
     Ok(a)
 }
 
-/// Does this router render `/v1/images` itself (a recipe and a ComfyUI to run it)?
+/// Does this router render `/v1/images` itself: a recipe and a ComfyUI to run it, or a direct
+/// model (one an OpenAI-compatible image engine serves)? Else `/v1/images` goes to the old
+/// image API shim as it is.
 pub fn handles(c: &ControlConfig) -> bool {
-    default_recipe(c).is_some_and(|id| plan(c, id).is_ok())
+    let comfy = default_recipe(c).is_some_and(|id| plan(c, id).is_ok())
         && c.engines
             .keys()
-            .any(|e| place::api_of(c, e) == Some(MediaApi::Comfyui))
+            .any(|e| place::api_of(c, e) == Some(MediaApi::Comfyui));
+    comfy || c.models.values().any(|m| is_direct(c, m))
 }
 
 pub async fn run(cx: &super::Cx<'_>, path: &str, content_type: &str, raw: &Bytes) -> Tried {
@@ -801,7 +1142,7 @@ pub async fn run(cx: &super::Cx<'_>, path: &str, content_type: &str, raw: &Bytes
         }
         n => n,
     };
-    let (p, redirected) = match resolve(cx.c, name.as_deref()) {
+    let (picks, redirected) = match choose(cx.c, name.as_deref()) {
         Ok(x) => x,
         Err(e) => return fail(400, &e),
     };
@@ -814,39 +1155,114 @@ pub async fn run(cx: &super::Cx<'_>, path: &str, content_type: &str, raw: &Bytes
                 ),
             );
         }
-        tracing::info!("media: images: model {r} -> {} (auto)", p.model);
+        tracing::info!("media: images: model {r} -> {} (auto)", picks[0].model());
         super::automodel::note(r);
     }
-    if edit && !p.edits {
-        return fail(400, &format!("{} does not do edits", p.model));
+    let first = picks[0].model().to_string();
+    let picks: Vec<Pick> = picks.into_iter().filter(|p| !edit || p.edits()).collect();
+    if picks.is_empty() {
+        return fail(400, &format!("{first} does not do edits"));
     }
     if let Some(pin) = &pin
         && !cx.c.servers.contains_key(&pin_server(cx.c, pin))
     {
         return fail(400, &format!("unknown server '{pin}'"));
     }
-    let ts = targets(cx.c, &p, pin.as_deref(), &cx.bridge_priority());
-    if ts.is_empty() {
-        return fail(
-            503,
-            &format!(
-                "no ComfyUI here has every file {} needs ({})",
-                p.model,
-                p.files.join(", ")
-            ),
-        );
+    let bp = cx.bridge_priority();
+    let mut stages: Vec<(Pick, Vec<Target>)> = picks
+        .into_iter()
+        .map(|p| {
+            let ts = match &p {
+                Pick::Comfy(plan) => targets(cx.c, plan, pin.as_deref(), &bp),
+                Pick::Direct(d) => direct_targets(cx.c, d, pin.as_deref(), &bp),
+            };
+            (p, ts)
+        })
+        .collect();
+    // a client that prefers an engine (x-abhoth-prefer) gets the model it serves first
+    if redirected.is_some() {
+        stages.sort_by_key(|(_, ts)| !ts.iter().any(super::prefer::is_preferred));
     }
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let mut failed: Vec<String> = Vec::new();
+    let mut last: Option<(u16, String)> = None;
+    let many = stages.len() > 1;
+    for (pick, ts) in &stages {
+        let out = if ts.is_empty() {
+            Err(match pick {
+                Pick::Comfy(p) => (
+                    503,
+                    format!(
+                        "no ComfyUI here has every file {} needs ({})",
+                        p.model,
+                        p.files.join(", ")
+                    ),
+                    vec![],
+                ),
+                Pick::Direct(d) => (
+                    503,
+                    format!("no image engine here serves {}", d.model),
+                    vec![],
+                ),
+            })
+        } else {
+            match pick {
+                Pick::Comfy(p) => run_comfy(cx, p, &a, ts, edit, deadline).await,
+                Pick::Direct(d) => run_direct(cx, d, ts, path, content_type, raw, deadline).await,
+            }
+        };
+        match out {
+            Ok(mut t) => {
+                failed.append(&mut t.failed);
+                t.failed = failed;
+                return t;
+            }
+            Err((status, msg, mut f)) => {
+                if many {
+                    tracing::info!(
+                        "media: images: {}: {msg}; trying the next model",
+                        pick.model()
+                    );
+                    if f.is_empty() {
+                        f.push(format!("{}: {msg}", pick.model()));
+                    }
+                }
+                failed.append(&mut f);
+                last = Some(match last {
+                    Some((s, m)) => (s.min(status), format!("{m}; {msg}")),
+                    None => (status, msg),
+                });
+            }
+        }
+    }
+    let (status, msg) = last.unwrap_or((503, "no image backend available".into()));
+    Tried {
+        response: super::error(status, &msg),
+        target: None,
+        failed,
+    }
+}
+
+/// One request on a ComfyUI recipe: wait for an idle ComfyUI with its files, render, and try
+/// each other one when it fails. `Err` is (status, why, the failed attempts) when none did.
+async fn run_comfy(
+    cx: &super::Cx<'_>,
+    p: &Plan,
+    a: &Ask,
+    ts: &[Target],
+    edit: bool,
+    deadline: Instant,
+) -> Result<Tried, (u16, String, Vec<String>)> {
     let size = if edit {
         (0, 0)
     } else {
         bucket(a.size.as_deref())
     };
-    let deadline = Instant::now() + WAIT_TIMEOUT;
     let mut tried: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut all_job = true;
     loop {
-        let (t, claim) = match acquire(cx, &ts, &tried, deadline).await {
+        let (t, claim) = match acquire(cx, ts, &tried, deadline).await {
             Ok(x) => x,
             Err(e) => {
                 let msg = if failed.is_empty() {
@@ -859,15 +1275,11 @@ pub async fn run(cx: &super::Cx<'_>, path: &str, content_type: &str, raw: &Bytes
                 } else {
                     503
                 };
-                return Tried {
-                    response: super::error(status, &msg),
-                    target: None,
-                    failed,
-                };
+                return Err((status, msg, failed));
             }
         };
         let started = Instant::now();
-        let out = render(cx, &t, &p, &a.prompt, size, &a.images).await;
+        let out = render(cx, &t, p, &a.prompt, size, &a.images).await;
         drop(claim);
         match out {
             Ok(png) => {
@@ -886,11 +1298,11 @@ pub async fn run(cx: &super::Cx<'_>, path: &str, content_type: &str, raw: &Bytes
                             "data": [{"b64_json": crate::control::ssh::b64_encode(&png)}]}),
                 );
                 send::mark(&mut r, &t);
-                return Tried {
+                return Ok(Tried {
                     response: r,
                     target: Some(t),
                     failed,
-                };
+                });
             }
             Err(Fail::Down(e)) => {
                 place::cool(&t);

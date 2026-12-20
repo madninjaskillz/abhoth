@@ -32,6 +32,8 @@ pub mod wyoming_listen;
 pub mod wyoming_speech;
 
 #[cfg(test)]
+mod images_direct_tests;
+#[cfg(test)]
 mod prefer_tests;
 #[cfg(test)]
 mod tests;
