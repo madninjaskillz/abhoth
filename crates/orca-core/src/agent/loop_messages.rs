@@ -64,3 +64,10 @@ pub fn retry_stop_message(count: u32, error: &str) -> String {
         "STOP: This tool call has failed {count} times with the same error. You MUST use a different approach. Original error: {error}"
     )
 }
+
+/// The repeated-outcome guard's nudge: different attempts keep failing the same way.
+pub fn repeated_outcome_nudge(count: usize, signature: &str) -> String {
+    format!(
+        "[Loop guard] The last {count} attempts failed with the same error: {signature}\nStop varying arguments around it: another variant of the same call will fail the same way. Step back and say what you know so far and what this error tells you, then either ask the user or try a fundamentally different approach."
+    )
+}

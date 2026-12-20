@@ -149,6 +149,8 @@ pub struct AgentSession {
     pub(super) recent_tool_errors: std::collections::HashMap<String, (String, u32, u64)>,
     /// Calls this turn for doom-loop detection: (name, args, mutation epoch).
     pub(super) recent_call_history: Vec<(String, String, u64)>,
+    /// Failure signatures since the last file change, for the repeated-outcome guard.
+    pub(super) outcome_tracker: super::outcome_guard::OutcomeTracker,
     /// Index into `lmStudio.models` of the model in use (failover moves it on).
     pub model_index: usize,
     /// The primary model chosen with `/model` after the client was made: C# sends
@@ -259,6 +261,7 @@ impl AgentSession {
             turn_history_start: 0,
             recent_tool_errors: Default::default(),
             recent_call_history: Vec::new(),
+            outcome_tracker: Default::default(),
             model_index: 0,
             primary_model_override: None,
             native_tools_support: Default::default(),

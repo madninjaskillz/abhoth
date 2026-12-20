@@ -710,8 +710,19 @@ pub struct AgentConfig {
     /// "native", "claude" or "codex".
     pub engine: String,
     pub max_iterations: i32,
+    /// `agent.mainLoopMaxIterations`: model requests a turn may make before its progress is
+    /// checked; a turn still measurably progressing gets 25 more (up to the hard cap), one that
+    /// isn't is asked for a handoff.
     pub main_loop_max_iterations: i32,
+    /// `agent.maxIterationsHardCap`: the most a turn's iteration budget is ever extended to.
     pub max_iterations_hard_cap: i32,
+    /// `agent.wallClockCheckMinutes`: minutes a turn may run before the same progress check
+    /// (0 = off). A turn with no measurable progress in its last 25 iterations then ends with a
+    /// handoff; a progressing one is checked again after as many minutes more. Catches turns
+    /// whose iterations are slow (minutes each), where the iteration budget takes hours. Not
+    /// written while it is the default.
+    #[serde(skip_serializing_if = "AgentConfig::is_default_wall_clock_check_minutes")]
+    pub wall_clock_check_minutes: i32,
     pub stuck_probe_threshold: i32,
     pub task_reminder_interval: i32,
     pub task_reminder_min_context_tokens: i32,
@@ -745,6 +756,12 @@ pub struct AgentConfig {
 impl AgentConfig {
     pub const DEFAULT_MAX_ITERATIONS: i32 = 40;
     pub const DEFAULT_TIMEOUT_SECONDS: i32 = 1200;
+    /// `agent.wallClockCheckMinutes` by default.
+    pub const DEFAULT_WALL_CLOCK_CHECK_MINUTES: i32 = 20;
+
+    fn is_default_wall_clock_check_minutes(n: &i32) -> bool {
+        *n == Self::DEFAULT_WALL_CLOCK_CHECK_MINUTES
+    }
     pub const LOCAL_PROVIDER: &'static str = "local";
 
     /// The provider for the agent at 0-based creation `position`: `None` = local.
@@ -766,6 +783,7 @@ impl Default for AgentConfig {
             max_iterations: Self::DEFAULT_MAX_ITERATIONS,
             main_loop_max_iterations: 50,
             max_iterations_hard_cap: 150,
+            wall_clock_check_minutes: Self::DEFAULT_WALL_CLOCK_CHECK_MINUTES,
             stuck_probe_threshold: 8,
             task_reminder_interval: 8,
             task_reminder_min_context_tokens: 16000,

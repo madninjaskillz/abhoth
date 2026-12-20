@@ -6,6 +6,7 @@ pub mod llm_tags;
 pub mod log_lines;
 pub mod long_task;
 pub mod loop_messages;
+pub mod outcome_guard;
 pub mod pair_vote;
 pub mod permissions;
 pub mod policies;

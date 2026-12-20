@@ -24,6 +24,7 @@ use orca_abstractions::{ToolResult, ToolRiskLevel};
 use super::log_lines::{self, dotnet_bool};
 use super::long_task::LongTaskMonitor;
 use super::loop_messages as msg;
+use super::outcome_guard::{self, OutcomeVerdict};
 use super::prompts::{self, MAX_SUMMARY_CONTINUATIONS, SUMMARY_CONTINUE_MESSAGE};
 use super::run_evidence;
 use super::session::{AgentError, AgentObserver, AgentSession, TurnEnd};
@@ -81,6 +82,11 @@ pub(super) struct LoopState {
     pub compaction_notice_shown: bool,
     /// The one budget extension granted because compactions ate the progress window.
     pub compaction_extension_used: bool,
+    /// When the next wall-clock progress check is due (turn time); None = after
+    /// `agent.wallClockCheckMinutes`.
+    pub wall_clock_next_check: Option<Duration>,
+    /// The wall-clock check ended the turn (the handoff names the time, not the iterations).
+    pub wall_clock_stopped: bool,
 }
 
 impl LoopState {
@@ -104,6 +110,10 @@ pub(super) const MANY_COMPACTIONS_PER_TURN: usize = 3;
 /// Compactions inside the no-progress window that buy the turn one more extension (and are
 /// named in the reason when the budget runs out anyway).
 pub(super) const COMPACTIONS_EXCUSING_NO_PROGRESS: usize = 2;
+
+/// Iterations a turn must have run before the wall-clock check judges it: a few slow steps
+/// (a long build, a big download) are too little evidence to end a turn on.
+pub(super) const WALL_CLOCK_MIN_ITERATIONS: i32 = 10;
 
 /// What to do after a failed request.
 enum Recovery {
@@ -172,11 +182,18 @@ impl AgentSession {
 
         let mut iteration: i32 = 0;
         let mut budget_exhausted = false;
+        let turn_started = std::time::Instant::now();
         loop {
             // Soft limit reached: keep going only while the turn shows measurable progress.
             if iteration >= s.iteration_budget
                 && !self.try_extend_budget(&mut s, iteration, observer)
             {
+                budget_exhausted = true;
+                break;
+            }
+            // The same check on the clock: slow iterations must not stretch a stuck turn
+            // over hours before the iteration budget runs out.
+            if !self.check_wall_clock(&mut s, iteration, turn_started.elapsed(), observer) {
                 budget_exhausted = true;
                 break;
             }
@@ -560,7 +577,7 @@ impl AgentSession {
                 }
             }
 
-            if self.check_retry_loop(observer) {
+            if self.check_retry_loop(observer) || self.check_repeated_outcome(observer) {
                 break;
             }
             iteration += 1;
@@ -579,6 +596,7 @@ impl AgentSession {
         self.final_prose = None;
         self.recent_tool_errors.clear();
         self.recent_call_history.clear();
+        self.outcome_tracker.clear();
     }
 
     /// `SnapshotTaskBrief`: the latest user message, at most 500 characters.
@@ -795,6 +813,7 @@ impl AgentSession {
         s.reset_for_model_switch();
         self.recent_tool_errors.clear();
         self.recent_call_history.clear();
+        self.outcome_tracker.clear();
         self.native_tools = self.resolve_native_tools();
         self.sync_system_prompt_tool_mode();
         tokio::time::sleep(self.failover_delay).await;
@@ -1013,6 +1032,8 @@ impl AgentSession {
         });
         observer.on_tool_start(&call);
         let started = std::time::Instant::now();
+        let epoch_before = self.mutation_epoch;
+        let history_before = self.tool_call_history.len();
         let result = self.execute_tool_call(&call, observer).await;
         tracing::debug!(
             target: log_lines::EXECUTOR,
@@ -1024,14 +1045,99 @@ impl AgentSession {
         observer.on_tool_end(&call, &result);
         self.last_tool_images =
             crate::client::tool_images::tool_result_images(&result, &self.config);
-        self.apply_retry_detection(&call, &result)
+        let soft_error = self.soft_error(&call, &result);
+        let changed_files = self.mutation_epoch != epoch_before
+            || self
+                .tool_call_history
+                .get(history_before..)
+                .is_some_and(|added| added.iter().any(|r| r.changed_workspace));
+        self.record_outcome(&result, soft_error.is_some(), changed_files);
+        self.apply_retry_detection(&call, &result, soft_error.is_some())
+    }
+
+    /// A shell call that exited 0 but whose output plainly says it failed
+    /// ([`outcome_guard::soft_error`]): counted by the retry and repeated-outcome guards like
+    /// an error. The model's tool result is left as it is.
+    fn soft_error(&self, call: &ToolCall, result: &ToolResult) -> Option<String> {
+        if result.is_error {
+            return None;
+        }
+        let resolved = self
+            .registry
+            .resolve(&call.name)
+            .map(|t| t.name().to_string());
+        let name = resolved.as_deref().unwrap_or(&call.name);
+        let tool = if outcome_guard::is_shell_tool(name) {
+            name
+        } else {
+            &call.name
+        };
+        let command = outcome_guard::shell_command(&call.arguments);
+        let line = outcome_guard::soft_error(tool, command.as_deref(), &result.content)?;
+        tracing::debug!(
+            target: log_lines::EXECUTOR,
+            "Tool {} exited 0 but its output reads as a failure: {line}",
+            call.name
+        );
+        Some(line)
+    }
+
+    /// Feed one call's outcome to the repeated-outcome guard: a failure (hard or soft) by its
+    /// signature, a file change as progress.
+    fn record_outcome(&mut self, result: &ToolResult, soft_error: bool, changed_files: bool) {
+        let failure = (result.is_error || soft_error)
+            .then(|| outcome_guard::error_signature(&result.content))
+            .flatten();
+        self.outcome_tracker.record(failure, changed_files);
+    }
+
+    /// The repeated-outcome guard: different calls that keep failing the same way with no
+    /// file change between them. The first time a nudge rides on the last tool result (step
+    /// back, explain, ask or change approach); if the same failure comes back twice more, the
+    /// turn ends. Quiet while the identical-failure guard is already redirecting.
+    fn check_repeated_outcome(&mut self, observer: &mut dyn AgentObserver) -> bool {
+        if self.recent_tool_errors.values().any(|v| v.1 >= 3) {
+            return false;
+        }
+        match self.outcome_tracker.check() {
+            OutcomeVerdict::None => false,
+            OutcomeVerdict::Nudge { signature, count } => {
+                tracing::warn!(
+                    target: log_lines::DISPATCHER,
+                    "Repeated outcome: {count} calls failed with the same error ({signature}) \u{2014} injecting a redirect"
+                );
+                observer.on_notice(&format!(
+                    "Same failure {count} times with different arguments \u{2014} steering the model to step back. ({})",
+                    crate::live::truncate(&signature, 120)
+                ));
+                self.add_harness_note(&msg::repeated_outcome_nudge(count, &signature));
+                false
+            }
+            OutcomeVerdict::Stop { signature, count } => {
+                tracing::warn!(
+                    target: log_lines::DISPATCHER,
+                    "Force-breaking agent loop \u{2014} the same failure came back after the redirect ({count} times: {signature})"
+                );
+                observer.on_notice(&format!(
+                    "Same failure {count} times, still after the redirect \u{2014} stopping this turn. ({})",
+                    crate::live::truncate(&signature, 120)
+                ));
+                true
+            }
+        }
     }
 
     /// `ApplyRetryDetection`: count identical failures; the 2nd gets a warning, the 3rd and
     /// later are replaced by a STOP notice (verbatim-output tools keep their text).
-    fn apply_retry_detection(&mut self, call: &ToolCall, result: &ToolResult) -> String {
+    /// A soft error (exit 0, output says it failed) counts as a failure here.
+    fn apply_retry_detection(
+        &mut self,
+        call: &ToolCall,
+        result: &ToolResult,
+        soft_error: bool,
+    ) -> String {
         let key = format!("{}::{}", call.name, normalized_args(&call.arguments));
-        if !result.is_error {
+        if !result.is_error && !soft_error {
             self.recent_tool_errors.remove(&key);
             return result.content.clone();
         }
@@ -1371,9 +1477,16 @@ impl AgentSession {
         s: &LoopState,
         observer: &mut dyn AgentObserver,
     ) {
+        let limit = if s.wall_clock_stopped {
+            format!(
+                "Time check ({} min)",
+                self.config.agent.wall_clock_check_minutes
+            )
+        } else {
+            format!("Iteration limit ({})", s.iteration_budget)
+        };
         observer.on_notice(&format!(
-            "Iteration limit ({}) reached{}. Requesting a progress summary.",
-            s.iteration_budget,
+            "{limit} reached{}. Requesting a progress summary.",
             s.exhaust_reason
                 .as_deref()
                 .map(|r| format!(" \u{2014} {r}"))
@@ -1713,6 +1826,69 @@ impl AgentSession {
             .get(first)
             .copied()
             .unwrap_or(self.tool_call_history.len())
+    }
+
+    /// The wall-clock budget (`agent.wallClockCheckMinutes`): once the turn has run that long
+    /// (and at least [`WALL_CLOCK_MIN_ITERATIONS`] iterations), the progress check
+    /// [`Self::try_extend_budget`] makes. Progress (or the one compaction excuse) schedules
+    /// the next check as many minutes later; none ends the turn with a handoff. False = stop.
+    /// `elapsed` is the turn's running time (passed in, so tests need no clock).
+    pub(super) fn check_wall_clock(
+        &mut self,
+        s: &mut LoopState,
+        iteration: i32,
+        elapsed: Duration,
+        observer: &mut dyn AgentObserver,
+    ) -> bool {
+        let minutes = self.config.agent.wall_clock_check_minutes;
+        if minutes <= 0 || iteration < WALL_CLOCK_MIN_ITERATIONS {
+            return true;
+        }
+        let step = Duration::from_secs(minutes as u64 * 60);
+        if elapsed < s.wall_clock_next_check.unwrap_or(step) {
+            return true;
+        }
+        let ran = elapsed.as_secs() / 60;
+        let start = self.progress_window_start(s, iteration);
+        let verdict = self
+            .long_task_monitor()
+            .assess_progress(&self.tool_call_history, start);
+        if verdict.progress {
+            s.wall_clock_next_check = Some(elapsed + step);
+            tracing::info!(
+                target: log_lines::LOOP,
+                "Time check after {ran} min: still progressing ({}) \u{2014} next check in {minutes} min",
+                verdict.reason
+            );
+            return true;
+        }
+        let window_first = iteration - LongTaskMonitor::EXTENSION_ITERATIONS as i32;
+        let compactions_in_window = s
+            .compaction_iterations
+            .iter()
+            .filter(|i| **i >= window_first)
+            .count();
+        if compactions_in_window >= COMPACTIONS_EXCUSING_NO_PROGRESS && !s.compaction_extension_used
+        {
+            s.compaction_extension_used = true;
+            s.wall_clock_next_check = Some(elapsed + step);
+            observer.on_notice(&format!(
+                "Turn has run {ran} min with no measurable progress, but the context was compacted {compactions_in_window} times in that window \u{2014} checking again in {minutes} min."
+            ));
+            return true;
+        }
+        let window = iteration.min(LongTaskMonitor::EXTENSION_ITERATIONS as i32);
+        tracing::info!(
+            target: log_lines::LOOP,
+            "Time check after {ran} min without progress: {}",
+            verdict.reason
+        );
+        s.wall_clock_stopped = true;
+        s.exhaust_reason = Some(format!(
+            "{ran} minutes with no measurable progress in the last {window} iterations ({})",
+            verdict.reason
+        ));
+        false
     }
 
     /// `TryExtendBudget`: more iterations (up to `agent.maxIterationsHardCap`) while the last
@@ -2088,5 +2264,171 @@ mod compaction_turn_tests {
         st.compaction_iterations = vec![40];
         assert!(!s.try_extend_budget(&mut st, 50, &mut Notices::default()));
         assert!(!st.exhaust_reason.unwrap().contains("compacted"));
+    }
+
+    // ── wall-clock budget ──
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    fn bash_record(
+        command: &str,
+        result: &str,
+        changed_workspace: bool,
+    ) -> super::super::session::ToolCallRecord {
+        super::super::session::ToolCallRecord {
+            name: "bash".into(),
+            arguments: Some(serde_json::json!({ "command": command }).to_string()),
+            result: Some(result.into()),
+            changed_workspace,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn wall_clock_ends_a_turn_with_no_progress_after_the_configured_minutes() {
+        let mut s = session();
+        assert_eq!(s.config.agent.wall_clock_check_minutes, 20);
+        let mut st = idle_state(50);
+        let mut notices = Notices::default();
+        // Before the time: nothing happens, however idle.
+        assert!(s.check_wall_clock(&mut st, 12, 19 * MIN, &mut notices));
+        assert!(st.exhaust_reason.is_none());
+        // Past it with nothing to show: the turn ends with a handoff reason.
+        assert!(!s.check_wall_clock(&mut st, 12, 21 * MIN, &mut notices));
+        assert!(st.wall_clock_stopped);
+        assert_eq!(
+            st.exhaust_reason.as_deref(),
+            Some(
+                "21 minutes with no measurable progress in the last 12 iterations (no file changes and no test improvement)"
+            )
+        );
+    }
+
+    #[test]
+    fn wall_clock_leaves_a_productive_turn_alone_and_checks_again_later() {
+        let mut s = session();
+        s.tool_call_history
+            .push(bash_record("sed -i 's/a/b/' x.c", "", true));
+        let mut st = idle_state(50);
+        let mut notices = Notices::default();
+        assert!(s.check_wall_clock(&mut st, 15, 25 * MIN, &mut notices));
+        assert_eq!(st.wall_clock_next_check, Some(45 * MIN));
+        assert!(!st.wall_clock_stopped);
+        // Not checked again before then.
+        assert!(s.check_wall_clock(&mut st, 30, 44 * MIN, &mut notices));
+        // Then: the window has moved past the edit (iterations 15..40 ran no tool calls).
+        st.history_marks = vec![0; 15];
+        st.history_marks.extend(vec![1; 35]);
+        assert!(!s.check_wall_clock(&mut st, 40, 46 * MIN, &mut notices));
+    }
+
+    #[test]
+    fn wall_clock_waits_for_enough_iterations_and_can_be_turned_off() {
+        let mut s = session();
+        let mut st = idle_state(50);
+        let mut notices = Notices::default();
+        // Three slow steps in an hour are too little to judge.
+        assert!(s.check_wall_clock(
+            &mut st,
+            WALL_CLOCK_MIN_ITERATIONS - 1,
+            60 * MIN,
+            &mut notices
+        ));
+        assert!(!s.check_wall_clock(&mut st, WALL_CLOCK_MIN_ITERATIONS, 60 * MIN, &mut notices));
+
+        s.config.agent.wall_clock_check_minutes = 0;
+        let mut st = idle_state(50);
+        assert!(s.check_wall_clock(&mut st, 45, 600 * MIN, &mut notices));
+        assert!(st.exhaust_reason.is_none());
+    }
+
+    #[test]
+    fn wall_clock_grants_the_compaction_excuse_once() {
+        let mut s = session();
+        let mut st = idle_state(50);
+        st.compaction_iterations = vec![14, 18];
+        let mut notices = Notices::default();
+        assert!(s.check_wall_clock(&mut st, 20, 21 * MIN, &mut notices));
+        assert!(
+            notices.0[0].contains("compacted 2 times"),
+            "{:?}",
+            notices.0
+        );
+        assert_eq!(st.wall_clock_next_check, Some(41 * MIN));
+        assert!(!s.check_wall_clock(&mut st, 30, 42 * MIN, &mut notices));
+    }
+
+    // ── soft errors and repeated outcomes in the loop ──
+
+    fn call(command: &str) -> ToolCall {
+        ToolCall {
+            id: "c".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+        }
+    }
+
+    #[test]
+    fn a_soft_error_counts_for_the_retry_guard_but_the_result_is_unchanged() {
+        let mut s = session();
+        let c = call("curl -s http://console/api/upload | head -5");
+        let r = ToolResult::success("{\"error\":\"No compatible PC64 runtime\"}");
+        let soft = s.soft_error(&c, &r);
+        assert!(soft.is_some());
+        let first = s.apply_retry_detection(&c, &r, soft.is_some());
+        assert_eq!(first, r.content);
+        let second = s.apply_retry_detection(&c, &r, true);
+        assert!(second.ends_with(msg::RETRY_WARNING_SUFFIX));
+        // A plain success clears it, as before.
+        let ok = ToolResult::success("uploaded");
+        assert!(s.soft_error(&c, &ok).is_none());
+        assert_eq!(s.apply_retry_detection(&c, &ok, false), "uploaded");
+        assert!(s.recent_tool_errors.is_empty());
+    }
+
+    #[test]
+    fn varied_calls_failing_the_same_way_are_nudged_then_stopped() {
+        let mut s = session();
+        s.messages
+            .push(ChatMessage::tool_result("c".to_string(), "x"));
+        let mut notices = Notices::default();
+        let mut nudged = false;
+        for i in 0..6 {
+            let c = call(&format!(
+                "curl -si http://console/api/upload?probe={i} | head -5"
+            ));
+            let r = ToolResult::success(format!(
+                "HTTP/1.1 400 Bad Request\n{{\"error\":\"No compatible PC64 runtime for probe{i}.tar.zst\"}}"
+            ));
+            let soft = s.soft_error(&c, &r).is_some();
+            s.record_outcome(&r, soft, false);
+            s.apply_retry_detection(&c, &r, soft);
+            let stop = s.check_repeated_outcome(&mut notices);
+            if i == 3 {
+                nudged = true;
+                let last = s.messages.last().unwrap().content.clone().unwrap();
+                assert!(
+                    last.contains("[Loop guard] The last 4 attempts failed with the same error"),
+                    "{last}"
+                );
+            }
+            assert_eq!(stop, i == 5, "call {i}: {:?}", notices.0);
+        }
+        assert!(nudged);
+        assert!(notices.0.last().unwrap().contains("stopping this turn"));
+    }
+
+    #[test]
+    fn file_changes_between_the_same_failures_keep_the_guard_quiet() {
+        let mut s = session();
+        let mut notices = Notices::default();
+        let fail = ToolResult::error("error: build failed: undefined symbol foo");
+        for _ in 0..8 {
+            s.record_outcome(&fail, false, false);
+            // The model fixed something in between: real progress.
+            s.record_outcome(&ToolResult::success("edited"), false, true);
+            assert!(!s.check_repeated_outcome(&mut notices));
+        }
+        assert!(notices.0.is_empty(), "{:?}", notices.0);
     }
 }
