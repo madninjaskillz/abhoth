@@ -75,7 +75,6 @@ fn an_endpoint_is_cleaned_and_gets_the_kinds_default_api() {
     let mut e = ep("LLM", " http://127.0.0.1:1234/v1/ ");
     e.models = vec![" a ".into(), "".into(), "a".into(), "b".into()];
     e.timeout_seconds = Some(0);
-    e.uncensored_model = Some("  ".into());
     let e = check("lm-studio", &e, &BTreeSet::new()).unwrap();
     assert_eq!(e.kind, "llm");
     assert_eq!(e.api, "openai");
@@ -84,7 +83,17 @@ fn an_endpoint_is_cleaned_and_gets_the_kinds_default_api() {
     assert_eq!(e.url, "http://127.0.0.1:1234/v1");
     assert_eq!(e.models, vec!["a", "b"]);
     assert_eq!(e.timeout_seconds, None);
-    assert_eq!(e.uncensored_model, None);
+}
+
+#[test]
+fn a_retired_uncensored_model_key_still_loads_and_is_dropped() {
+    let eps: Endpoints = serde_json::from_str(
+        r#"{"endpoints": {"img": {"kind": "image", "url": "http://h:1/v1",
+            "models": ["qwen-image"], "uncensoredModel": "qwen-image-uncensored"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(eps.endpoints["img"].models, ["qwen-image"]);
+    assert!(!serde_json::to_string(&eps).unwrap().contains("uncensored"));
 }
 
 #[test]
@@ -558,8 +567,7 @@ fn old_config() -> Value {
             "gpu box": {"type": "ollama", "baseUrl": "http://gpu-host.lan:11434", "models": []},
             "empty": {"type": "openai-compat", "baseUrl": ""}
         },
-        "imageGen": {"enabled": true, "baseUrl": "http://image-host.lan:7860/v1", "apiKey": "none", "model": "image-model", "timeoutSeconds": 300},
-        "agent": {"uncensored": {"imageModel": "image-model-uncensored"}}
+        "imageGen": {"enabled": true, "baseUrl": "http://image-host.lan:7860/v1", "apiKey": "none", "model": "image-model", "timeoutSeconds": 300}
     })
 }
 
@@ -611,10 +619,6 @@ fn old_settings_become_endpoints_once_and_keys_go_to_secrets() {
         ("image", "openai-images", Some(300))
     );
     assert_eq!(img.models, ["image-model"]);
-    assert_eq!(
-        img.uncensored_model.as_deref(),
-        Some("image-model-uncensored")
-    );
     assert_eq!(img.key, None, "\"none\" is no key");
     assert_eq!(tools.exposed.get("image-server"), Some(&true));
     assert_eq!(

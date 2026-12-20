@@ -2,53 +2,16 @@
 //! (`/images/generations`, `/images/edits`), saving the returned `b64_json` image.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use orca_abstractions::{Tool, ToolContext, ToolRenderHints, ToolResult, ToolRiskLevel};
-use orca_core::config::{AgentUncensoredConfig, ImageGenerationConfig, LmStudioConfig};
+use orca_core::config::{ImageGenerationConfig, LmStudioConfig};
 use orca_core::media_route;
 use orca_tools_common::required_str;
 use serde_json::{Value, json};
 
 const DISABLED: &str = "Image generation is disabled. Expose an image engine as a tool in Settings \u{2192} Local Engines (or turn on imageGen.enabled in /config).";
-
-/// The `/uncensored` switch, shared with the host so a flip applies to the next call.
-pub type SharedUncensored = Arc<Mutex<AgentUncensoredConfig>>;
-
-/// `AgentUncensoredConfig.ActiveImageModel`: the image model while the switch is on.
-pub fn active_image_model(u: &AgentUncensoredConfig) -> Option<String> {
-    if !u.is_on() {
-        return None;
-    }
-    u.image_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-        .map(str::to_string)
-}
-
-/// `AgentUncensoredConfig.ResolveImageModel`: the model an image request is sent with.
-/// Without an uncensored model: the argument, else the configured one. With one: it replaces
-/// the default, and an argument that only names the configured default; any other model
-/// asked for is kept.
-pub fn resolve_image_model(
-    requested: Option<&str>,
-    configured: Option<&str>,
-    uncensored_model: Option<&str>,
-) -> Option<String> {
-    let Some(unc) = uncensored_model else {
-        return requested.or(configured).map(str::to_string);
-    };
-    let Some(req) = requested.filter(|r| !r.trim().is_empty()) else {
-        return Some(unc.to_string());
-    };
-    match configured {
-        Some(c) if req.trim().eq_ignore_ascii_case(c.trim()) => Some(unc.to_string()),
-        _ => Some(req.to_string()),
-    }
-}
 
 /// The router's answer when no engine for the requested image model is up.
 fn no_backend(err: &str) -> bool {
@@ -266,9 +229,6 @@ pub struct Resolved {
     pub config: ImageGenerationConfig,
     /// A Local Engine's id (said in the answer when no router names who served it).
     pub local: Option<String>,
-    /// The engine's model while /uncensored is on (Local Engines), replacing
-    /// `agent.uncensored.imageModel`.
-    pub uncensored_model: Option<String>,
     /// The local Sothoth's `x-abhoth-prefer` (else the user's own router hint is sent).
     pub prefer: Option<String>,
 }
@@ -292,7 +252,6 @@ pub fn resolve(
     let legacy = || Resolved {
         config: config.clone(),
         local: None,
-        uncensored_model: None,
         prefer: None,
     };
     let Some(lm) = lm else {
@@ -311,10 +270,10 @@ pub fn resolve(
         let Some(l) = media_route::local().filter(|l| l.available(kind)) else {
             return Ok(legacy());
         };
-        // the default engine's model and /uncensored model, as calling it directly would
-        let (model, uncensored_model) = match l.resolve(kind, None) {
-            Ok(x) => (x.model, x.uncensored_model),
-            Err(_) => (config.model.clone(), None),
+        // the default engine's model, as calling it directly would
+        let model = match l.resolve(kind, None) {
+            Ok(x) => x.model,
+            Err(_) => config.model.clone(),
         };
         return Ok(Resolved {
             config: ImageGenerationConfig {
@@ -325,7 +284,6 @@ pub fn resolve(
                 ..config.clone()
             },
             local: None,
-            uncensored_model,
             prefer: media_route::prefer_for(kind),
         });
     }
@@ -341,7 +299,6 @@ pub fn resolve(
                 ..config.clone()
             },
             local: None,
-            uncensored_model: None,
             prefer: None,
         });
     }
@@ -367,7 +324,6 @@ pub fn resolve(
                     output_directory: config.output_directory.clone(),
                 },
                 local: Some(e.id),
-                uncensored_model: e.uncensored_model,
                 prefer: None,
             })
         }
@@ -382,20 +338,14 @@ pub fn resolve(
 
 pub struct GenerateImageTool {
     pub config: ImageGenerationConfig,
-    /// The `/uncensored` switch (`None`: a tool built without the app's config).
-    pub uncensored: Option<SharedUncensored>,
     /// The connection: router mode sends to the router, else the Local Engines image engine
     /// (`None`: `imageGen` as it is).
     pub lm: Option<LmStudioConfig>,
 }
 
 impl GenerateImageTool {
-    pub fn new(config: ImageGenerationConfig, uncensored: Option<SharedUncensored>) -> Self {
-        Self {
-            config,
-            uncensored,
-            lm: None,
-        }
+    pub fn new(config: ImageGenerationConfig) -> Self {
+        Self { config, lm: None }
     }
 
     pub fn with_connection(mut self, lm: &LmStudioConfig) -> Self {
@@ -403,22 +353,9 @@ impl GenerateImageTool {
         self
     }
 
-    fn uncensored_on(&self) -> bool {
-        self.uncensored
-            .as_ref()
-            .is_some_and(|u| u.lock().unwrap().is_on())
-    }
-
-    fn uncensored_model(&self) -> Option<String> {
-        self.uncensored
-            .as_ref()
-            .and_then(|u| active_image_model(&u.lock().unwrap()))
-    }
-
-    /// The model a call without a `model` argument uses right now.
+    /// The model a call without a `model` argument uses.
     pub fn effective_default_model(&self) -> Option<String> {
-        self.uncensored_model()
-            .or_else(|| self.config.model.clone())
+        self.config.model.clone()
     }
 }
 
@@ -434,7 +371,6 @@ impl Tool for GenerateImageTool {
         ToolRiskLevel::Moderate
     }
     fn parameter_schema(&self) -> Value {
-        // Read per request, so the schema names the model in use after a /uncensored flip.
         let model_desc = match self.effective_default_model() {
             Some(m) => format!(
                 "Model to use for generation. Configured default: {m}. Omit to use this default."
@@ -476,18 +412,10 @@ impl Tool for GenerateImageTool {
         };
         let size = opt_str(args, "size");
         let save_path = opt_str(args, "save_path");
-        // /uncensored on: its image model is the default, and replaces an argument that only
-        // names imageGen.model.
-        // the engine's own /uncensored model (Local Engines) beats agent.uncensored.imageModel
-        let uncensored_model = match &r.uncensored_model {
-            Some(m) if self.uncensored_on() => Some(m.clone()),
-            _ => self.uncensored_model(),
-        };
-        let model = resolve_image_model(
-            opt_str(args, "model"),
-            config.model.as_deref(),
-            uncensored_model.as_deref(),
-        );
+        // the model asked for, else the configured one
+        let model = opt_str(args, "model")
+            .or(config.model.as_deref())
+            .map(str::to_string);
 
         let url = format!(
             "{}/images/generations",
@@ -504,7 +432,6 @@ impl Tool for GenerateImageTool {
                 .body(generation_body(prompt, size, model));
             send_and_decode(config, request, "generation", r.prefer.as_deref())
         };
-        let mut model = model;
         let decoded = match send(model.as_deref()).await {
             // A default model (not one the call asked for) whose engine is down: let the
             // router pick any image engine that is up.
@@ -513,7 +440,6 @@ impl Tool for GenerateImageTool {
                     && no_backend(&e)
                     && !names_own_model(opt_str(args, "model"), config.model.as_deref()) =>
             {
-                model = None;
                 send(None).await
             }
             other => other,
@@ -536,11 +462,6 @@ impl Tool for GenerateImageTool {
         let mut text = format!("Image saved: {output}\nPrompt: {prompt}");
         if let Some(size) = size {
             text.push_str(&format!("\nSize: {size}"));
-        }
-        if uncensored_model.is_some()
-            && let Some(m) = &model
-        {
-            text.push_str(&format!("\nModel: {m}"));
         }
         if let Some(line) = served_or_local(served, &r) {
             text.push_str(&format!("\n{line}"));

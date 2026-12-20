@@ -743,7 +743,6 @@ pub struct AgentConfig {
     pub iteration_extensions: i32,
     pub timeout_seconds: i32,
     pub reasoning: AgentReasoningConfig,
-    pub uncensored: AgentUncensoredConfig,
     pub max_spawn_depth: i32,
     pub tool_timeout_seconds: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -804,7 +803,6 @@ impl Default for AgentConfig {
             iteration_extensions: 2,
             timeout_seconds: Self::DEFAULT_TIMEOUT_SECONDS,
             reasoning: AgentReasoningConfig::default(),
-            uncensored: AgentUncensoredConfig::default(),
             max_spawn_depth: 3,
             tool_timeout_seconds: 120,
             provider_schedule: None,
@@ -891,129 +889,6 @@ impl Default for ThinkingConfig {
             default_visible: false,
         }
     }
-}
-
-/// The `/uncensored` switch (`AgentUncensoredConfig`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct AgentUncensoredConfig {
-    pub enabled: bool,
-    pub body_field: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub body_value: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub providers: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub server_kinds: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub image_model: Option<String>,
-    /// Runtime-only: what /uncensored set for this session.
-    #[serde(skip)]
-    pub session: Option<bool>,
-}
-
-impl Default for AgentUncensoredConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            body_field: "experimental_speed_projection".into(),
-            body_value: None,
-            providers: None,
-            server_kinds: Some(vec!["strata".into()]),
-            image_model: Some("qwen-image-uncensored".into()),
-            session: None,
-        }
-    }
-}
-
-impl AgentUncensoredConfig {
-    /// Whether requests carry the field right now.
-    pub fn is_on(&self) -> bool {
-        self.session.unwrap_or(self.enabled)
-    }
-
-    /// The field to add to a request, or `None` while off (or with a blank field name).
-    pub fn field(&self) -> Option<(String, Value)> {
-        if !self.is_on() || self.body_field.trim().is_empty() {
-            return None;
-        }
-        Some((
-            self.body_field.trim().to_string(),
-            self.body_value.clone().unwrap_or(Value::Bool(true)),
-        ))
-    }
-
-    /// `IsReadBy`: a server of this kind is known to read the field (its kind is listed).
-    pub fn is_read_by(&self, kind: crate::client::ServerKind) -> bool {
-        kind != crate::client::ServerKind::Unknown
-            && self.server_kinds.as_ref().is_some_and(|k| {
-                k.iter()
-                    .any(|s| s.eq_ignore_ascii_case(server_kind_name(kind)))
-            })
-    }
-
-    /// `IsSentTo`: the field goes to a listed kind, to a server that could not be identified,
-    /// and to one that is neither Strata nor ninfer (a gateway passes it on).
-    pub fn is_sent_to(&self, kind: crate::client::ServerKind) -> bool {
-        use crate::client::ServerKind;
-        matches!(kind, ServerKind::Unknown | ServerKind::Other) || self.is_read_by(kind)
-    }
-
-    /// `FieldFor`: the field for a named provider's request: only while on, and only to a
-    /// provider `providers` lists or one on a local server's host.
-    pub fn field_for(
-        &self,
-        config: &OrcaConfig,
-        provider_name: &str,
-        base_url: &str,
-    ) -> Option<(String, Value)> {
-        let listed = self
-            .providers
-            .as_ref()
-            .is_some_and(|p| p.iter().any(|n| n.eq_ignore_ascii_case(provider_name)));
-        if self.is_on() && (listed || is_local_server(config, base_url)) {
-            self.field()
-        } else {
-            None
-        }
-    }
-}
-
-/// The C# `ServerKind` enum name (as `serverKinds` lists it).
-fn server_kind_name(kind: crate::client::ServerKind) -> &'static str {
-    use crate::client::ServerKind;
-    match kind {
-        ServerKind::Unknown => "Unknown",
-        ServerKind::Strata => "Strata",
-        ServerKind::Ninfer => "Ninfer",
-        ServerKind::Other => "Other",
-    }
-}
-
-/// `IsLocalServer`: `base_url` is on the host of lmStudio.baseUrl (unless that is Anthropic),
-/// a slot copy or slots.lead.
-pub fn is_local_server(config: &OrcaConfig, base_url: &str) -> bool {
-    fn host(url: &str) -> Option<String> {
-        reqwest::Url::parse(url.trim())
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_lowercase))
-    }
-    let Some(target) = host(base_url) else {
-        return false;
-    };
-    let mut local: Vec<&str> = Vec::new();
-    if !config.lm_studio.is_anthropic() {
-        local.push(&config.lm_studio.base_url);
-    }
-    if let Some(slots) = &config.slots {
-        if let Some(lead) = &slots.lead {
-            local.push(&lead.base_url);
-        }
-        local.extend(slots.copies.iter().map(|c| c.base_url.as_str()));
-    }
-    local
-        .iter()
-        .any(|u| host(u).as_deref() == Some(target.as_str()))
 }
 
 /// Reasoning effort per role (`AgentReasoningConfig`).

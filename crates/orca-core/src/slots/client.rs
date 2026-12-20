@@ -253,13 +253,6 @@ impl FactoryParts {
             // A copy that cannot be reached fails over to another copy at once.
             settings.reconnect_window = Duration::ZERO;
         }
-        settings.session_field = self.config.agent.uncensored.field();
-        settings.uncensored_gate =
-            Some(crate::client::uncensored_gate::UncensoredGate::for_config(
-                &self.config,
-                base_url,
-                Some(key.clone()),
-            ));
         settings.vision = lm.vision;
         let inner: Arc<dyn ChatBackend> =
             Arc::new(OpenAiClient::new(settings, self.served.clone()));

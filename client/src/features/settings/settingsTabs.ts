@@ -169,7 +169,7 @@ export const SETTINGS_TABS: TabDef[] = [
     keywords: [
       "tools", "tool sets", "tool set", "off", "ask", "always allow", "approve", "permissions", "mcp", "mcp server", "script", "python", "openapi", "http", "add tool", "custom tool", "pi", "chat only",
       // the media tools' settings (TOOL_SETTINGS): found here, and only here
-      "image", "images", "image generation", "generate_image", "edit_image", "send to", "send images to", "image server", "output folder", "uncensored",
+      "image", "images", "image generation", "generate_image", "edit_image", "send to", "send images to", "image server", "output folder",
       "speak", "speech", "tts", "voice", "transcribe", "stt", "make_music", "music", "make_video", "video",
     ],
     visible: admins,
@@ -517,7 +517,7 @@ const HASH = "#settings";
  * imageGen.enabled / baseUrl / apiKey).
  */
 export const TOOL_SETTINGS: Record<string, string[]> = {
-  generate_image: ["imageGen.enabled", "imageGen.baseUrl", "imageGen.apiKey", "imageGen.model", "imageGen.timeoutSeconds", "imageGen.outputDirectory", "agent.uncensored.imageModel"],
+  generate_image: ["imageGen.enabled", "imageGen.baseUrl", "imageGen.apiKey", "imageGen.model", "imageGen.timeoutSeconds", "imageGen.outputDirectory"],
 };
 /** Schema sections whose every key is a tool's (keys added there later land on the tool too). */
 const TOOL_SECTIONS: Record<string, string> = { "Image Generation": "generate_image" };

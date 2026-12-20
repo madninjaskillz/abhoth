@@ -16,7 +16,6 @@ pub mod server_identity;
 pub mod shared;
 pub mod tool_images;
 pub mod types;
-pub mod uncensored_gate;
 pub mod usage;
 
 pub use backend::{ChatBackend, is_transport_failure};
@@ -101,12 +100,6 @@ pub fn client_for_model(
     settings.request_timeout = std::time::Duration::from_secs(lm.timeout_seconds.max(1) as u64);
     settings.idle_timeout =
         std::time::Duration::from_secs(lm.streaming_timeout_seconds.max(1) as u64);
-    settings.session_field = config.agent.uncensored.field();
-    settings.uncensored_gate = Some(uncensored_gate::UncensoredGate::for_config(
-        config,
-        &lm.base_url,
-        Some(lm.resolve_api_key()),
-    ));
     settings.vision = lm.vision;
     let client = OpenAiClient::new(settings, served);
     if lm.is_anthropic() {
@@ -173,12 +166,10 @@ pub fn native_provider_backend(
 }
 
 /// A client for a named OpenAI-compatible provider (`ChatClientRegistry.CreateOpenAiCompatClient`):
-/// its base URL (else lmStudio.baseUrl) and key; the `/uncensored` field only when
-/// `agent.uncensored.providers` lists it or it is on a local server's host.
+/// its base URL (else lmStudio.baseUrl) and key.
 pub fn client_for_provider(
     config: &crate::config::OrcaConfig,
     served: std::sync::Arc<ServedModels>,
-    provider_name: &str,
     provider: &crate::config::ProviderConfig,
     model: &str,
 ) -> OpenAiClient {
@@ -189,19 +180,10 @@ pub fn client_for_provider(
         provider.base_url.clone()
     };
     let key = provider_api_key(provider);
-    let mut settings = ClientSettings::new(base_url.clone(), key.clone(), Some(model.to_string()));
+    let mut settings = ClientSettings::new(base_url, key, Some(model.to_string()));
     settings.request_timeout = std::time::Duration::from_secs(lm.timeout_seconds.max(1) as u64);
     settings.idle_timeout =
         std::time::Duration::from_secs(lm.streaming_timeout_seconds.max(1) as u64);
-    settings.session_field = config
-        .agent
-        .uncensored
-        .field_for(config, provider_name, &base_url);
-    settings.uncensored_gate = Some(uncensored_gate::UncensoredGate::for_config(
-        config,
-        &base_url,
-        Some(key),
-    ));
     settings.vision = lm.vision;
     OpenAiClient::new(settings, served)
 }

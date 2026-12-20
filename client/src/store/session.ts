@@ -139,7 +139,6 @@ export interface LiveStatus {
 export interface LiveSnapshot {
   status?: LiveStatus | null;
   engine?: string | null;
-  uncensored?: boolean | null;
   pendingQuestions?: LiveQuestion[] | null;
   sessionId?: string | null;
   title?: string | null;
@@ -214,8 +213,6 @@ export interface SessionState {
   engineAuth?: EngineAuth | null;
   /** ask_user questions waiting for an answer. */
   questions: LiveQuestion[];
-  /** The session's /uncensored switch (chat requests and the image model). */
-  uncensored: boolean;
   busy: boolean;
   queued: number;
   lastSeq: number;
@@ -379,8 +376,6 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
       return { questions: state.questions.filter((q) => q.id !== d.id) };
     case "engine":
       return { engine: d.engine ?? "native", engineAuth: null };
-    case "uncensored":
-      return { uncensored: !!d.on };
     case "cleared": {
       // /clear: a new conversation (the old one stays saved under its id).
       const was = state.sessionId;
@@ -439,7 +434,6 @@ const makeSessionStore = () =>
   agents: [],
   engine: "native",
   questions: [],
-  uncensored: false,
   permissions: [],
   fileEpoch: 0,
   tally: emptyTally,
@@ -455,7 +449,6 @@ const makeSessionStore = () =>
       model: s.model,
       engine: s.engine ?? "native",
       questions: s.pendingQuestions ?? [],
-      uncensored: !!s.uncensored,
       busy: s.busy,
       queued: s.queued,
       lastSeq: s.lastSeq,

@@ -251,7 +251,6 @@ mod tests {
             ("/session", "session"),
             ("/s", "session"),
             ("/plan", "plan"),
-            ("/uncensored", "uncensored"),
             ("/p", "plan"),
             ("/compact", "compact"),
             ("/rewind", "rewind"),

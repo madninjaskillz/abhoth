@@ -388,6 +388,7 @@ Sizes are rough (S < 1 day, M 1-3 days, L 3-7 days, XL > 1 week of agent time).
 - **D82** `UncensoredGate` is process-wide: the `/uncensored` field goes only to servers that
   read it (or can't be told apart); a 400 `speed_projection_not_supported` retries once without
   it and remembers the server. The web host forwards the one-time notice on the live bus.
+  Retired in 0.16.99 with `/uncensored` itself (an old `agent.uncensored` section is ignored).
 - **D83** Web UI settings changes go to a shared config copy that the session picks up before
   its next turn (saved like `/config`); project sessions switch profile/mode by being made again
   (`RebuildFn`) on the same conversation, the primary session keeps C#'s 409.

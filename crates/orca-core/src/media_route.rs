@@ -49,8 +49,6 @@ pub struct LocalEngine {
     /// The model to ask for (`None`: the engine's default).
     pub model: Option<String>,
     pub timeout_seconds: Option<u64>,
-    /// Image engines: the model used while /uncensored is on.
-    pub uncensored_model: Option<String>,
 }
 
 /// The host's Local Engines, for the media tools.
@@ -220,7 +218,6 @@ mod tests {
                 key: None,
                 model: model.map(String::from),
                 timeout_seconds: None,
-                uncensored_model: None,
             })
         }
     }

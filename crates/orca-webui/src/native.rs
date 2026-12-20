@@ -1424,13 +1424,10 @@ impl LiveSession for AgentLiveSession {
             Some(k) => (Some(k.id.clone()), k.notice.clone()),
             None => (self.session_id.clone(), None),
         };
-        let (model, uncensored) = {
+        let model = {
             let config = self.shared.config.lock().unwrap();
             let choice = self.shared.model_choice.lock().unwrap().clone();
-            (
-                chosen_or_default(choice.as_deref(), &config),
-                config.agent.uncensored.is_on(),
-            )
+            chosen_or_default(choice.as_deref(), &config)
         };
         Ok(LiveSnapshot {
             session_id,
@@ -1454,7 +1451,6 @@ impl LiveSession for AgentLiveSession {
                     .map(|q| q.pending())
                     .unwrap_or_default(),
             ),
-            uncensored,
             status: self.shared.status.lock().unwrap().clone(),
         })
     }

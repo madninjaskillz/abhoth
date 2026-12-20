@@ -73,6 +73,20 @@ fn csharp_saved_rich_file_round_trips() {
 }
 
 #[test]
+fn a_retired_uncensored_section_still_loads_and_is_dropped_on_save() {
+    let json = r#"{"agent": {"maxSpawnDepth": 5, "uncensored": {"enabled": true,
+        "bodyField": "experimental_speed_projection", "serverKinds": ["strata"],
+        "imageModel": "qwen-image-uncensored"}},
+        "imageGen": {"model": "qwen-image"}}"#;
+    let mut m = ConfigManager::new(Some(Path::new("unused")));
+    m.load_from_text(json).unwrap();
+    assert_eq!(m.config.agent.max_spawn_depth, 5);
+    assert_eq!(m.config.image_gen.model.as_deref(), Some("qwen-image"));
+    let saved = serialize_config_with_newline(&m.config, "\n").unwrap();
+    assert!(!saved.contains("uncensored"), "{saved}");
+}
+
+#[test]
 fn load_creates_default_file_on_first_run_and_reloads_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut m = ConfigManager::new(Some(dir.path()));

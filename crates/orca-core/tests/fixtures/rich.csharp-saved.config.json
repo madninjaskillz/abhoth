@@ -110,24 +110,6 @@
       "adaptiveMaxSkips": 3,
       "adaptiveBriefRule": true
     },
-    "uncensored": {
-      "enabled": false,
-      "bodyField": "experimental_speed_projection",
-      "bodyValue": {
-        "x": [
-          1,
-          2.5,
-          "s"
-        ]
-      },
-      "providers": [
-        "haiku"
-      ],
-      "serverKinds": [
-        "strata"
-      ],
-      "imageModel": "qwen-image-uncensored"
-    },
     "maxSpawnDepth": 3,
     "toolTimeoutSeconds": 120,
     "providerSchedule": [

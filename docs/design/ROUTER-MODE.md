@@ -70,7 +70,7 @@ Switching back to server mode finds the file's own values untouched.
 ### 1.4 Everything else: Shown
 
 `permissions`, `session`, `agent` (engine, iterations, modes, peer/lead settings, reasoning
-caps, `providerSchedule`, `planner`, `uncensored`), `thinking` (`reasoningEffort`, `level`: the
+caps, `providerSchedule`, `planner`), `thinking` (`reasoningEffort`, `level`: the
 router maps efforts per model with its `effort_levels`), `providers` (other named endpoints),
 `imageGen` (its own server), `hooks`, `memory`, `shell`, `lsp`, `formatter`, `tools`,
 `toolProfile`, `pi`, `mcpServers`, `bridges` (the local Claude Code and Codex CLIs), `ui`,

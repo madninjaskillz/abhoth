@@ -28,7 +28,6 @@ pub struct StatusInfo {
     pub context_percent: Option<i32>,
     pub directory: Option<String>,
     pub branch: Option<String>,
-    pub uncensored: bool,
 }
 
 /// Writes ANSI text to the panel's info line (any thread).
@@ -351,19 +350,13 @@ pub fn build_status_line(state: &ReplState, info: Option<&StatusInfo>, width: us
         .filter(|p| !p.is_empty())
         .map(|p| format!(" · {p}"))
         .unwrap_or_default();
-    let uncensored_tag = if info.is_some_and(|i| i.uncensored) {
-        " · uncensored"
-    } else {
-        ""
-    };
     // (priority: lower = kept longer, plain text for measuring, ANSI text)
     let mut left: Vec<(u8, String, String)> = vec![(
         0,
-        format!("● {mode_name}{profile_tag}{uncensored_tag}"),
+        format!("● {mode_name}{profile_tag}"),
         format!(
-            "{mode_color}● {mode_name}{RESET}{}{profile_tag}{RESET}{}{uncensored_tag}{RESET}",
-            fg(141),
-            fg(203)
+            "{mode_color}● {mode_name}{RESET}{}{profile_tag}{RESET}",
+            fg(141)
         ),
     )];
     if let Some(dir) = info
@@ -558,7 +551,6 @@ mod tests {
             context_percent: Some(42),
             directory: Some("openorca".into()),
             branch: Some("main".into()),
-            uncensored: false,
         };
         for width in [30, 56, 80, 120] {
             let line = build_status_line(&state, Some(&info), width);

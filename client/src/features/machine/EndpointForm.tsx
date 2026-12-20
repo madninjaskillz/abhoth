@@ -20,7 +20,6 @@ export function EndpointForm({ le, id, group, onDone, kind: startKind }: { le: L
   const [key, setKey] = useState("");
   const [clearKey, setClearKey] = useState(false);
   const [timeout, setTimeoutS] = useState(old?.timeoutSeconds ? String(old.timeoutSeconds) : "");
-  const [uncensored, setUncensored] = useState(old?.uncensoredModel ?? "");
   const [checked, setChecked] = useState<CheckResult | null>(null);
   const [error, setError] = useState("");
   const taken = useMemo(() => new Set([...le.endpoints.map((e) => e.id), ...le.managed.map((m) => m.id)]), [le]);
@@ -33,7 +32,6 @@ export function EndpointForm({ le, id, group, onDone, kind: startKind }: { le: L
     api: apis.includes(apiStyle) ? apiStyle : apis[0] ?? "",
     models: engineDefault ? [] : parseModels(models),
     timeoutSeconds: timeout.trim() ? Number(timeout) : null,
-    uncensoredModel: kind === "image" && uncensored.trim() ? uncensored.trim() : null,
   });
   const keyArg = () => (clearKey ? "" : key.trim() ? key.trim() : undefined);
   const save = useMutation({
@@ -149,12 +147,6 @@ export function EndpointForm({ le, id, group, onDone, kind: startKind }: { le: L
           <span>Timeout (seconds, optional)</span>
           <input className={field} inputMode="numeric" value={timeout} onChange={(e) => setTimeoutS(e.target.value.replace(/[^0-9]/g, ""))} data-testid="le-timeout" />
         </label>
-        {kind === "image" && (
-          <label className="space-y-1 text-xs">
-            <span>Model while /uncensored is on</span>
-            <input className={field} value={uncensored} onChange={(e) => setUncensored(e.target.value)} data-testid="le-uncensored" />
-          </label>
-        )}
       </div>
       {checked && (
         <div className={checked.ok ? "text-xs text-success" : "text-xs text-destructive"} data-testid="le-check-result">

@@ -2784,7 +2784,6 @@ impl MachineMedia {
                     .map(String::from)
                     .or_else(|| e.models.first().cloned()),
                 timeout_seconds: e.timeout_seconds,
-                uncensored_model: e.uncensored_model.clone(),
             });
         }
         let Some(e) = c.and_then(|c| c.engines.get(id)) else {
@@ -2815,7 +2814,6 @@ impl MachineMedia {
             key: None,
             model: model.map(String::from),
             timeout_seconds: None,
-            uncensored_model: None,
         })
     }
 }

@@ -163,7 +163,6 @@ impl LiveSession for RunSession {
             pending_permissions: Vec::new(),
             engine: None,
             pending_questions: None,
-            uncensored: false,
             status: None,
         })
     }

@@ -147,16 +147,16 @@ async fn http_errors_surface_with_status_and_body() {
 }
 
 #[tokio::test]
-async fn session_field_goes_last_unless_the_request_sets_it() {
+async fn extra_body_fields_go_after_top_k_and_before_model() {
     let server = FakeOpenAi::start(vec![Reply::text("a")]).await;
-    let mut settings = ClientSettings::new(server.base_url(), "k", Some("m".into()));
-    settings.session_field = Some(("uncensored".into(), json!(true)));
+    let settings = ClientSettings::new(server.base_url(), "k", Some("m".into()));
     let c = OpenAiClient::new(settings, Arc::new(ServedModels::new()));
     let mut options = ChatOptions {
         top_k: Some(20),
         ..ChatOptions::default()
     };
     options.set("min_p", json!(0.05));
+    options.set("seed", json!(7));
     let body = c
         .build_body(&[ChatMessage::user("x")], &options, true)
         .unwrap();
@@ -168,14 +168,9 @@ async fn session_field_goes_last_unless_the_request_sets_it() {
             .rev()
             .map(|k| k.as_str())
             .collect::<Vec<_>>(),
-        ["top_k", "min_p", "uncensored", "model"],
-        "extra-body fields, the session field, then model (as the SDK writes it)"
+        ["top_k", "min_p", "seed", "model"],
+        "extra-body fields in order, then model (as the SDK writes it)"
     );
-    options.set("uncensored", json!(false));
-    let body = c
-        .build_body(&[ChatMessage::user("x")], &options, true)
-        .unwrap();
-    assert_eq!(body["uncensored"], false);
 }
 
 // ── RequestParametersTests ──

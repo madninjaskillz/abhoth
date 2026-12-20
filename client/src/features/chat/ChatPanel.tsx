@@ -660,7 +660,6 @@ function Composer() {
           <MediaEngines />
           <InlineMediaToggle />
           <MoodsToggle />
-          <UncensoredToggle />
           {running && (
             <span className="inline-flex items-center gap-1 text-primary" data-testid="command-running">
               <Loader2 className="size-3 animate-spin" />
@@ -673,37 +672,6 @@ function Composer() {
       </div>
     </div>
     </>
-  );
-}
-
-/**
- * The session's /uncensored switch (chat requests to the local server and the image model), as
- * the TUI's "· uncensored" status marker. Flipping it sends the command as a prompt, so it takes
- * its turn behind anything running; the box follows the session's own state.
- */
-function UncensoredToggle() {
-  const { id: pid } = useProject();
-  const on = useSession((s) => s.uncensored);
-  const busy = useSession((s) => s.busy);
-  const connection = useConnection((s) => s.connection);
-  return (
-    <label
-      className={cn("inline-flex cursor-pointer items-center gap-1", on && "font-medium text-destructive")}
-      title={
-        "Uncensored for this session: chat requests to the local server and the image model (/uncensored on | off | status)." +
-        (busy ? " Changes after the current turn." : "")
-      }
-    >
-      <input
-        type="checkbox"
-        checked={on}
-        disabled={connection !== "connected"}
-        onChange={(e) => void sendPrompt(pid, e.target.checked ? "/uncensored on" : "/uncensored off")}
-        className="size-3 accent-destructive"
-        data-testid="uncensored"
-      />
-      Uncensored
-    </label>
   );
 }
 

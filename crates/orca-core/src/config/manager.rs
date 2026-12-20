@@ -180,7 +180,6 @@ impl ConfigManager {
         next.sandbox_mode = self.config.sandbox_mode;
         next.allowed_directory = self.config.allowed_directory.clone();
         next.active_profile = profile_name;
-        next.agent.uncensored.session = self.config.agent.uncensored.session;
         validate(&mut next);
         self.config = next;
         Ok(())

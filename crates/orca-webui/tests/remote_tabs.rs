@@ -100,7 +100,6 @@ impl LiveSession for EchoSession {
             pending_permissions: vec![],
             engine: Some("native".into()),
             pending_questions: None,
-            uncensored: false,
             status: Some(echo_status(41_200, Some("delegate"))),
         })
     }

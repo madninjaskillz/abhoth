@@ -98,7 +98,6 @@ impl LiveSession for AgentSession {
             pending_permissions: self.permissions.lock().unwrap().clone(),
             engine: Some("native".into()),
             pending_questions: (!questions.is_empty()).then_some(questions),
-            uncensored: false,
             status: None,
         })
     }

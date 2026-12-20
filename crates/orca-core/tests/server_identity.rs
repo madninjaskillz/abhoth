@@ -1,7 +1,6 @@
 //! `ServerIdentityTests.cs` against the fake server's routes (bodies are the servers' real
 //! ones). A server that is down answers 503 here (C#'s handler throws): both say nothing
-//! about what the server is. The `UncensoredSwitch` halves of the two-keys case wait for
-//! that command's port.
+//! about what the server is.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

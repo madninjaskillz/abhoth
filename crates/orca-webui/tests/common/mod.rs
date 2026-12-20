@@ -340,7 +340,6 @@ impl LiveSession for FakeSession {
             pending_permissions: Vec::new(),
             engine: Some("native".into()),
             pending_questions: None,
-            uncensored: false,
             // A full context after a compaction, on a model asked for by name.
             status: Some(orca_core::live::LiveStatus {
                 context_tokens: 101_500,

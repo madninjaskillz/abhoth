@@ -1,10 +1,9 @@
-//! Ported from `ImageGenerationToolTests` and `UncensoredImageModelTests`.
+//! Ported from `ImageGenerationToolTests`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use orca_abstractions::{Tool, ToolContext, ToolResult};
-use orca_core::config::{AgentUncensoredConfig, ImageGenerationConfig};
+use orca_core::config::ImageGenerationConfig;
 use orca_testkit::FakeOpenAi;
 use orca_tools_image::*;
 use serde_json::{Value, json};
@@ -65,7 +64,7 @@ async fn run(tool: &dyn Tool, dir: &Dir, args: Value) -> ToolResult {
 #[tokio::test]
 async fn generate_image_tool_returns_error_when_disabled() {
     let dir = Dir::new();
-    let tool = GenerateImageTool::new(ImageGenerationConfig::default(), None);
+    let tool = GenerateImageTool::new(ImageGenerationConfig::default());
     let r = run(&tool, &dir, json!({"prompt": "a test image"})).await;
     assert!(r.is_error);
     assert!(r.content.contains("disabled"));
@@ -74,23 +73,20 @@ async fn generate_image_tool_returns_error_when_disabled() {
 #[tokio::test]
 async fn generate_image_tool_returns_error_on_http_failure() {
     let dir = Dir::new();
-    let tool = GenerateImageTool::new(
-        ImageGenerationConfig {
-            enabled: true,
-            base_url: "http://127.0.0.1:9".into(), // nothing listening
-            api_key: "test-key".into(),
-            timeout_seconds: 2,
-            ..ImageGenerationConfig::default()
-        },
-        None,
-    );
+    let tool = GenerateImageTool::new(ImageGenerationConfig {
+        enabled: true,
+        base_url: "http://127.0.0.1:9".into(), // nothing listening
+        api_key: "test-key".into(),
+        timeout_seconds: 2,
+        ..ImageGenerationConfig::default()
+    });
     let r = run(&tool, &dir, json!({"prompt": "a test image"})).await;
     assert!(r.is_error);
 }
 
 #[test]
 fn generate_image_tool_parameter_schema_requires_prompt() {
-    let tool = GenerateImageTool::new(ImageGenerationConfig::default(), None);
+    let tool = GenerateImageTool::new(ImageGenerationConfig::default());
     let schema = tool.parameter_schema();
     assert!(
         schema["required"]
@@ -393,7 +389,7 @@ async fn crop_and_resize_resolve_relative_paths_against_the_working_folder() {
     assert_eq!(dims(&dir.path("c.bmp")), (3, 3));
 }
 
-// === UncensoredImageModelTests (generate_image follows the /uncensored switch) ===
+// === generate_image's model: the one asked for, else imageGen.model ===
 
 struct ImageServer {
     server: FakeOpenAi,
@@ -408,19 +404,15 @@ impl ImageServer {
         }
     }
 
-    fn config(&self, model: Option<&str>) -> (ImageGenerationConfig, SharedUncensored) {
-        let config = ImageGenerationConfig {
+    fn config(&self, model: Option<&str>) -> ImageGenerationConfig {
+        ImageGenerationConfig {
             enabled: true,
             base_url: self.server.base_url(),
             model: model.map(str::to_string),
             timeout_seconds: 10,
             output_directory: self.dir.0.path().display().to_string(),
             ..ImageGenerationConfig::default()
-        };
-        (
-            config,
-            Arc::new(Mutex::new(AgentUncensoredConfig::default())),
-        )
+        }
     }
 
     /// Runs generate_image and returns the request body it sent, with the tool's answer.
@@ -454,131 +446,41 @@ fn model_description(tool: &GenerateImageTool) -> String {
 }
 
 #[tokio::test]
-async fn switch_off_the_request_and_schema_are_as_without_the_switch() {
+async fn the_configured_model_is_the_default_and_the_schema_names_it() {
     let s = ImageServer::new().await;
-    let (config, unc) = s.config(Some("qwen-image"));
-    let plain = GenerateImageTool::new(config.clone(), None);
-    let wired = GenerateImageTool::new(config, Some(unc));
-    let (before, _) = s.generate(&plain, landscape()).await;
-    let (after, after_result) = s.generate(&wired, landscape()).await;
-    assert_eq!(before, after);
+    let tool = GenerateImageTool::new(s.config(Some("qwen-image")));
+    assert!(model_description(&tool).contains("Configured default: qwen-image."));
+    let (body, result) = s.generate(&tool, landscape()).await;
     assert_eq!(
-        after,
+        body,
         "{\"prompt\":\"a landscape\",\"model\":\"qwen-image\",\"n\":1,\"response_format\":\"b64_json\"}"
     );
-    assert_eq!(plain.parameter_schema(), wired.parameter_schema());
-    assert!(!after_result.contains("Model:"));
+    assert!(!result.contains("Model:"));
 }
 
 #[tokio::test]
-async fn switch_on_the_uncensored_model_is_the_default_and_the_schema_names_it() {
+async fn a_model_asked_for_is_sent_as_given() {
     let s = ImageServer::new().await;
-    let (config, unc) = s.config(Some("qwen-image"));
-    let tool = GenerateImageTool::new(config, Some(unc.clone()));
-    assert!(model_description(&tool).contains("Configured default: qwen-image."));
-
-    // Flipped mid-session: the same tool instance follows.
-    unc.lock().unwrap().session = Some(true);
-    let (body, result) = s.generate(&tool, landscape()).await;
-    assert_eq!(model_of(&body).as_deref(), Some("qwen-image-uncensored"));
-    assert!(model_description(&tool).contains("Configured default: qwen-image-uncensored."));
-    assert!(result.contains("Model: qwen-image-uncensored"));
-
-    unc.lock().unwrap().session = Some(false);
-    let (body, _) = s.generate(&tool, landscape()).await;
-    assert_eq!(model_of(&body).as_deref(), Some("qwen-image"));
-    assert!(model_description(&tool).contains("Configured default: qwen-image."));
-}
-
-#[tokio::test]
-async fn switch_on_from_config_enabled_also_counts() {
-    let s = ImageServer::new().await;
-    let (config, unc) = s.config(Some("qwen-image"));
-    unc.lock().unwrap().enabled = true;
-    let tool = GenerateImageTool::new(config, Some(unc));
-    let (body, _) = s.generate(&tool, landscape()).await;
-    assert_eq!(model_of(&body).as_deref(), Some("qwen-image-uncensored"));
-}
-
-#[tokio::test]
-async fn switch_on_an_explicit_other_model_is_respected() {
-    let s = ImageServer::new().await;
-    let (config, unc) = s.config(Some("qwen-image"));
-    unc.lock().unwrap().session = Some(true);
-    let tool = GenerateImageTool::new(config, Some(unc));
+    let tool = GenerateImageTool::new(s.config(Some("qwen-image")));
     let (body, _) = s.generate(&tool, with_model("juggernaut")).await;
     assert_eq!(model_of(&body).as_deref(), Some("juggernaut"));
-}
-
-#[tokio::test]
-async fn switch_on_an_explicit_normal_default_is_overridden() {
-    for asked in ["qwen-image", "Qwen-Image ", ""] {
-        let s = ImageServer::new().await;
-        let (config, unc) = s.config(Some("qwen-image"));
-        unc.lock().unwrap().session = Some(true);
-        let tool = GenerateImageTool::new(config, Some(unc));
-        let (body, _) = s.generate(&tool, with_model(asked)).await;
-        assert_eq!(
-            model_of(&body).as_deref(),
-            Some("qwen-image-uncensored"),
-            "{asked:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn switch_off_an_explicit_model_is_sent_as_given() {
-    let s = ImageServer::new().await;
-    let (config, unc) = s.config(Some("qwen-image"));
-    let tool = GenerateImageTool::new(config, Some(unc));
-    let (body, _) = s.generate(&tool, with_model("qwen-image-uncensored")).await;
-    assert_eq!(model_of(&body).as_deref(), Some("qwen-image-uncensored"));
     let (body, _) = s.generate(&tool, with_model("qwen-image")).await;
     assert_eq!(model_of(&body).as_deref(), Some("qwen-image"));
 }
 
 #[tokio::test]
-async fn switch_on_a_blank_image_model_changes_nothing() {
-    for image_model in [Some(""), Some("   "), None] {
-        let s = ImageServer::new().await;
-        let (config, unc) = s.config(Some("qwen-image"));
-        let off_tool = GenerateImageTool::new(config.clone(), Some(unc.clone()));
-        let (off, _) = s.generate(&off_tool, landscape()).await;
-        let off_schema = off_tool.parameter_schema();
-
-        {
-            let mut u = unc.lock().unwrap();
-            u.image_model = image_model.map(str::to_string);
-            u.session = Some(true);
-        }
-        let tool = GenerateImageTool::new(config, Some(unc));
-        let (on, result) = s.generate(&tool, landscape()).await;
-        assert_eq!(off, on);
-        assert_eq!(off_schema, tool.parameter_schema());
-        assert!(!result.contains("Model:"));
-    }
-}
-
-#[tokio::test]
-async fn switch_on_with_no_configured_model_uses_the_uncensored_model_and_keeps_any_model_asked_for()
- {
+async fn with_no_configured_model_the_server_default_is_used() {
     let s = ImageServer::new().await;
-    let (config, unc) = s.config(None);
-    let tool = GenerateImageTool::new(config, Some(unc.clone()));
+    let tool = GenerateImageTool::new(s.config(None));
+    assert!(model_description(&tool).contains("Omit to use the server default."));
     let (body, _) = s.generate(&tool, landscape()).await;
-    assert_eq!(model_of(&body), None); // off: the server's default
-
-    unc.lock().unwrap().session = Some(true);
-    let (body, _) = s.generate(&tool, landscape()).await;
-    assert_eq!(model_of(&body).as_deref(), Some("qwen-image-uncensored"));
+    assert_eq!(model_of(&body), None);
     let (body, _) = s.generate(&tool, with_model("qwen-image")).await;
     assert_eq!(model_of(&body).as_deref(), Some("qwen-image"));
 }
 
 #[test]
-fn edit_image_does_not_follow_the_switch() {
-    // edit_image keeps imageGen.model: whether the uncensored model takes /images/edits is
-    // not known (and the tool has no switch to follow).
+fn edit_image_names_the_configured_model() {
     let config = ImageGenerationConfig {
         model: Some("qwen-image".into()),
         ..ImageGenerationConfig::default()
@@ -591,63 +493,13 @@ fn edit_image_does_not_follow_the_switch() {
     assert!(description.contains("Configured default: qwen-image."));
 }
 
-#[test]
-fn resolve_image_model_cases() {
-    type Case<'a> = (
-        Option<&'a str>,
-        Option<&'a str>,
-        Option<&'a str>,
-        Option<&'a str>,
-    );
-    let cases: [Case; 8] = [
-        (None, Some("qwen-image"), None, Some("qwen-image")),
-        (Some("other"), Some("qwen-image"), None, Some("other")),
-        (None, None, None, None),
-        (None, Some("qwen-image"), Some("unc"), Some("unc")),
-        (
-            Some("qwen-image"),
-            Some("qwen-image"),
-            Some("unc"),
-            Some("unc"),
-        ),
-        (
-            Some("other"),
-            Some("qwen-image"),
-            Some("unc"),
-            Some("other"),
-        ),
-        (Some("other"), None, Some("unc"), Some("other")),
-        (Some(" "), None, Some("unc"), Some("unc")),
-    ];
-    for (requested, configured, uncensored, expected) in cases {
-        assert_eq!(
-            resolve_image_model(requested, configured, uncensored).as_deref(),
-            expected
-        );
-    }
-}
-
-#[test]
-fn image_model_defaults_to_the_uncensored_qwen_model_and_is_only_active_while_on() {
-    let mut u = AgentUncensoredConfig::default();
-    assert_eq!(u.image_model.as_deref(), Some("qwen-image-uncensored"));
-    assert_eq!(active_image_model(&u), None);
-    u.session = Some(true);
-    assert_eq!(
-        active_image_model(&u).as_deref(),
-        Some("qwen-image-uncensored")
-    );
-    u.image_model = Some(" custom ".into());
-    assert_eq!(active_image_model(&u).as_deref(), Some("custom"));
-}
-
 // === The images API round trip (not in the C# tests) ===
 
 #[tokio::test]
 async fn generate_and_edit_save_the_returned_image() {
     let s = ImageServer::new().await;
-    let (config, _) = s.config(Some("m"));
-    let tool = GenerateImageTool::new(config.clone(), None);
+    let config = s.config(Some("m"));
+    let tool = GenerateImageTool::new(config.clone());
     let r = tool
         .execute(
             &json!({"prompt": "a <red> fox", "size": "1x1", "save_path": "art/fox.png"}),

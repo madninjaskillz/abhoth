@@ -65,9 +65,6 @@ pub struct Endpoint {
     pub models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
-    /// Image engines: the model used while /uncensored is on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uncensored_model: Option<String>,
     /// Found by Detect on this PC: the process behind it, so "Find again" re-detects its port
     /// when the app picks another one ([`find_again`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,10 +232,6 @@ pub fn check(id: &str, e: &Endpoint, managed: &BTreeSet<String>) -> Result<Endpo
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty() && seen.insert(m.clone()))
         .collect();
-    e.uncensored_model = e
-        .uncensored_model
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty());
     if e.timeout_seconds == Some(0) {
         e.timeout_seconds = None;
     }
@@ -1197,11 +1190,6 @@ fn image_endpoint(config_json: &Value) -> Option<(Endpoint, Option<String>, bool
             .map(|m| vec![m.to_string()])
             .unwrap_or_default(),
         timeout_seconds: ig["timeoutSeconds"].as_u64().filter(|t| *t > 0),
-        uncensored_model: config_json
-            .pointer("/agent/uncensored/imageModel")
-            .and_then(Value::as_str)
-            .filter(|m| !m.is_empty())
-            .map(String::from),
         ..Default::default()
     };
     let e = check("image-server", &e, &BTreeSet::new()).ok()?;
@@ -1300,9 +1288,6 @@ pub fn write_back(
                     KeyChange::Removed => ig.api_key = "none".into(),
                 }
                 ig.enabled = tools.exposed.get(id).copied().unwrap_or(false);
-                if e.uncensored_model.is_some() {
-                    cfg.agent.uncensored.image_model = e.uncensored_model.clone();
-                }
             }
             None => ig.enabled = false,
         }

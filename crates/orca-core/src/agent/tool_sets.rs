@@ -256,7 +256,6 @@ pub fn settings_keys(tool: &str) -> &'static [&'static str] {
             "imageGen.model",
             "imageGen.timeoutSeconds",
             "imageGen.outputDirectory",
-            "agent.uncensored.imageModel",
         ],
         _ => &[],
     }

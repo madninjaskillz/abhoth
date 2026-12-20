@@ -15,7 +15,6 @@ mod fileops;
 mod memory;
 pub mod profile_cmd;
 mod session_cmds;
-pub mod uncensored;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -166,7 +165,6 @@ pub fn registry() -> CommandRegistry {
         Arc::new(agent_cmds::AgentsCommand),
         Arc::new(config_cmds::InitCommand),
         Arc::new(config_cmds::ModelCommand),
-        Arc::new(uncensored::UncensoredCommand),
         Arc::new(context_cmds::ContextCommand),
         Arc::new(context_cmds::CopyCommand),
         Arc::new(context_cmds::ExportCommand),

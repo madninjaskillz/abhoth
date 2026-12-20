@@ -148,9 +148,6 @@ pub fn build_registry_scoped(
     #[cfg(feature = "image")]
     r.register_all(orca_tools_image::all_tools(
         &config.image_gen,
-        Some(Arc::new(std::sync::Mutex::new(
-            config.agent.uncensored.clone(),
-        ))),
         &config.lm_studio,
     ));
     // speak, transcribe, make_music, make_video (D156): the router's media routes or the Local Engines

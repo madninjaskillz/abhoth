@@ -1,4 +1,4 @@
-//! OpenOrca.Commands.Config: /init, /model (/uncensored is in `uncensored`).
+//! OpenOrca.Commands.Config: /init, /model.
 
 use async_trait::async_trait;
 use orca_core::config::project_instructions;

@@ -196,9 +196,9 @@ beside the existing ones, so a version without Local Engines still reads the fol
    The answer ends with `Served by: …` (the router's, or `<id> (Local Engines)`). 🟨C's Tools
    tab lists them from the registry (`tool_sets::media_kind`), with Send to as their setting.
 5. **Images tab removed.** `imageGen.enabled` → Expose as tool on the image engine;
-   `imageGen.timeoutSeconds` → the engine's timeout; `agent.uncensored.imageModel` → the image
-   engine's "model while /uncensored is on"; `imageGen.outputDirectory` → Agent & tools,
-   *Image tool*. `#settings/images` opens Local Engines.
+   `imageGen.timeoutSeconds` → the engine's timeout; `imageGen.outputDirectory` → Agent & tools,
+   *Image tool*. (The engine's "model while /uncensored is on" went with `/uncensored` in
+   0.16.99: pick the model you want instead.) `#settings/images` opens Local Engines.
    Shipped (5): the image tools resolve like the others; router mode keeps an `imageGen` server
    of its own (on, at another address). Without Local Engines (the CLI) `imageGen` is used as
    before; its keys are under Agent & tools, *Image server without Local Engines* (Advanced).
@@ -207,7 +207,7 @@ beside the existing ones, so a version without Local Engines still reads the fol
    server and the image engine are mirrored into config.json's `lmStudio.*` and `imageGen.*`,
    and the media tools no longer refuse Wyoming, synth or ComfyUI engines.
 7. **One place for tool settings** (0.16.43). Settings → Tools → `generate_image` has every image
-   setting (Send to: Sothoth Router, a Local Engine or a custom URL; model; /uncensored model;
+   setting (Send to: Sothoth Router, a Local Engine or a custom URL; model;
    timeout; output folder; the URL and key only for Custom). Agent & tools' image groups are
    gone; `#settings/images` opens Tools → generate_image.
 

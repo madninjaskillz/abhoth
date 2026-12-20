@@ -179,7 +179,6 @@ impl Repl {
             context_percent,
             directory: Some(directory),
             branch: panel::read_git_branch(cwd),
-            uncensored: config.agent.uncensored.is_on(),
         }
     }
 
@@ -215,10 +214,10 @@ impl Repl {
             )));
         self.start_footer();
         self.refresh_system_prompt();
-        // BrowserUncensored asks each chat server what it is (in the background) at start.
+        // Ask each chat server what it is (in the background) at start.
         if !self.session.config.demo_mode {
             let identity = orca_core::client::ServerIdentity::shared();
-            for (_, url, key) in crate::commands::uncensored::endpoints(&self.session.config) {
+            for (url, key) in chat_endpoints(&self.session.config) {
                 identity.warm(&url, key.as_deref());
             }
         }
@@ -227,14 +226,6 @@ impl Repl {
         orca_core::client::tool_images::set_on_vision_refused(Some(Arc::new(move |text: &str| {
             notice_console.markup_line(&format!("[yellow]{}[/]", escape(text)));
         })));
-        // A server that answers the /uncensored field with a 400 (speed_projection_not_supported)
-        // likewise.
-        let notice_console = self.console.clone();
-        orca_core::client::uncensored_gate::set_on_field_refused(Some(Arc::new(
-            move |text: &str| {
-                notice_console.markup_line(&format!("[yellow]{}[/]", escape(text)));
-            },
-        )));
         let exit = self.input_loop().await;
         if exit == ReplExit::Quit {
             self.save_auto_memory().await;
@@ -1089,6 +1080,46 @@ pub fn attached_notes_line(notes: &str) -> String {
         "[dim]  (attached results of finished background agents:[/] {}[dim])[/]",
         crate::render::agent_badge::decorate_markup(&tags.join(", "), Some("dim"), None)
     )
+}
+
+/// The chat servers (URL and key): lmStudio.baseUrl (unless Anthropic), each slot copy and
+/// the Lead endpoint.
+fn chat_endpoints(config: &orca_core::config::OrcaConfig) -> Vec<(String, Option<String>)> {
+    let mut list = Vec::new();
+    let mut add = |url: &str, key: Option<String>| {
+        if !url.trim().is_empty() {
+            list.push((url.trim().to_string(), key));
+        }
+    };
+    if !config.lm_studio.is_anthropic() {
+        add(
+            &config.lm_studio.base_url,
+            Some(config.lm_studio.resolve_api_key()),
+        );
+    }
+    if let Some(slots) = config.slots.as_ref().filter(|s| s.enabled) {
+        let key = slots
+            .api_key_env
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .and_then(|e| std::env::var(e).ok())
+            .or_else(|| slots.api_key.clone())
+            .or_else(|| Some(config.lm_studio.api_key.clone()));
+        for copy in &slots.copies {
+            add(&copy.base_url, key.clone());
+        }
+        if let Some(lead) = slots.lead.as_ref().filter(|l| !l.base_url.is_empty()) {
+            let lead_key = lead
+                .api_key_env
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .and_then(|e| std::env::var(e).ok())
+                .or_else(|| lead.api_key.clone())
+                .or_else(|| key.clone());
+            add(&lead.base_url, lead_key);
+        }
+    }
+    list
 }
 
 #[cfg(test)]

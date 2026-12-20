@@ -292,7 +292,7 @@ async fn http_503_fails_over_but_429_and_4xx_pass_through() {
     assert_eq!(resp.status(), 429);
     assert_eq!(resp.headers()["retry-after"], "3");
     assert!(resp.text().await.unwrap().contains("queue is full"));
-    // a 400 passes through unchanged (the uncensored safety net reads its code)
+    // a 400 passes through unchanged (clients read its code)
     let resp = chat(
         &r.url,
         json!({"model": "qwen3.8-flash-next-a", "messages": [{"role": "user", "content": "bad"}]}),

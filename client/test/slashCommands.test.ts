@@ -24,7 +24,7 @@ test("known commands run here, with the rest of the line as arguments", () => {
 test("anything else starting with / goes to the model as typed; // sends a literal /", () => {
   assert.deepEqual(cmd("/foo bar"), ["prompt", "/foo bar"]);
   assert.deepEqual(cmd("/src/app.py is broken"), ["prompt", "/src/app.py is broken"]);
-  assert.deepEqual(cmd("/uncensored on"), ["prompt", "/uncensored on"]);
+  assert.deepEqual(cmd("/whatever on"), ["prompt", "/whatever on"]);
   assert.deepEqual(cmd("//clear"), ["prompt", "/clear"]);
   assert.deepEqual(cmd("//etc/hosts is odd"), ["prompt", "/etc/hosts is odd"]);
   assert.deepEqual(cmd("clear the cache"), ["prompt", "clear the cache"]);

@@ -24,7 +24,6 @@ export interface Endpoint {
   /** Empty: Engine default. */
   models: string[];
   timeoutSeconds?: number | null;
-  uncensoredModel?: string | null;
   /** Found by Detect: its process, so "Find again" follows it to a new port. */
   findBy?: { process: string; needle?: string | null; path: string; needs?: string | null } | null;
 }

@@ -352,7 +352,6 @@ async fn a_pc_with_no_router_routes_its_own_engines_through_the_local_sothoth() 
     let lm = orca_core::config::LmStudioConfig::default();
     let tool = orca_tools_image::generate::GenerateImageTool::new(
         orca_core::config::ImageGenerationConfig::default(),
-        None,
     )
     .with_connection(&lm);
     let out = home.join("out.png");

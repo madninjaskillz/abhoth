@@ -24,7 +24,6 @@ impl LocalMedia for Engines {
             key: None,
             model: Some("local-model".into()),
             timeout_seconds: None,
-            uncensored_model: None,
         })
     }
 }

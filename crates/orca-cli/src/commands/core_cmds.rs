@@ -273,15 +273,7 @@ const GROUPS: [(&str, &[&str]); 5] = [
     ("Sessions", &["session", "fork", "rename"]),
     (
         "Model & modes",
-        &[
-            "model",
-            "engine",
-            "profile",
-            "config",
-            "plan",
-            "ask",
-            "uncensored",
-        ],
+        &["model", "engine", "profile", "config", "plan", "ask"],
     ),
     (
         "Files & project",

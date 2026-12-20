@@ -44,7 +44,6 @@ pub mod types {
     pub const ENGINE_AUTH: &str = "engineAuth";
     pub const QUESTION: &str = "question";
     pub const QUESTION_RESOLVED: &str = "questionResolved";
-    pub const UNCENSORED: &str = "uncensored";
     pub const AGENT_ENTRY: &str = "agentEntry";
     pub const AGENT_DELTA: &str = "agentDelta";
     /// Take back the tail of the streamed reply: `{"assistant": n, "thinking": m}` UTF-16 units
@@ -664,7 +663,6 @@ pub struct LiveSnapshot {
     pub pending_permissions: Vec<LivePermission>,
     pub engine: Option<String>,
     pub pending_questions: Option<Vec<LiveQuestion>>,
-    pub uncensored: bool,
     /// The status line (context use, model, mode) as of the last update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<LiveStatus>,

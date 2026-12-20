@@ -97,7 +97,6 @@ impl LocalMedia for Engines {
                 .map(String::from)
                 .or((kind == "image").then(|| "image-model".into())),
             timeout_seconds: Some(30),
-            uncensored_model: None,
         })
     }
 }
@@ -115,7 +114,6 @@ impl LocalMedia for Wyoming {
             key: None,
             model: None,
             timeout_seconds: None,
-            uncensored_model: None,
         })
     }
 }
@@ -182,8 +180,7 @@ async fn media_tools_call_the_kinds_local_engine() {
     );
 
     // generate_image: imageGen off, but an image engine is exposed: it goes there
-    let img =
-        orca_tools_image::GenerateImageTool::new(Default::default(), None).with_connection(&lm);
+    let img = orca_tools_image::GenerateImageTool::new(Default::default()).with_connection(&lm);
     let r = img
         .execute(
             &json!({"prompt": "a cube", "save_path": out("i.png")}),

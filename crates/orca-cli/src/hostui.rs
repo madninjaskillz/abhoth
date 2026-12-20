@@ -454,14 +454,6 @@ pub async fn run_with(
             ..Default::default()
         },
     );
-    // A server that answers the /uncensored field with a 400 is told in the browser too.
-    let notice_bus = bus.clone();
-    orca_core::client::uncensored_gate::set_on_field_refused(Some(Arc::new(move |text: &str| {
-        notice_bus.publish(
-            orca_core::live::types::NOTICE,
-            serde_json::json!({"level": "warning", "text": text}),
-        );
-    })));
 
     let others: Arc<Mutex<Vec<ToolServices>>> = Arc::new(Mutex::new(Vec::new()));
     let factory_config = config.clone();

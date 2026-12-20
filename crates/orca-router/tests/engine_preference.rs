@@ -121,16 +121,13 @@ async fn router(c: ControlConfig, dir: &std::path::Path) -> SocketAddr {
 }
 
 fn tool(router: SocketAddr) -> GenerateImageTool {
-    GenerateImageTool::new(
-        ImageGenerationConfig {
-            enabled: true,
-            base_url: format!("http://{router}/v1"),
-            model: Some("qwen-image".into()),
-            timeout_seconds: 30,
-            ..Default::default()
-        },
-        None,
-    )
+    GenerateImageTool::new(ImageGenerationConfig {
+        enabled: true,
+        base_url: format!("http://{router}/v1"),
+        model: Some("qwen-image".into()),
+        timeout_seconds: 30,
+        ..Default::default()
+    })
 }
 
 fn prefer(kind: &str, hint: Option<&str>) {

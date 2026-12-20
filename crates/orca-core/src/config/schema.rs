@@ -757,19 +757,6 @@ static ALL: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         )
         .not_live()
         .blank("~/.openorca/images/", None),
-        SettingDef::new(
-            IMAGE_GENERATION,
-            "agent.uncensored.imageModel",
-            "Uncensored Model",
-            T::Text,
-            "Image model generate_image uses while /uncensored is on (blank: images don't follow the switch).",
-            |c| V::text(&c.agent.uncensored.image_model),
-            |c, v| {
-                c.agent.uncensored.image_model =
-                    Some(v.into_string().unwrap_or_default().trim().to_string());
-            },
-        )
-        .blank("images ignore /uncensored", None),
         // ---- Permissions ----
         SettingDef::new(
             PERMISSIONS,
@@ -1631,43 +1618,6 @@ mod tests {
         assert_eq!(
             err(&mut config, "imageGen.model", json!("a\nb")).as_deref(),
             Some("Must be a single line")
-        );
-    }
-
-    #[test]
-    fn uncensored_image_model_is_a_setting_that_can_be_blanked_and_reset() {
-        // `AgentUncensoredConfig.ActiveImageModel` (not in the Rust model yet).
-        fn active_image_model(c: &OrcaConfig) -> Option<String> {
-            let u = &c.agent.uncensored;
-            u.image_model
-                .as_deref()
-                .filter(|m| u.is_on() && !m.trim().is_empty())
-                .map(|m| m.trim().to_string())
-        }
-        let mut config = OrcaConfig::default();
-        let setting = find("agent.uncensored.imageModel").unwrap();
-        assert_eq!(setting.section, IMAGE_GENERATION);
-        assert_eq!(
-            setting.get(&config),
-            SettingValue::Text("qwen-image-uncensored".into())
-        );
-
-        let key = "agent.uncensored.imageModel";
-        assert!(apply(&mut config, key, Some(&json!(" my-model ")), false, None).ok);
-        assert_eq!(
-            config.agent.uncensored.image_model.as_deref(),
-            Some("my-model")
-        );
-
-        // Blank: images don't follow /uncensored.
-        assert!(apply(&mut config, key, Some(&json!("")), false, None).ok);
-        config.agent.uncensored.session = Some(true);
-        assert_eq!(active_image_model(&config), None);
-
-        assert!(apply(&mut config, key, None, true, None).ok);
-        assert_eq!(
-            active_image_model(&config).as_deref(),
-            Some("qwen-image-uncensored")
         );
     }
 
