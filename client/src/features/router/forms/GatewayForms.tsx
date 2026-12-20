@@ -1,16 +1,17 @@
 // router.json as forms (D151): the model names the gateway serves (cards, served id, context,
-// vision, tools, reasoning and effort levels), the upstreams (cards' engines), the Claude block and
-// slots, plus the file as text. Every save is checked by the router's own loader, reviewed as a
-// diff, then backed up, written atomically, audited and hot-reloaded.
-import { useEffect, useState } from "react";
+// vision, tools, reasoning and effort levels), the upstreams (cards' engines), the subscription
+// engines (the Claude and Codex blocks) and slots, plus the file as text. Every save is checked by
+// the router's own loader, reviewed as a diff, then backed up, written atomically, audited and
+// hot-reloaded.
+import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Boxes, Loader2, Network, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
 import { RouterApiError, routerApi } from "../routerApi";
 import {
-  claudeForm, claudeValue, deployments, gatewayText, modelBadges, modelForm, modelValue, obj, str, upstreamForm, upstreamValue, validateClaude, validateModel,
-  validateUpstream, withDeployment, type ClaudeForm, type Errors, type GatewayDoc, type ModelForm, type Obj, type UpstreamForm,
+  claudeForm, claudeValue, codexForm, codexValue, deployments, gatewayText, modelBadges, modelForm, modelValue, obj, str, upstreamForm, upstreamValue, validateClaude, validateModel,
+  validateUpstream, withDeployment, type ClaudeForm, type CodexForm, type Errors, type GatewayDoc, type ModelForm, type Obj, type UpstreamForm,
 } from "./formModel";
 import { Check2, Field, FormDialog, Grid, ReviewDialog, RowActions, SectionHead, Select, Text, area, errText, hasErrors, type Review } from "./formKit";
 
@@ -64,14 +65,14 @@ export function GatewayForms() {
           <TabsList>
             {data && <TabsTrigger value="models" data-testid="gateway-models"><Boxes className="mr-1 size-3.5" />Models</TabsTrigger>}
             {data && <TabsTrigger value="upstreams" data-testid="gateway-upstreams"><Network className="mr-1 size-3.5" />Upstreams</TabsTrigger>}
-            {data && <TabsTrigger value="claude" data-testid="gateway-claude"><Sparkles className="mr-1 size-3.5" />Claude & slots</TabsTrigger>}
+            {data && <TabsTrigger value="claude" data-testid="gateway-claude"><Sparkles className="mr-1 size-3.5" />Subscriptions & slots</TabsTrigger>}
             <TabsTrigger value="text" data-testid="gateway-text">Text</TabsTrigger>
           </TabsList>
         </div>
         <div className="p-4">
           {data && <TabsContent value="models"><ModelsSection data={data} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>}
           {data && <TabsContent value="upstreams"><UpstreamsSection data={data} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>}
-          {data && <TabsContent value="claude"><ClaudeSection data={data} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>}
+          {data && <TabsContent value="claude"><SubscriptionsSection data={data} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>}
           <TabsContent value="text"><TextSection doc={d} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>
         </div>
       </Tabs>
@@ -260,32 +261,69 @@ function UpstreamDialog({ state, existing, busy, error, onClose, onSubmit }: { s
   );
 }
 
-function ClaudeSection({ data, submit, busy, error }: SectionProps) {
+/** One subscription engine's settings (the Claude block or the Codex block). */
+function SubscriptionBlock({ id, title, blurb, routesHint, f, setF, errs, children }: {
+  id: string; title: string; blurb: string; routesHint: string; f: ClaudeForm; setF: (f: ClaudeForm) => void; errs: Errors; children?: ReactNode;
+}) {
+  const set = (k: keyof ClaudeForm) => (v: string) => setF({ ...f, [k]: v });
+  return (
+    <div className="space-y-3">
+      <SectionHead title={title} blurb={blurb} />
+      <Grid>
+        <Check2 checked={f.enabled} onChange={(v) => setF({ ...f, enabled: v })} label="Enabled" testid={`${id}-enabled`} />
+        <Field label="Who may use it" hint="admins (default), users, anonymous or keys:<names>." error={errs.access}>
+          <Select value={["admins", "users", "anonymous"].includes(f.access) ? f.access : "keys"} onChange={(v) => setF({ ...f, access: v === "keys" ? "keys:" : v })} options={[["admins", "admins"], ["users", "signed-in users"], ["anonymous", "anyone"], ["keys", "named keys…"]]} />
+        </Field>
+        {f.access.startsWith("keys:") && <Field label="Keys or groups"><Text value={f.access.slice(5)} onChange={(v) => setF({ ...f, access: `keys:${v}` })} mono /></Field>}
+        <Field label="Sessions at once" error={errs.maxSessions}><Text value={f.maxSessions} onChange={set("maxSessions")} mono /></Field>
+        <Field label="Context (tokens)"><Text value={f.contextTokens} onChange={set("contextTokens")} mono /></Field>
+        <Field label="Output limit (tokens)"><Text value={f.maxOutputTokens} onChange={set("maxOutputTokens")} mono /></Field>
+        {children}
+        <Field label="Routes" hint={routesHint} error={errs.routes} wide>
+          <textarea className={area} value={f.routes} onChange={(e) => set("routes")(e.target.value)} data-testid={`${id}-routes`} />
+        </Field>
+      </Grid>
+    </div>
+  );
+}
+
+/** The subscription engines (Claude, Codex) and agent slots. */
+function SubscriptionsSection({ data, submit, busy, error }: SectionProps) {
   const [f, setF] = useState<ClaudeForm>(claudeForm(data.claude));
+  const [cx, setCx] = useState<CodexForm>(codexForm(data.codex));
   const slots = obj(data.slots);
   const [slotsOn, setSlotsOn] = useState(slots.enabled === true);
   const [ttl, setTtl] = useState(typeof slots.ttlSeconds === "number" ? String(slots.ttlSeconds) : "");
   const [errs, setErrs] = useState<Errors>({});
-  useEffect(() => setF(claudeForm(data.claude)), [data]);
-  const set = (k: keyof ClaudeForm) => (v: string) => setF({ ...f, [k]: v });
+  const [cxErrs, setCxErrs] = useState<Errors>({});
+  useEffect(() => {
+    setF(claudeForm(data.claude));
+    setCx(codexForm(data.codex));
+  }, [data]);
   return (
     <section className="space-y-6">
-      <div className="space-y-3">
-        <SectionHead title="Claude" blurb="Claude models as routes, answered by the Claude Code CLI under the operator's own subscription (needs a router built with the claude-engine feature)." />
-        <Grid>
-          <Check2 checked={f.enabled} onChange={(v) => setF({ ...f, enabled: v })} label="Enabled" testid="claude-enabled" />
-          <Field label="Who may use it" hint="admins (default), users, anonymous or keys:<names>." error={errs.access}>
-            <Select value={["admins", "users", "anonymous"].includes(f.access) ? f.access : "keys"} onChange={(v) => setF({ ...f, access: v === "keys" ? "keys:" : v })} options={[["admins", "admins"], ["users", "signed-in users"], ["anonymous", "anyone"], ["keys", "named keys…"]]} />
-          </Field>
-          {f.access.startsWith("keys:") && <Field label="Keys or groups"><Text value={f.access.slice(5)} onChange={(v) => setF({ ...f, access: `keys:${v}` })} mono /></Field>}
-          <Field label="Sessions at once" error={errs.maxSessions}><Text value={f.maxSessions} onChange={set("maxSessions")} mono /></Field>
-          <Field label="Context (tokens)"><Text value={f.contextTokens} onChange={set("contextTokens")} mono /></Field>
-          <Field label="Output limit (tokens)"><Text value={f.maxOutputTokens} onChange={set("maxOutputTokens")} mono /></Field>
-          <Field label="Routes" hint="route-name = CLI model (opus, sonnet, haiku or an id), one per line." error={errs.routes} wide>
-            <textarea className={area} value={f.routes} onChange={(e) => set("routes")(e.target.value)} data-testid="claude-routes" />
-          </Field>
-        </Grid>
-      </div>
+      <SubscriptionBlock
+        id="claude"
+        title="Claude"
+        blurb="Claude models as routes, answered by the Claude Code CLI under the operator's own subscription (needs a router built with the claude-engine feature)."
+        routesHint="route-name = CLI model (opus, sonnet, haiku or an id), one per line."
+        f={f}
+        setF={setF}
+        errs={errs}
+      />
+      <SubscriptionBlock
+        id="codex"
+        title="Codex"
+        blurb="OpenAI models as routes, answered by the Codex CLI under the operator's own ChatGPT subscription, with Codex's own tools off (needs a router built with the codex-engine feature and a Codex login in its CODEX_HOME)."
+        routesHint="route-name = Codex model id (gpt-…), or default for Codex's own default, one per line."
+        f={cx}
+        setF={(v) => setCx({ ...cx, ...v })}
+        errs={cxErrs}
+      >
+        <Field label="Login folder (CODEX_HOME)" hint="Where the engine's auth.json lives; empty = the router's ~/.codex." wide>
+          <Text value={cx.codexHome} onChange={(v) => setCx({ ...cx, codexHome: v })} mono testid="codex-home" />
+        </Field>
+      </SubscriptionBlock>
       <div className="space-y-3">
         <SectionHead title="Slots" blurb="Agent slot leases (pig-slots): whether the router keeps them, and how long an unrenewed lease lives." />
         <Grid>
@@ -300,12 +338,16 @@ function ClaudeSection({ data, submit, busy, error }: SectionProps) {
         data-testid="claude-review"
         onClick={() => {
           const e = validateClaude(f);
+          const ce = validateClaude(cx);
           setErrs(e);
-          if (hasErrors(e)) return;
+          setCxErrs(ce);
+          if (hasErrors(e) || hasErrors(ce)) return;
           submit(
             gatewayText(data, (d) => {
               const c = claudeValue(f, d.claude);
               if (c.enabled || d.claude) d.claude = c;
+              const x = codexValue(cx, d.codex);
+              if (x.enabled || d.codex) d.codex = x;
               const s: Obj = { ...obj(d.slots), enabled: slotsOn };
               const n = Number(ttl);
               if (ttl.trim() && Number.isFinite(n)) s.ttlSeconds = n;

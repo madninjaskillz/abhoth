@@ -269,9 +269,10 @@ fn strict_refusal(snap: &Snapshot, model: &str) -> Response {
 /// engine's: those are paid or limited). Placement then picks among its cards as usual.
 pub fn auto_model(snap: &Snapshot) -> Option<String> {
     let serves = |c: &String| {
-        snap.config.upstreams.get(c).is_some_and(|u| {
-            u.online && !u.held && !u.cloud && !crate::claude::is_claude_card(snap, c)
-        })
+        snap.config
+            .upstreams
+            .get(c)
+            .is_some_and(|u| u.online && !u.held && !u.cloud && !u.is_virtual())
     };
     snap.config
         .deployments
@@ -329,7 +330,9 @@ async fn chat_model(
         deps.iter().filter(|(_, d)| !d.relay).cloned().collect();
     // The Claude engine's card is for `claude.access` callers only (admins by default): others
     // keep the route's other cards, or get 403 when it has none.
+    // The same for the Codex engine's card (`codex.access`).
     let mut owned: Vec<Deployment> = card_deps.iter().map(|(_, d)| (*d).clone()).collect();
+    let mut refused: Option<&str> = None;
     if owned.iter().any(|d| {
         d.cards
             .iter()
@@ -339,12 +342,23 @@ async fn chat_model(
         for d in &mut owned {
             d.cards.retain(|c| !crate::claude::is_claude_card(&snap, c));
         }
+        refused = Some(&snap.config.claude.access);
+    }
+    if owned.iter().any(|d| {
+        d.cards
+            .iter()
+            .any(|c| crate::codex::is_codex_card(&snap, c))
+    }) && !crate::codex::allowed(&st, &snap, &headers, ctx.peer).await
+    {
+        for d in &mut owned {
+            d.cards.retain(|c| !crate::codex::is_codex_card(&snap, c));
+        }
+        refused = Some(&snap.config.codex.access);
+    }
+    if let Some(access) = refused {
         owned.retain(|d| !d.cards.is_empty());
         if owned.is_empty() {
-            let msg = format!(
-                "model={model} is limited to `{}` callers on this router",
-                snap.config.claude.access
-            );
+            let msg = format!("model={model} is limited to `{access}` callers on this router");
             return finish_error(&st, rec, started, &model, 403, &msg, "forbidden", None);
         }
     }
@@ -476,8 +490,14 @@ pub async fn forward_cards(
         let guard = st.begin(&card);
         tried.push(card.clone());
         let attempt = if virtual_card {
-            // the Claude engine: no HTTP hop; it keeps its own busy and rate-limit state
-            match crate::claude::send(&st, &snap, &card, &out).await {
+            // a subscription engine (Claude, Codex): no HTTP hop; it keeps its own busy and
+            // rate-limit state
+            let sent = if crate::codex::is_codex_card(&snap, &card) {
+                crate::codex::send(&st, &snap, &card, &out).await
+            } else {
+                crate::claude::send(&st, &snap, &card, &out).await
+            };
+            match sent {
                 Ok(r) => Attempt::Sent(r),
                 Err(f) => {
                     let (why, r) = *f;

@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cardForm, cardRuns, cardSummary, cardValue, claudeForm, claudeValue, engineForm, engineValue, layoutForm, layoutValue, linesToMap, modelBadges, modelForm, modelValue,
+  cardForm, cardRuns, cardSummary, cardValue, claudeForm, claudeValue, codexForm, codexValue, engineForm, engineValue, layoutForm, layoutValue, linesToMap, modelBadges, modelForm, modelValue,
   sectionEdits, serverForm, serverValue, upstreamForm, upstreamValue, usedBy, validateCard, validateClaude, validateEngine, validateLayout, validateModel,
   validateServer, validateUpstream, withDeployment, type Obj,
 } from "../src/features/router/forms/formModel.ts";
@@ -176,6 +176,22 @@ test("upstreams and the Claude block", () => {
   assert.equal(cv.enabled, true);
   assert.equal(cv.access, "keys:bench");
   assert.equal(cv.accessNote, "kept");
+});
+
+test("the Codex block: the Claude block's keys plus its login folder", () => {
+  const original = { enabled: false, routes: { "codex-gpt": "default" }, codexHome: "/data/router/codex/home", disableFeatures: ["shell_tool"] };
+  const f = codexForm(original);
+  assert.equal(f.access, "admins");
+  assert.equal(f.codexHome, "/data/router/codex/home");
+  assert.deepEqual(linesToMap(f.routes).map, { "codex-gpt": "default" });
+  assert.deepEqual(validateClaude(f), {});
+  const v = codexValue({ ...f, enabled: true, maxSessions: "8", routes: "codex-gpt = gpt-6.3-astra", codexHome: " " }, original);
+  assert.equal(v.enabled, true);
+  assert.equal(v.maxSessions, 8);
+  assert.deepEqual(v.routes, { "codex-gpt": "gpt-6.3-astra" });
+  assert.equal(v.codexHome, undefined, "an empty folder is left out");
+  assert.deepEqual(v.disableFeatures, ["shell_tool"], "keys the form does not show are kept");
+  assert.equal(codexForm(undefined).codexHome, "");
 });
 
 test("the page's URLs are relative to it (any proxy prefix)", () => {

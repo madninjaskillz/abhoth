@@ -9,6 +9,7 @@ pub mod bridges;
 pub mod calendar;
 pub mod claude;
 pub mod cli;
+pub mod codex;
 pub mod config;
 pub mod control;
 pub mod control_api;
@@ -33,6 +34,8 @@ pub mod server;
 pub mod slots;
 pub mod state;
 pub mod status;
+#[cfg(any(feature = "claude-engine", feature = "codex-engine"))]
+pub mod subscription;
 pub mod switch;
 pub mod user_plan;
 
@@ -46,6 +49,9 @@ pub struct Extensions {
     /// The Claude engine's sessions, queue and rate-limit state (kept across reloads).
     #[cfg(feature = "claude-engine")]
     pub claude: claude::engine::Engine,
+    /// The Codex engine's sessions, queue and rate-limit state (kept across reloads).
+    #[cfg(feature = "codex-engine")]
+    pub codex: codex::engine::Engine,
 }
 
 impl Extensions {
@@ -58,6 +64,8 @@ impl Extensions {
             observer: observe::Observer::default(),
             #[cfg(feature = "claude-engine")]
             claude: claude::engine::Engine::default(),
+            #[cfg(feature = "codex-engine")]
+            codex: codex::engine::Engine::default(),
         }
     }
 

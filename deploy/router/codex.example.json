@@ -1,0 +1,19 @@
+{
+  "codex": {
+    "enabled": true,
+    "card": "codex",
+    "command": "codex",
+    "maxSessions": 32,
+    "queueSeconds": 300,
+    "timeoutSeconds": 900,
+    "rateLimitWaitSeconds": 30,
+    "workDir": "/data/router/codex",
+    "codexHomeNote": "the engine's own CODEX_HOME: log in there once (CODEX_HOME=/data/router/codex/home codex login --device-auth) or copy an auth.json in; it must stay writable (Codex refreshes the login in it).",
+    "codexHome": "/data/router/codex/home",
+    "accessNote": "admins only by default: this is the operator's personal ChatGPT subscription, so do not open it to service keys or other users without meaning to.",
+    "access": "admins",
+    "routes": { "codex-gpt": "default", "codex-gpt-6.3": "gpt-6.3-astra" },
+    "contextTokens": 272000,
+    "maxOutputTokens": 128000
+  }
+}

@@ -117,6 +117,9 @@ own shell or edit tools. `pranc1ngpegasus/codex-gateway` and `getlatentic/agent-
 reference reading only; nothing third-party is run. Configured in the same "Claude & slots"
 admin page (renamed "Subscriptions").
 
+Built in 0.17.2 (phase 5): `crates/orca-router/src/codex/`, feature `codex-engine`, ROUTER.md 21 (shape,
+config, the operator's login step).
+
 ### 4.3 Starter team
 
 | Agent | Does | Default model |
@@ -214,7 +217,7 @@ add §4–5.
 4. **Team**: aliases, agent definitions with models, Settings › Team, starter agents, model
    cards, the per-turn "Available to you" block and `models_available` (§4.4). Can run in
    parallel with 1–3; the block works with today's one-role layouts and gains roles later.
-5. **Codex engine** in the router. Parallel with 1–3.
+5. **Codex engine** in the router. Parallel with 1–3. Done (ROUTER.md 21).
 6. **Layout tools** for agents (§5).
 
 ## 8. Decided in the interview, and still open

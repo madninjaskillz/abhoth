@@ -1272,3 +1272,138 @@ card-choice rule and the error body: `docs/design/ROUTER-CONFIG.md` 4.14.
 
 A swapped card stays on the new model until a request needs another one: there is no idle
 timer unless `[on_demand] return_layout` is set.
+
+## 21. The Codex engine (OpenAI models on the operator's ChatGPT subscription)
+
+The sibling of the Claude engine (12): OpenAI models (`gpt-...`) as ordinary routes, answered
+by the Codex CLI under the operator's own ChatGPT subscription login
+(`crates/orca-router/src/codex/`). Behind the cargo feature `codex-engine` (off by default;
+`orca-cli/codex-engine` for `abhoth router`) and `codex.enabled` in `router.json`. A router
+built without the feature refuses a config that turns it on. Design: docs/design/LAYOUTS-V2.md
+4.2. The pool, the answer (plain or SSE), the rate-limit memory and the metrics are shared with
+the Claude engine (`src/subscription.rs`); only the CLI driver differs.
+
+### 21.1 Shape
+
+- **A virtual card** `codex` (engine `codex-cli`, url `codex-cli://local`, `lanes =
+  maxSessions`) and one deployment per route (`codex-gpt` -> `default`, Codex's own default
+  model; or a model id such as `gpt-6.3-astra`). Routing, failover, placement, the request log
+  and `/metrics` (`abhoth_codex_*`) treat it like any card; on-demand never picks it and `auto`
+  never lands on it.
+- **One `codex app-server` per request**, JSON-RPC over stdio: `initialize` (experimental API
+  on, for dynamic tools), `account/read` (not logged in = 503 before any turn), `thread/start`,
+  `turn/start`, then the turn's notifications until `turn/completed`. Stopped when the answer is
+  complete, the client goes away or `timeoutSeconds` passes.
+- **A plain model, not an agent.** An ephemeral thread (no rollout saved), the caller's system
+  and developer messages as `baseInstructions` in place of Codex's own (`defaultSystemPrompt`
+  when there are none), and Codex's own tools off: `features.<name> = false` for
+  `disableFeatures` (shell, unified exec, apply-patch, view-image, image generation, web
+  search, apps, plugins, agents, goals, memories, hooks, browser and computer use, ...; names a
+  Codex version does not know are ignored with a warning), `web_search = "disabled"`,
+  `mcp_servers = {}`, `project_doc_max_bytes = 0`. Whatever is left of them (some models may
+  still carry apply-patch) runs under approval policy `untrusted` in a read-only sandbox on an
+  empty directory, and every approval request is declined. `OPENAI_API_KEY` and
+  `CODEX_API_KEY` are removed from the CLI's environment so it always uses the subscription.
+
+### 21.2 API surface
+
+As the Claude engine's (12.2), with these differences:
+
+| | |
+|---|---|
+| `reasoning_effort` | the turn's `effort`: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` (which ones a model takes is Codex's business); reasoning summaries stream as `reasoning_content` |
+| `max_tokens` / `max_completion_tokens` | ignored (Codex has no per-turn output limit) |
+| usage | `prompt_tokens` = Codex's input tokens, `cached_tokens` = its cached input, `completion_tokens` = its output (reasoning included) |
+| `model` in the answer | the model Codex ran (`thread/start`'s answer) |
+
+A conversation with history goes as one turn holding the same transcript as the Claude
+engine's; images become Codex `image` inputs (data: or http(s) URLs).
+
+### 21.3 Client tools
+
+OpenAI `tools` go to `thread/start` as Codex **dynamic tools** (`{"type": "function", name,
+description, inputSchema}`), which Codex offers the model as its own functions. When the model
+calls one, Codex sends an `item/tool/call` request (`callId`, `tool`, `arguments`); it streams
+out as an OpenAI tool call (`id` = `callId`). Further calls of the same answer are collected
+for 300 ms after the first, then the answer ends with `finish_reason: "tool_calls"` and the CLI
+is stopped without answering the calls: the client runs them and sends the results in its next
+request (as transcript history), exactly as with Claude.
+
+### 21.4 Errors, rate limits, backpressure
+
+| Codex says | Answer |
+|---|---|
+| `codexErrorInfo` `usageLimitExceeded` / `rateLimitExceeded` | 429, `Retry-After` from the exhausted window's `resetsAt` in `account/rateLimits/updated` (60 if unknown); then as 12.4 (`rateLimitWaitSeconds`) |
+| `account/read` without an account, `unauthorized` | 503 `upstream_auth_error` |
+| `serverOverloaded`, `internalServerError`, connection and stream failures | 503 |
+| `contextWindowExceeded` | 400 `context_length_exceeded` |
+| `badRequest` | 400 |
+| ended without an answer, anything else | 502 (with the CLI's stderr tail) |
+| queue full, timeout | 429, 504 as 12.4 |
+
+An `error` notification with `willRetry: true` is Codex retrying; only a final one ends the
+answer.
+
+### 21.5 Access and config
+
+`codex.access` works like `claude.access` (12.5), admins by default: it is one person's
+ChatGPT subscription.
+
+```jsonc
+"codex": {
+  "enabled": true,
+  "card": "codex",
+  "command": "codex",                  // or a full path (on Windows: the codex.cmd shim's path)
+  "maxSessions": 32,
+  "queueSeconds": 300,
+  "timeoutSeconds": 900,
+  "rateLimitWaitSeconds": 30,
+  "workDir": "/data/router/codex",     // default <temp>/abhoth-codex; the CLI runs in <workDir>/work
+  "codexHome": "/data/router/codex/home", // the CLI's CODEX_HOME (auth.json); none = ~/.codex
+  "access": "admins",
+  "defaultSystemPrompt": "You are a helpful assistant.",
+  "routes": {"codex-gpt": "default", "codex-gpt-6.3": "gpt-6.3-astra"},
+  "contextTokens": 272000,
+  "maxOutputTokens": 128000,
+  "disableFeatures": ["shell_tool", "unified_exec", "..."],  // default: the list in codex/mod.rs
+  "config": {},                        // more Codex config per thread, dotted keys
+  "extraArgs": []                      // after `app-server`
+}
+```
+
+The JSON version is `deploy/router/codex.example.json`. The admin page's **Subscriptions &
+slots** tab edits the main keys of both engines.
+
+### 21.6 Deploying (needs the operator)
+
+1. Build the image with the engine: `docker build -t abhoth --build-arg
+   FEATURES=claude-engine,codex-engine .` (the Codex CLI is in the image already,
+   `CODEX_VERSION`; the router-only image `deploy/router/Dockerfile` takes `--build-arg
+   CODEX_CLI=@openai/codex@<version>`).
+2. Give the engine a `CODEX_HOME` of its own inside the router's state, e.g.
+   `/data/router/codex/home` (owner 568:568, writable), not the web UI's `~/.codex`, whose
+   `AGENTS.md` and `config.toml` would reach every request.
+3. Log in there once, as the operator, with the ChatGPT subscription. Either inside the
+   container: `docker exec -it -e CODEX_HOME=/data/router/codex/home <container> codex login
+   --device-auth` (it prints a URL and a one-time code to enter in a browser), or on another
+   machine, then copy its `~/.codex/auth.json` to `/data/router/codex/home/auth.json` (mode
+   0600). Nobody else can do this step. The file must stay writable: Codex refreshes the
+   login's tokens in it.
+4. Add the `codex` block (21.5) to the router config the container reads; it hot-reloads.
+5. Check: `GET /v1/models` lists `codex-gpt`; one short chat from loopback or with the admin
+   key answers; `/metrics` shows `abhoth_codex_sessions_started_total 1`. A 503 saying "Codex
+   is not logged in" means step 3 is missing.
+6. Rollback: `"enabled": false` (hot reload), or the previous image.
+
+### 21.7 What the reference projects taught
+
+`pranc1ngpegasus/codex-gateway` and `getlatentic/agent-harness` were read, not used. The
+gateway also drives `codex app-server` (one long-lived process, an ephemeral thread per
+request, approval policy `never`, approvals declined, forced tool calls through
+`outputSchema`), but flattens the chat into one prompt and offers no client tools. The harness
+runs `codex exec --json` and does not withhold Codex's tools ("no flag withholds them"); it
+notes that `--skip-git-repo-check` is needed outside a repository, that Codex's `minimal`
+effort breaks its built-in web-search and image tools, and that `instructions` (not
+`base_instructions`) is the `-c` key that replaces the system prompt. Here the app-server's
+`baseInstructions` and `config` fields do both jobs without `-c`, and features switch the
+tools off.

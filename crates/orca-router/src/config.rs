@@ -43,6 +43,9 @@ pub struct RouterConfig {
     /// The Claude engine's virtual card (crate::claude); off by default.
     #[serde(default, skip_serializing_if = "claude_off")]
     pub claude: crate::claude::ClaudeConfig,
+    /// The Codex engine's virtual card (crate::codex); off by default.
+    #[serde(default, skip_serializing_if = "codex_off")]
+    pub codex: crate::codex::CodexConfig,
     /// A model name is only answered by its own model (`[router] strict_models`): a name the
     /// router does not offer is refused (404, naming `auto`) instead of going to the first
     /// live model, and a known model that runs nowhere and cannot be loaded is a 503. `auto`
@@ -53,6 +56,10 @@ pub struct RouterConfig {
     /// is known but not loaded from a name nobody offers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_names: Vec<String>,
+}
+
+fn codex_off(c: &crate::codex::CodexConfig) -> bool {
+    *c == crate::codex::CodexConfig::default()
 }
 
 fn claude_off(c: &crate::claude::ClaudeConfig) -> bool {
@@ -523,6 +530,7 @@ impl Snapshot {
     /// Validate and read keys. Fails on an inconsistent config or a key file that can't be read.
     pub fn build(mut config: RouterConfig, base_dir: Option<&Path>) -> Result<Self, String> {
         crate::claude::expand(&mut config)?;
+        crate::codex::expand(&mut config)?;
         if let Some(f) = config.claude.oauth_token_file.as_mut() {
             *f = resolve(base_dir, f).to_string_lossy().into_owned();
         }
@@ -592,6 +600,7 @@ impl Snapshot {
     /// The same keys with another config (validated); `sig` is not carried over.
     pub fn with_config(&self, mut config: RouterConfig) -> Result<Self, String> {
         crate::claude::expand(&mut config)?;
+        crate::codex::expand(&mut config)?;
         validate(&config)?;
         let mut s = Self {
             config,
@@ -693,6 +702,15 @@ pub fn validate(c: &RouterConfig) -> Result<(), String> {
         }
         if u.is_virtual() {
             // only the Claude engine's own card (crate::claude::expand) may be virtual
+            if u.url == crate::codex::VIRTUAL_URL {
+                if !(c.codex.enabled && c.codex.card == *card) {
+                    return Err(format!(
+                        "upstream {card}: {} is the Codex engine's card; set `codex` instead",
+                        u.url
+                    ));
+                }
+                continue;
+            }
             if !(c.claude.enabled && c.claude.card == *card) {
                 return Err(format!(
                     "upstream {card}: {} is the Claude engine's card; set `claude` instead",

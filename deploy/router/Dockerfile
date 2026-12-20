@@ -8,7 +8,8 @@ FROM rust:${RUST_VERSION}-bookworm AS build
 WORKDIR /src
 COPY . .
 ENV CARGO_TERM_COLOR=never
-# FEATURES=claude-engine builds the Claude engine in (ROUTER.md 12).
+# FEATURES=claude-engine builds the Claude engine in (ROUTER.md 12), codex-engine the Codex engine
+# (ROUTER.md 21); comma-separated for both (claude-engine,codex-engine).
 ARG FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
@@ -26,6 +27,14 @@ RUN if [ -n "$CLAUDE_CLI" ]; then \
       apt-get update && apt-get install -y --no-install-recommends nodejs npm \
       && npm install -g --no-fund --no-audit "$CLAUDE_CLI" && npm cache clean --force \
       && rm -rf /var/lib/apt/lists/* && claude --version; \
+    fi
+# CODEX_CLI=@openai/codex@<version> adds the Codex CLI (Node) for the Codex engine; pin the
+# version. Its login is an auth.json in the engine's codexHome (a writable volume).
+ARG CODEX_CLI=""
+RUN if [ -n "$CODEX_CLI" ]; then \
+      (command -v npm >/dev/null || (apt-get update && apt-get install -y --no-install-recommends nodejs npm)) \
+      && npm install -g --no-fund --no-audit "$CODEX_CLI" && npm cache clean --force \
+      && rm -rf /var/lib/apt/lists/* && codex --version; \
     fi
 COPY --from=build /out/abhoth-sothoth /app/abhoth-sothoth
 # The old name: compose files and scripts that run /app/abhoth-router keep working.

@@ -114,9 +114,15 @@ fn is_claude(engine: Option<&str>) -> bool {
     engine.is_some_and(|e| e.eq_ignore_ascii_case("claude-cli") || e.eq_ignore_ascii_case("claude"))
 }
 
-/// A Cloud provider's deployment (D156): `cloud-openai`, `cloud-anthropic`.
+/// The Codex engine's deployment (crate::codex).
+fn is_codex(engine: Option<&str>) -> bool {
+    engine.is_some_and(|e| e.eq_ignore_ascii_case(crate::codex::ENGINE))
+}
+
+/// A Cloud provider's deployment (D156): `cloud-openai`, `cloud-anthropic`; or the Codex
+/// engine's (a subscription, like a Cloud provider: no cards to ask, always "cloud").
 fn is_cloud(engine: Option<&str>) -> bool {
-    engine.is_some_and(|e| e.starts_with(crate::control::cloud::ENGINE_PREFIX))
+    is_codex(engine) || engine.is_some_and(|e| e.starts_with(crate::control::cloud::ENGINE_PREFIX))
 }
 
 /// The router's identification document for a caller at `peer`.
@@ -151,6 +157,14 @@ pub async fn info(st: &AppState, peer: Option<IpAddr>) -> RouterInfo {
         .any(|x| is_claude(engine_of(&snap, x).as_deref()))
     {
         caps.push("claude".into());
+    }
+    if snap
+        .config
+        .deployments
+        .iter()
+        .any(|x| is_codex(engine_of(&snap, x).as_deref()))
+    {
+        caps.push("codex".into());
     }
     if d.is_some_and(|d| d.mdns) {
         caps.push("mdns".into());
@@ -223,6 +237,7 @@ const TOOL_ENGINES: &[&str] = &[
     "llama-server",
     "claude-cli",
     "claude",
+    "codex-cli",
 ];
 
 fn flag(mi: &Map<String, Value>, keys: &[&str]) -> Option<bool> {

@@ -678,6 +678,19 @@ export function claudeValue(f: ClaudeForm, original: Json | undefined): Obj {
   return o;
 }
 
+/** The Codex block: the Claude block's keys plus the login folder (`codexHome`). */
+export interface CodexForm extends ClaudeForm { codexHome: string }
+
+export function codexForm(c: Json | undefined): CodexForm {
+  return { ...claudeForm(c), codexHome: str(obj(c).codexHome) };
+}
+
+export function codexValue(f: CodexForm, original: Json | undefined): Obj {
+  const o = claudeValue(f, original);
+  put(o, "codexHome", f.codexHome.trim() || undefined);
+  return o;
+}
+
 /** router.json as the page writes it: the document with `change` applied, two-space JSON. */
 export function gatewayText(data: Obj, change: (d: Obj) => void): string {
   const d = JSON.parse(JSON.stringify(data)) as Obj;

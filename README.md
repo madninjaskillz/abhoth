@@ -203,7 +203,8 @@ it needs goes in `abhoth-data/secrets/strata-api-key`.
   `/run/abhoth` into the container and add the socket's group (`group_add`) so Nodens can
   reach it.
 - **Build options:** `--build-arg FEATURES=claude-engine` adds the router's Claude engine
-  ([`ROUTER.md`](ROUTER.md) 12); `CLAUDE_CODE_VERSION` and `CODEX_VERSION` pin the CLIs.
+  ([`ROUTER.md`](ROUTER.md) 12), `codex-engine` its Codex engine (ROUTER.md 21), both with
+  `FEATURES=claude-engine,codex-engine`; `CLAUDE_CODE_VERSION` and `CODEX_VERSION` pin the CLIs.
 
 ### Running in Docker: one port is enough
 

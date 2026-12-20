@@ -1,6 +1,6 @@
 # THE DEPLOY IMAGE. This repo-root Dockerfile is the one DeepThought deploys (the one image with
 # the web UI, Sothoth and Nodens, and its HEALTHCHECK), built with the Claude engine:
-#   docker build -t abhoth --build-arg FEATURES=claude-engine .
+#   docker build -t abhoth --build-arg FEATURES=claude-engine,codex-engine .
 # deploy/docker/Dockerfile is NOT the deploy image: it is the older web-UI-only image (no
 # healthcheck), kept for setups that run the parts as separate containers.
 #
@@ -9,7 +9,7 @@
 # process (docs/NAMES.md for the names; the old ones all still work).
 # Build from the repo root:
 #   docker build -t abhoth .
-#   docker build -t abhoth --build-arg FEATURES=claude-engine .   # the router's Claude engine
+#   docker build -t abhoth --build-arg FEATURES=claude-engine,codex-engine .   # the router's Claude and Codex engines
 # Run: docker-compose.yml beside this file, and README.md "Docker". Only the web UI is on by
 # default; SOTHOTH_ARGS and NODENS_CONFIG (or the old ROUTER_ARGS and SUPERVISOR_CONFIG) turn
 # the other two on (deploy/docker/entrypoint.sh).
@@ -40,7 +40,8 @@ WORKDIR /src
 COPY . .
 ENV ABHOTH_CLIENT_DIST=/src/client/dist \
     CARGO_TERM_COLOR=never
-# FEATURES=claude-engine builds the router's Claude engine in (ROUTER.md 12).
+# FEATURES (comma-separated cargo features of orca-cli): claude-engine builds the router's Claude
+# engine in (ROUTER.md 12), codex-engine its Codex engine (ROUTER.md 21); both: claude-engine,codex-engine.
 ARG FEATURES=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

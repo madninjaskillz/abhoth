@@ -111,9 +111,10 @@ impl Default for ClaudeConfig {
 }
 
 impl Upstream {
-    /// The Claude engine's virtual card (no URL to dial, no engine process to manage).
+    /// A subscription engine's virtual card (the Claude engine's or the Codex engine's): no URL
+    /// to dial, no engine process to manage.
     pub fn is_virtual(&self) -> bool {
-        self.url.starts_with("claude-cli:")
+        self.url.starts_with("claude-cli:") || self.url.starts_with(crate::codex::VIRTUAL_URL)
     }
 }
 
@@ -199,7 +200,7 @@ pub fn expand(c: &mut RouterConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_access(a: &str) -> bool {
+pub(crate) fn valid_access(a: &str) -> bool {
     matches!(a.trim(), "admins" | "users" | "anonymous")
         || a.trim()
             .strip_prefix("keys:")
@@ -213,7 +214,7 @@ pub fn is_claude_card(snap: &Snapshot, card: &str) -> bool {
             .config
             .upstreams
             .get(card)
-            .is_some_and(Upstream::is_virtual)
+            .is_some_and(|u| u.url.starts_with("claude-cli:"))
 }
 
 /// May this caller use the Claude routes (`claude.access`)? With the control plane on, its
@@ -226,7 +227,18 @@ pub async fn allowed(
     headers: &HeaderMap,
     peer: Option<IpAddr>,
 ) -> bool {
-    let access = snap.config.claude.access.trim();
+    allowed_for(st, snap, &snap.config.claude.access, headers, peer).await
+}
+
+/// May this caller use routes limited to `access` (a subscription engine's `access`)?
+pub async fn allowed_for(
+    st: &AppState,
+    snap: &Snapshot,
+    access: &str,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+) -> bool {
+    let access = access.trim();
     if let Some(cp) = st.control.get() {
         return match cp
             .access
@@ -279,7 +291,7 @@ pub fn metrics_text(st: &AppState) -> String {
     #[cfg(feature = "claude-engine")]
     {
         if st.snapshot().config.claude.enabled {
-            return st.ext.claude.metrics_text();
+            return st.ext.claude.metrics_text("claude");
         }
     }
     let _ = st;

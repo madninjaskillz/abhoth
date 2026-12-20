@@ -24,10 +24,21 @@ path = "src/bin/fake_claude.rs"
 required-features = ["claude-engine"]
 test = false
 
+# A stand-in for `codex app-server` that replays a JSON-RPC script (the Codex engine's tests).
+[[bin]]
+name = "abhoth-fake-codex"
+path = "src/bin/fake_codex.rs"
+required-features = ["codex-engine"]
+test = false
+
 [features]
 # The Claude engine (src/claude): Claude models as routes, answered by the Claude Code CLI under
 # the operator's own subscription. Off by default; no third-party code, it spawns `claude -p`.
 claude-engine = []
+# The Codex engine (src/codex): OpenAI models as routes, answered by the Codex CLI under the
+# operator's own ChatGPT subscription. Off by default; no third-party code, it spawns
+# `codex app-server`.
+codex-engine = []
 
 [dependencies]
 orca-core.workspace = true

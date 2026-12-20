@@ -2,7 +2,7 @@
 //!
 //! - **Pool:** at most `maxSessions` CLIs at once, the rest queue up to `queueSeconds` (then
 //!   429 + Retry-After). Processes are spawned on demand and end with their request; none is
-//!   kept idle, so a large limit costs nothing until it is used.
+//!   kept idle, so a large limit costs nothing until it is used (crate::subscription).
 //! - **Plain model:** `--tools ""` (Claude Code's own tools off), `--permission-mode dontAsk`,
 //!   `--safe-mode` (none of the operator's CLAUDE.md, hooks, plugins or MCP servers), the
 //!   caller's system prompt from a file in place of Claude Code's, no session persistence, an
@@ -19,143 +19,33 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
-use super::convert::{self, Collector, Out, Prepared, TOOL_SERVER, Translator};
+use super::convert::{self, Out, Prepared, TOOL_SERVER, Translator};
 use super::{ClaudeConfig, Outcome, error_response, failed};
 use crate::config::Snapshot;
 use crate::state::AppState;
+use crate::subscription::{self, Labels, Permit, TempFile, now_unix, write_private};
 
 /// Engine state kept across config reloads (in `Extensions`).
-#[derive(Default)]
-pub struct Engine {
-    gate: Gate,
-    limited_until: Mutex<Option<Instant>>,
-    seq: AtomicU64,
-    started: AtomicU64,
-    rate_limited: AtomicU64,
-    failed: AtomicU64,
-    queue_full: AtomicU64,
+pub type Engine = subscription::Engine;
+
+fn pick(st: &AppState) -> &subscription::Engine {
+    &st.ext.claude
 }
 
-/// A counting gate whose size can change with the config.
-#[derive(Default)]
-struct Gate {
-    state: Mutex<(u32, u32)>, // (active, waiting)
-    notify: Notify,
-}
-
-/// A session slot, held by the session task until its CLI has stopped.
-struct OwnedPermit(Arc<AppState>);
-
-impl Drop for OwnedPermit {
-    fn drop(&mut self) {
-        let g = &self.0.ext.claude.gate;
-        g.state.lock().unwrap().0 -= 1;
-        g.notify.notify_one();
-    }
-}
-
-impl Gate {
-    /// Take a slot (true), or give up at `deadline` (false). The caller wraps a taken slot
-    /// in an [`OwnedPermit`].
-    async fn acquire(&self, max: u32, deadline: Instant) -> bool {
-        let mut waiting = false;
-        loop {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut s = self.state.lock().unwrap();
-                if s.0 < max {
-                    s.0 += 1;
-                    if waiting {
-                        s.1 -= 1;
-                    }
-                    return true;
-                }
-                if !waiting {
-                    s.1 += 1;
-                    waiting = true;
-                }
-            }
-            if tokio::time::timeout_at(deadline.into(), notified)
-                .await
-                .is_err()
-            {
-                self.state.lock().unwrap().1 -= 1;
-                // pass a wake-up we may have taken on to the next waiter
-                self.notify.notify_one();
-                return false;
-            }
-        }
-    }
-}
-
-impl Engine {
-    /// `(active, queued)`.
-    pub fn load(&self) -> (u32, u32) {
-        *self.gate.state.lock().unwrap()
-    }
-
-    fn limited_for(&self) -> Option<Duration> {
-        let g = self.limited_until.lock().unwrap();
-        g.and_then(|t| t.checked_duration_since(Instant::now()))
-    }
-
-    fn limit(&self, secs: u64) {
-        let until = Instant::now() + Duration::from_secs(secs.max(1));
-        let mut g = self.limited_until.lock().unwrap();
-        if g.is_none_or(|t| t < until) {
-            *g = Some(until);
-        }
-    }
-
-    pub fn metrics_text(&self) -> String {
-        let (active, queued) = self.load();
-        let limited = self.limited_for().map_or(0, |d| d.as_secs());
-        format!(
-            "# TYPE abhoth_claude_sessions gauge\nabhoth_claude_sessions {active}\n\
-             # TYPE abhoth_claude_queued gauge\nabhoth_claude_queued {queued}\n\
-             # TYPE abhoth_claude_rate_limited_seconds gauge\nabhoth_claude_rate_limited_seconds {limited}\n\
-             # TYPE abhoth_claude_sessions_started_total counter\nabhoth_claude_sessions_started_total {}\n\
-             # TYPE abhoth_claude_rate_limited_total counter\nabhoth_claude_rate_limited_total {}\n\
-             # TYPE abhoth_claude_failed_total counter\nabhoth_claude_failed_total {}\n\
-             # TYPE abhoth_claude_queue_full_total counter\nabhoth_claude_queue_full_total {}\n",
-            self.started.load(Ordering::Relaxed),
-            self.rate_limited.load(Ordering::Relaxed),
-            self.failed.load(Ordering::Relaxed),
-            self.queue_full.load(Ordering::Relaxed),
-        )
-    }
-}
-
-fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn rate_limited(st: &AppState, secs: Option<u64>, message: &str) -> Outcome {
-    let secs = secs.unwrap_or(60).max(1);
-    st.ext.claude.limit(secs);
-    st.ext.claude.rate_limited.fetch_add(1, Ordering::Relaxed);
-    let msg = format!("the Claude subscription is rate limited; retry in {secs} s ({message})");
-    failed(
-        "claude: rate limited",
-        Some(error_response(429, &msg, "rate_limit_error", Some(secs))),
-    )
-}
+static LABELS: Labels = Labels {
+    what: "the Claude CLI",
+    sub: "Claude",
+    key: "claude",
+};
 
 /// Run one chat (see [`super::send`]).
 pub async fn send(
@@ -171,40 +61,23 @@ pub async fn send(
         Err(e) => return Ok(error_response(400, &e, "invalid_request_error", None)),
     };
     let deadline = Instant::now() + Duration::from_secs(cfg.timeout_seconds.max(1));
-
-    // backpressure: wait out a short rate limit, refuse a long one
-    if let Some(left) = eng.limited_for() {
-        if left.as_secs() > cfg.rate_limit_wait_seconds {
-            return rate_limited(st, Some(left.as_secs() + 1), "limit not reset yet");
-        }
-        tokio::time::sleep(left).await;
-    }
-
-    let queue_deadline = Instant::now() + Duration::from_secs(cfg.queue_seconds);
-    if !eng
-        .gate
-        .acquire(cfg.max_sessions.max(1), queue_deadline)
-        .await
-    {
-        eng.queue_full.fetch_add(1, Ordering::Relaxed);
-        let msg = format!(
-            "all {} Claude sessions are busy; retry shortly",
-            cfg.max_sessions
-        );
-        return failed(
-            "claude: all sessions busy",
-            Some(error_response(429, &msg, "rate_limit_error", Some(5))),
-        );
-    }
     // the session task owns the slot from here (released when its CLI has stopped)
-    let owned = OwnedPermit(st.clone());
+    let owned = match subscription::admit(
+        st,
+        pick,
+        &LABELS,
+        cfg.rate_limit_wait_seconds,
+        cfg.max_sessions,
+        cfg.queue_seconds,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(o) => return *o,
+    };
 
-    let id = format!(
-        "chatcmpl-{:x}{:x}",
-        now_unix(),
-        eng.seq.fetch_add(1, Ordering::Relaxed)
-    );
-    let (tx, mut rx) = mpsc::channel::<Out>(256);
+    let id = eng.next_id();
+    let (tx, rx) = mpsc::channel::<Out>(256);
     let model_slot = Arc::new(Mutex::new(None::<String>));
     let session = match Session::spawn(cfg, &p, &id) {
         Ok(s) => s,
@@ -220,169 +93,18 @@ pub async fn send(
     };
     eng.started.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(session.run(tx, deadline, owned, model_slot.clone()));
-
-    // the first event decides the status: an error before any content is an HTTP error
-    let mut first: Vec<Out> = Vec::new();
-    loop {
-        let Some(o) = rx.recv().await else {
-            eng.failed.fetch_add(1, Ordering::Relaxed);
-            return Ok(error_response(
-                502,
-                "the Claude CLI ended without an answer",
-                "upstream_error",
-                None,
-            ));
-        };
-        match o {
-            Out::RateLimited {
-                retry_after,
-                message,
-            } => return rate_limited(st, retry_after, &message),
-            Out::Error {
-                status,
-                kind,
-                message,
-            } => {
-                eng.failed.fetch_add(1, Ordering::Relaxed);
-                let r = error_response(status, &message, &kind, None);
-                return if matches!(status, 502 | 503) {
-                    failed(format!("claude: {message}"), Some(r))
-                } else {
-                    Ok(r)
-                };
-            }
-            o => {
-                let end = o.is_end();
-                first.push(o);
-                if end || p.stream {
-                    break;
-                }
-            }
-        }
-    }
-    let model = model_slot
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| p.model.clone());
-    let created = now_unix() as i64;
-
-    if !p.stream {
-        let mut c = Collector::default();
-        for o in &first {
-            c.push(o);
-        }
-        while c.finish.is_none() {
-            match rx.recv().await {
-                Some(Out::RateLimited {
-                    retry_after,
-                    message,
-                }) => return rate_limited(st, retry_after, &message),
-                Some(Out::Error {
-                    status,
-                    kind,
-                    message,
-                }) => {
-                    eng.failed.fetch_add(1, Ordering::Relaxed);
-                    return Ok(error_response(status, &message, &kind, None));
-                }
-                Some(o) => c.push(&o),
-                None => {
-                    eng.failed.fetch_add(1, Ordering::Relaxed);
-                    return Ok(error_response(
-                        502,
-                        "the Claude CLI ended mid-answer",
-                        "upstream_error",
-                        None,
-                    ));
-                }
-            }
-        }
-        let v = c.completion(&id, created, &model);
-        let r = axum::http::Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(reqwest::Body::from(v.to_string()))
-            .expect("static response parts");
-        return Ok(reqwest::Response::from(r));
-    }
-
-    // streaming: the role chunk, what came already, then the rest as it arrives
-    let include_usage = p.include_usage;
-    let head = convert::sse_role(&id, created, &model);
-    let mut pre = head;
-    let mut ended = false;
-    for o in &first {
-        pre.push_str(&tail_for(o, &id, created, &model, include_usage));
-        ended |= o.is_end();
-    }
-    if ended {
-        pre.push_str("data: [DONE]\n\n");
-    }
-    let st2 = st.clone();
-    let rest =
-        futures_util::stream::unfold((rx, ended, id, model), move |(mut rx, ended, id, model)| {
-            let st2 = st2.clone();
-            async move {
-                if ended {
-                    return None;
-                }
-                let o = rx.recv().await;
-                let (chunk, end) = match &o {
-                    Some(o) => {
-                        if let Out::RateLimited { retry_after, .. } = o {
-                            st2.ext.claude.limit(retry_after.unwrap_or(60));
-                            st2.ext.claude.rate_limited.fetch_add(1, Ordering::Relaxed);
-                        }
-                        if matches!(o, Out::Error { .. }) {
-                            st2.ext.claude.failed.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let mut s = tail_for(o, &id, created, &model, include_usage);
-                        if o.is_end() {
-                            s.push_str("data: [DONE]\n\n");
-                        }
-                        (s, o.is_end())
-                    }
-                    None => (
-                        format!(
-                            "{}data: [DONE]\n\n",
-                            convert::sse_chunk(
-                                &Out::Error {
-                                    status: 502,
-                                    kind: "upstream_error".into(),
-                                    message: "the Claude CLI ended mid-answer".into(),
-                                },
-                                &id,
-                                created,
-                                &model
-                            )
-                            .unwrap_or_default()
-                        ),
-                        true,
-                    ),
-                };
-                Some((Bytes::from(chunk), (rx, end, id, model)))
-            }
-        });
-    let body = futures_util::stream::once(async move { Bytes::from(pre) })
-        .chain(rest)
-        .map(Ok::<Bytes, std::io::Error>);
-    let r = axum::http::Response::builder()
-        .status(200)
-        .header("content-type", "text/event-stream")
-        .header("cache-control", "no-cache")
-        .body(reqwest::Body::wrap_stream(body))
-        .expect("static response parts");
-    Ok(reqwest::Response::from(r))
-}
-
-/// The SSE text for one event (plus the include_usage chunk after the finish).
-fn tail_for(o: &Out, id: &str, created: i64, model: &str, include_usage: bool) -> String {
-    let mut s = convert::sse_chunk(o, id, created, model).unwrap_or_default();
-    if let (Out::Finish { usage, .. }, true) = (o, include_usage) {
-        s.push_str(&convert::sse_usage(*usage, id, created, model));
-    }
-    s
+    subscription::respond(
+        st,
+        pick,
+        &LABELS,
+        rx,
+        p.stream,
+        p.include_usage,
+        id,
+        model_slot,
+        &p.model,
+    )
+    .await
 }
 
 /// The engine's directory: `work/` (the CLI's empty cwd) and `prompts/` (system prompt files).
@@ -391,27 +113,6 @@ fn base_dir(cfg: &ClaudeConfig) -> PathBuf {
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("abhoth-claude"))
-}
-
-/// Deletes the request's system prompt file.
-struct TempFile(PathBuf);
-
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    use std::io::Write;
-    o.open(path)?.write_all(text.as_bytes())
 }
 
 /// The CLI's arguments for a request (no secrets: the token goes in the environment).
@@ -530,23 +231,8 @@ impl Session {
         let mut child = cmd.spawn()?;
         let stdin = child.stdin.take();
         let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(mut err) = child.stderr.take() {
-            let buf = stderr.clone();
-            tokio::spawn(async move {
-                let mut chunk = [0u8; 2048];
-                while let Ok(n) = err.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut b = buf.lock().unwrap();
-                    b.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                    if b.len() > 4096 {
-                        let cut = b.len() - 4096;
-                        let cut = (cut..b.len()).find(|i| b.is_char_boundary(*i)).unwrap_or(0);
-                        b.drain(..cut);
-                    }
-                }
-            });
+        if let Some(err) = child.stderr.take() {
+            subscription::capture_stderr(err, stderr.clone());
         }
         let mut s = Session {
             child,
@@ -584,7 +270,7 @@ impl Session {
         mut self,
         tx: mpsc::Sender<Out>,
         deadline: Instant,
-        _permit: OwnedPermit,
+        _permit: Permit,
         model: Arc<Mutex<Option<String>>>,
     ) {
         let Some(stdout) = self.child.stdout.take() else {
@@ -660,24 +346,7 @@ impl Session {
 
     /// The CLI's stderr tail, one line, with the token (if any) removed.
     fn stderr_tail(&self) -> String {
-        let mut s = self
-            .stderr
-            .lock()
-            .unwrap()
-            .trim()
-            .replace(['\r', '\n'], " ");
-        if let Some(t) = &self.token
-            && t.len() >= 8
-        {
-            s = s.replace(t.as_str(), "[token]");
-        }
-        if s.len() > 600 {
-            let cut = (s.len() - 600..s.len())
-                .find(|i| s.is_char_boundary(*i))
-                .unwrap_or(0);
-            s.drain(..cut);
-        }
-        s
+        subscription::one_line_tail(&self.stderr.lock().unwrap(), self.token.as_deref())
     }
 
     /// Answer a control request from the CLI (the client tools' MCP server; nothing else).

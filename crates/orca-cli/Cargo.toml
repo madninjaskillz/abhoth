@@ -89,6 +89,8 @@ bridge = ["dep:orca-bridge", "dep:indexmap", "dep:toml", "dep:axum", "dep:tower-
 supervisor = ["dep:orca-supervisor"]
 # `abhoth router` with the Claude engine (orca-router/claude-engine).
 claude-engine = ["router", "orca-router/claude-engine"]
+# `abhoth router` with the Codex engine (orca-router/codex-engine).
+codex-engine = ["router", "orca-router/codex-engine"]
 # `abhoth --desktop`: the web UI in a native window (WebView2 / WKWebView / WebKitGTK).
 desktop = ["dep:wry", "dep:tao", "dep:tray-icon", "dep:rfd", "dep:image", "dep:futures-util", "dep:velopack", "dep:axum"]
 

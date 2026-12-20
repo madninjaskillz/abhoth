@@ -202,6 +202,7 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
                 text.push_str(&crate::control_api::metrics_text(cp));
             }
             text.push_str(&crate::claude::metrics_text(&st));
+            text.push_str(&crate::codex::metrics_text(&st));
             let mut r = text.into_response();
             r.headers_mut().insert(
                 "content-type",
