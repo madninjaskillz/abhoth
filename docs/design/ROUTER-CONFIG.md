@@ -1537,10 +1537,12 @@ the card's other roles (vxd: short of room it streams weights from RAM instead o
   port on the card, no profile to start a switchable role with, an empty list, `devices` on a kept
   role or on a card with other roles, and the same engine twice on one card unless one instance
   serves several models (ComfyUI);
+- an error (0.17.1, decided): more than one role on a card whose engine can't be capped
+  (`vram_cap` none or unset, or `fills-free` with no `vram_gib`; standing engines count), since
+  each takes the room the other frees. `force = true` on the layout lets it through as a warning;
 - warnings (a shared card): the roles' sum over the card (each role's cap + 0.5 GiB for its CUDA
   context, standing engines at their `memory_gib`, the card's `reserve_gib` once), two roles
-  without `vram_gib`, more than one role whose engine can't be capped, such a role not marked
-  `start_last`, a kept role on an engine that is not standing (nothing starts it yet), an engine
+  without `vram_gib`, a role that can't be capped not marked `start_last`, a kept role on an engine that is not standing (nothing starts it yet), an engine
   not known to run the role's kind or not in the card's `allowed` list. **Over budget only warns**
   (decided): the switch tries, and a role that fails to start rolls back.
 - a one-role list is checked like a one-role spec (over budget is an error unless `force = true`).

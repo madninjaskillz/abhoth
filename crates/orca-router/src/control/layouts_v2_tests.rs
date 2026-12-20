@@ -28,8 +28,12 @@ file = "ltx.safetensors"
 vram_gib = 8.0
 "#;
 
+/// The sample with ComfyUI beside it; ninfer is capped by a flag (`--expert-cache-mib`).
 fn with(extra: &str) -> ControlConfig {
-    toml::from_str(&format!("{SAMPLE}\n{ROLES}\n{extra}")).expect("parses")
+    let mut c: ControlConfig =
+        toml::from_str(&format!("{SAMPLE}\n{ROLES}\n{extra}")).expect("parses");
+    c.engines.get_mut("ninfer").unwrap().vram_cap = Some(VramCap::Flag);
+    c
 }
 
 fn issues(c: &ControlConfig, layout: &str) -> Vec<Issue> {
@@ -285,18 +289,39 @@ cards.A = []
 }
 
 #[test]
-fn engines_that_cant_be_capped_warn_on_a_shared_card() {
+fn two_engines_that_cant_be_capped_on_a_card_are_an_error_unless_forced() {
     // ninfer fills free VRAM unless a role caps it
-    let mut c = with(
-        r#"
+    let two_open = r#"
 [layouts.two-open]
 cards.B = [{ role = "llm", engine = "ninfer", profile = "2lane", model = "small" },
            { role = "image", engine = "comfyui", model = "qimg", vram_gib = 12.0 }]
-"#,
-    );
+"#;
+    let mut c = with(two_open);
     c.engines.get_mut("ninfer").unwrap().vram_cap = Some(VramCap::FillsFree);
-    assert!(warns(&c, "two-open", "can't be capped (engine"));
+    let e = errors(&c, "two-open");
+    assert!(
+        e.iter().any(|i| i.path == "layouts.two-open.cards.B"
+            && i.message.contains("can't be capped (engine")),
+        "{e:#?}"
+    );
     assert!(warns(&c, "two-open", "mark it start_last"));
+    // force = true lets it through, as a warning
+    let mut forced = with(&format!("{two_open}force = true\n"));
+    forced.engines.get_mut("ninfer").unwrap().vram_cap = Some(VramCap::FillsFree);
+    assert!(
+        errors(&forced, "two-open").is_empty(),
+        "{:#?}",
+        errors(&forced, "two-open")
+    );
+    assert!(warns(&forced, "two-open", "allowed by force = true"));
+    // one role that can't be capped beside capped ones is no error
+    let mut one = with(two_open);
+    one.engines.get_mut("ninfer").unwrap().vram_cap = Some(VramCap::Flag);
+    assert!(
+        errors(&one, "two-open").is_empty(),
+        "{:#?}",
+        errors(&one, "two-open")
+    );
     // capped by its vram_gib, ComfyUI marked last: quiet
     let mut ok = with(DAILY);
     ok.engines.get_mut("ninfer").unwrap().vram_cap = Some(VramCap::FillsFree);

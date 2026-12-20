@@ -1371,19 +1371,22 @@ fn check_roles(
         })
         .collect();
     let name = |r: &CardRole| format!("{} ({})", r.role.as_str(), r.spec.engine);
+    // (decided: an error, as two such engines OOM each other; `force = true` lets it through)
     if uncapped.len() > 1 {
-        v.push(Issue::warn(
-            cp,
-            format!(
-                "{} can't be capped (engine vram_cap none or unset, or fills-free with no \
-                 vram_gib): on one card they take each other's room",
-                uncapped
-                    .iter()
-                    .map(|r| name(r))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
+        let msg = format!(
+            "{} can't be capped (engine vram_cap none or unset, or fills-free with no \
+             vram_gib): on one card they take each other's room",
+            uncapped
+                .iter()
+                .map(|r| name(r))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        v.push(if l.force {
+            Issue::warn(cp, format!("{msg}; allowed by force = true"))
+        } else {
+            Issue::err(cp, msg)
+        });
     }
     for r in &uncapped {
         if !r.start_last {
