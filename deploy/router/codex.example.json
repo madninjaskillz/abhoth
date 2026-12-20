@@ -8,7 +8,7 @@
     "timeoutSeconds": 900,
     "rateLimitWaitSeconds": 30,
     "workDir": "/data/router/codex",
-    "codexHomeNote": "the engine's own CODEX_HOME: log in there once (CODEX_HOME=/data/router/codex/home codex login --device-auth) or copy an auth.json in; it must stay writable (Codex refreshes the login in it).",
+    "codexHomeNote": "the engine's own CODEX_HOME: sign in once from the router admin page (Subscriptions & slots), or there with CODEX_HOME=/data/router/codex/home codex login --device-auth, or copy an auth.json in; it must stay writable (Codex refreshes the login in it).",
     "codexHome": "/data/router/codex/home",
     "accessNote": "admins only by default: this is the operator's personal ChatGPT subscription, so do not open it to service keys or other users without meaning to.",
     "access": "admins",

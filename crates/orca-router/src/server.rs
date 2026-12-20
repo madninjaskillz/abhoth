@@ -262,6 +262,11 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
             crate::admin_ui::gateway(&st, cp, &method, p, &headers, peer.map(|p| p.ip()), &raw)
                 .await
         }
+        // the subscription engines' sign-in and sign-out (crate::sublogin)
+        (_, p) if crate::sublogin::is_path(p) && st.admin_plane().is_some() => {
+            let cp = st.admin_plane().expect("checked");
+            crate::sublogin::handle(&st, cp, &method, p, &headers, peer.map(|p| p.ip()), &raw).await
+        }
         (_, p)
             if (p == "/admin/api" || p.starts_with("/admin/api/"))
                 && st.admin_plane().is_some() =>

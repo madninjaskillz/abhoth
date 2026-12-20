@@ -64,6 +64,35 @@ pub const DISABLED_FEATURES: &[&str] = &[
     "js_repl",
 ];
 
+/// Environment variables never passed to the CLI: API keys (the subscription only) and the
+/// markers a Codex that started the router sets for its shells.
+pub const STRIPPED_ENV: &[&str] = &[
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_THREAD_ID",
+    "CODEX_SANDBOX",
+    "CODEX_SANDBOX_NETWORK_DISABLED",
+];
+
+/// The environment of every Codex CLI the router starts (sessions, the login, its checks): the
+/// API keys removed, and `CODEX_HOME` set to `codexHome` (created, private to the router's user,
+/// if missing). Returns the `codexHome` in force, if any.
+pub fn cli_env(
+    cfg: &CodexConfig,
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<Option<String>> {
+    for k in STRIPPED_ENV {
+        cmd.env_remove(k);
+    }
+    let home = cfg.home();
+    if let Some(h) = &home {
+        crate::sublogin::ensure_dir(std::path::Path::new(h))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("codexHome {h}: {e}")))?;
+        cmd.env("CODEX_HOME", h);
+    }
+    Ok(home)
+}
+
 /// `codex` in `router.json`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -111,6 +140,29 @@ pub struct CodexConfig {
     /// More Codex config for each thread (dotted keys, as `-c key=value` takes them).
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub config: Map<String, Value>,
+    /// A sign-in started from the admin pages (`codex login --device-auth`) is stopped after
+    /// this long (Codex's device codes last 15 minutes).
+    pub login_timeout_seconds: u64,
+}
+
+impl CodexConfig {
+    /// The engine's directory; the CLI runs in its empty `work/`.
+    pub fn base_dir(&self) -> std::path::PathBuf {
+        self.work_dir
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("abhoth-codex"))
+    }
+
+    /// `codexHome`, if set (none = the router's own `~/.codex`).
+    pub fn home(&self) -> Option<String> {
+        self.codex_home
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+    }
 }
 
 impl Default for CodexConfig {
@@ -135,6 +187,7 @@ impl Default for CodexConfig {
             max_output_tokens: 128_000,
             disable_features: DISABLED_FEATURES.iter().map(|s| s.to_string()).collect(),
             config: Map::new(),
+            login_timeout_seconds: 900,
         }
     }
 }

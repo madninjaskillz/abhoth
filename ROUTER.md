@@ -867,7 +867,8 @@ may not use it keep the route's other cards, or get 403 when it has none.
   "timeoutSeconds": 900,
   "rateLimitWaitSeconds": 30,
   "workDir": "/state/claude",          // default <temp>/abhoth-claude
-  "oauthTokenFile": "/run/secrets/claude-oauth-token",  // containers; none = the CLI's login
+  "oauthTokenFile": "/run/secrets/claude-oauth-token",  // none = a token saved from the admin page
+                                       // (<workDir>/oauth-token) if any, else the CLI's login
   "home": "/state/claude/home",        // the CLI's own HOME; none = the router's HOME
   // admins only by default: it is the operator's personal subscription and Anthropic's
   // consumer terms are about personal use. Change only knowingly.
@@ -886,9 +887,30 @@ version, with the note on `access` as a field, is `deploy/router/claude.example.
 
 ### 12.7 Deploying (not done yet; needs the operator)
 
-1. On a machine with a browser, the operator runs `claude setup-token` (interactive: it logs
-   in with the Claude subscription and prints a long-lived OAuth token). Nobody else can do
-   this step.
+**Signing in (the admin page).** The router admin page's **Subscriptions & slots** tab shows
+whether the engine is signed in (`claude auth status --json` with the engine's `home` and
+token: the method, the account and plan when the CLI says them, never a secret) and when that
+was checked. Claude Code's own sign-in flows (`claude auth login`, `claude setup-token`) are
+terminal UIs that need a TTY to paste the code back, so the page takes the token instead:
+
+1. On any machine with a browser and Claude Code, the operator runs `claude setup-token`
+   (it opens claude.ai, they sign in with the subscription and approve, and it prints a
+   long-lived OAuth token, `sk-ant-oat…`). Nobody else can do this step.
+2. They paste it into **Sign in with a Claude subscription token**. The router checks it
+   (an OAuth token, never an API key), writes it to `oauthTokenFile` if that is set, else to
+   `<workDir>/oauth-token` (mode 0600, the folder 0700, owned by the router's user), audits
+   the save without the token, and never shows it again. The engine reads that file at each
+   start, so no reload is needed.
+3. **Sign out** (with a confirm) removes the token file and, when the engine has a `home` of
+   its own, runs `claude auth logout` there (never in a HOME shared with the web UI's Claude
+   Code). A read-only `oauthTokenFile` mount cannot be removed from the page: it says so.
+
+The calls are `/admin/api/subscriptions` (`GET`: both engines' status; `POST
+.../claude/check`, `.../claude/token {token}`, `.../claude/logout`), admins only.
+
+**Without the page (fallback).**
+
+1. On a machine with a browser, the operator runs `claude setup-token` as above.
 2. Save it on the host as `$AI_ROOT/router/secrets/claude-oauth-token` (owner 568:568, mode
    0600). Never in `router.json`, compose files or the environment.
 3. Build the image with the engine and the CLI (Node from Debian, the CLI version pinned):
@@ -1367,12 +1389,13 @@ ChatGPT subscription.
   "maxOutputTokens": 128000,
   "disableFeatures": ["shell_tool", "unified_exec", "..."],  // default: the list in codex/mod.rs
   "config": {},                        // more Codex config per thread, dotted keys
-  "extraArgs": []                      // after `app-server`
+  "extraArgs": [],                     // after `app-server`
+  "loginTimeoutSeconds": 900           // a sign-in from the admin page is stopped after this
 }
 ```
 
 The JSON version is `deploy/router/codex.example.json`. The admin page's **Subscriptions &
-slots** tab edits the main keys of both engines.
+slots** tab edits the main keys of both engines, and signs them in and out (21.6, 12.7).
 
 ### 21.6 Deploying (needs the operator)
 
@@ -1381,18 +1404,35 @@ slots** tab edits the main keys of both engines.
    `CODEX_VERSION`; the router-only image `deploy/router/Dockerfile` takes `--build-arg
    CODEX_CLI=@openai/codex@<version>`).
 2. Give the engine a `CODEX_HOME` of its own inside the router's state, e.g.
-   `/data/router/codex/home` (owner 568:568, writable), not the web UI's `~/.codex`, whose
-   `AGENTS.md` and `config.toml` would reach every request.
-3. Log in there once, as the operator, with the ChatGPT subscription. Either inside the
-   container: `docker exec -it -e CODEX_HOME=/data/router/codex/home <container> codex login
-   --device-auth` (it prints a URL and a one-time code to enter in a browser), or on another
-   machine, then copy its `~/.codex/auth.json` to `/data/router/codex/home/auth.json` (mode
-   0600). Nobody else can do this step. The file must stay writable: Codex refreshes the
-   login's tokens in it.
-4. Add the `codex` block (21.5) to the router config the container reads; it hot-reloads.
+   `/data/router/codex/home`, not the web UI's `~/.codex`, whose `AGENTS.md` and
+   `config.toml` would reach every request. The router creates it if missing (mode 0700, owned
+   by its own user, 568 in the images) and says so on the page when it cannot write there.
+3. Add the `codex` block (21.5) to the router config the container reads; it hot-reloads.
+4. Sign in once, as the operator, with the ChatGPT subscription, on the router admin page's
+   **Subscriptions & slots** tab (admins only):
+   - The tab shows whether Codex is signed in (`account/read` over a short `codex
+     app-server`: the account's e-mail and plan, never a token) and when that was checked.
+   - **Sign in with ChatGPT** runs `codex login --device-auth` in the engine's `CODEX_HOME`
+     and shows its link and one-time code ("open this link and enter this code", with a copy
+     button). The operator approves it in any browser; the page follows the sign-in (waiting,
+     then signed in, failed or expired) and checks the login again when the CLI ends. One
+     sign-in runs at a time; it can be cancelled, and it is stopped after
+     `loginTimeoutSeconds` (900, the life of a device code). Nobody else can do this step.
+   - **Sign out** (with a confirm) runs `codex logout` there.
+   - Start, finish, cancel and sign-out are audited under the acting admin. Only the link and
+     the code reach the browser; `auth.json` stays in the folder, which must stay writable:
+     Codex refreshes the login's tokens in it.
+   - The page signs in and out only an engine with a `codexHome` of its own, never the
+     router's `~/.codex`. The calls are `/admin/api/subscriptions` (`GET`), `POST
+     .../codex/check`, `POST` / `GET` / `DELETE .../codex/login`, `POST .../codex/logout`.
+
+   Fallback, without the page: `docker exec -it -e CODEX_HOME=/data/router/codex/home
+   <container> codex login --device-auth` as the router's user, or log in on another machine
+   and copy its `~/.codex/auth.json` to `/data/router/codex/home/auth.json` (owner 568, mode
+   0600).
 5. Check: `GET /v1/models` lists `codex-gpt`; one short chat from loopback or with the admin
    key answers; `/metrics` shows `abhoth_codex_sessions_started_total 1`. A 503 saying "Codex
-   is not logged in" means step 3 is missing.
+   is not logged in" means step 4 is missing.
 6. Rollback: `"enabled": false` (hot reload), or the previous image.
 
 ### 21.7 What the reference projects taught

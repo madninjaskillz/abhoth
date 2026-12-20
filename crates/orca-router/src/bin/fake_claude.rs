@@ -26,8 +26,52 @@ impl Rec {
     }
 }
 
+/// `claude auth status --json` and `claude auth logout`. Signed in = `CLAUDE_CODE_OAUTH_TOKEN`
+/// set (`oauth_token`), or `$HOME/.fake-claude-login` present (`claude.ai`, with an account and
+/// a field that must never be passed on). `logout` removes that file. Each call is appended to
+/// `$HOME/fake-auth-record.jsonl`.
+fn auth_mode(args: &[String]) -> ! {
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let mut rec = Rec(std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("fake-auth-record.jsonl"))
+        .ok());
+    let token = std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok();
+    rec.put(json!({"argv": args, "token": token,
+                   "apiKey": std::env::var("ANTHROPIC_API_KEY").ok()}));
+    let login = home.join(".fake-claude-login");
+    match args.get(1).map(String::as_str) {
+        Some("logout") => {
+            let _ = std::fs::remove_file(&login);
+            println!("Successfully logged out from your Anthropic account.");
+            std::process::exit(0);
+        }
+        Some("status") => {
+            let v = if token.is_some() {
+                json!({"loggedIn": true, "authMethod": "oauth_token", "apiProvider": "firstParty"})
+            } else if login.is_file() {
+                json!({"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                       "email": "op@example.com", "orgName": "Op", "subscriptionType": "max",
+                       "accessToken": "sk-ant-oat01-never-shown"})
+            } else {
+                json!({"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"})
+            };
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            std::process::exit(if v["loggedIn"] == true { 0 } else { 1 });
+        }
+        _ => {
+            eprintln!("fake claude: unknown auth command");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("auth") {
+        auth_mode(&args);
+    }
     let arg = |name: &str| {
         args.iter()
             .position(|a| a == name)

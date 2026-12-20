@@ -17,7 +17,7 @@
 //! - **Rate limits:** a rejected request marks the subscription limited until its reset;
 //!   requests then wait up to `rateLimitWaitSeconds` for it, else get 429 + Retry-After.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -107,14 +107,6 @@ pub async fn send(
     .await
 }
 
-/// The engine's directory: `work/` (the CLI's empty cwd) and `prompts/` (system prompt files).
-fn base_dir(cfg: &ClaudeConfig) -> PathBuf {
-    cfg.work_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("abhoth-claude"))
-}
-
 /// The CLI's arguments for a request (no secrets: the token goes in the environment).
 pub fn cli_args(cfg: &ClaudeConfig, p: &Prepared, prompt_file: &Path) -> Vec<String> {
     let mut a: Vec<String> = [
@@ -174,7 +166,7 @@ struct Session {
 
 impl Session {
     fn spawn(cfg: &ClaudeConfig, p: &Prepared, id: &str) -> std::io::Result<Session> {
-        let base = base_dir(cfg);
+        let base = cfg.base_dir();
         let work = base.join("work");
         let prompts = base.join("prompts");
         std::fs::create_dir_all(&work)?;
@@ -187,41 +179,16 @@ impl Session {
         write_private(&prompt_path, &system)?;
         let prompt = TempFile(prompt_path);
 
-        let token = match cfg.oauth_token_file.as_deref() {
-            Some(f) => {
-                let t = std::fs::read_to_string(f).map_err(|e| {
-                    std::io::Error::new(e.kind(), format!("oauthTokenFile {f}: {e}"))
-                })?;
-                Some(t.trim().to_string()).filter(|t| !t.is_empty())
-            }
-            None => None,
-        };
-
         let mut cmd = Command::new(&cfg.command);
         cmd.args(cli_args(cfg, p, &prompt.0))
             .current_dir(&work)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            // the subscription, never an API key that happens to be in the router's env
-            .env_remove("ANTHROPIC_API_KEY")
-            .env_remove("ANTHROPIC_AUTH_TOKEN")
-            // not a nested Claude Code session (when the router runs under one)
-            .env_remove("CLAUDECODE")
-            .env_remove("CLAUDE_CODE_ENTRYPOINT")
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+            .kill_on_drop(true);
+        let token = super::cli_env(cfg, &mut cmd)?;
         if let Some(n) = p.max_tokens {
             cmd.env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", n.to_string());
-        }
-        if let Some(t) = &token {
-            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
-        }
-        if let Some(h) = cfg.home.as_deref().filter(|h| !h.is_empty()) {
-            std::fs::create_dir_all(h)
-                .map_err(|e| std::io::Error::new(e.kind(), format!("home {h}: {e}")))?;
-            // HOME alone decides where the CLI keeps its files
-            cmd.env("HOME", h).env_remove("CLAUDE_CONFIG_DIR");
         }
         #[cfg(windows)]
         {

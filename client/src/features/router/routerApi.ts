@@ -15,6 +15,7 @@ import type {
   Approvals, Draft, DraftSource, FitAnswer, InstalledPkg, PackageDetail, PackageSummary, Report, StoreInfo, StoreJob, TestRun,
 } from "./forms/engineStoreModel";
 import type { StageServerView } from "./stageModel";
+import type { EngineLogin, LoginRun, SubEngine, SubscriptionsView } from "./forms/subscriptionModel";
 
 /** Where the admin API is and how calls authenticate. */
 export interface RouterTransport {
@@ -136,6 +137,14 @@ export const routerApi = {
   gatewayCheck: (text: string) => call<GatewayCheck>("POST", `${R()}/gateway/check`, { text }),
   gatewaySave: (text: string, rev: string, reason: string) =>
     call<GatewayCheck & { reloaded: boolean; reloadError?: string }>("PUT", `${R()}/gateway`, { text, reason }, { "If-Match": `"${rev}"` }),
+  // The subscription engines' sign-in (Codex device code, Claude token) and sign-out.
+  subscriptions: () => call<SubscriptionsView>("GET", `${R()}/subscriptions`),
+  subscriptionCheck: (engine: SubEngine) => call<EngineLogin>("POST", `${R()}/subscriptions/${engine}/check`, {}),
+  subscriptionLogout: (engine: SubEngine) => call<{ ok: boolean; status: EngineLogin; notes?: string[] }>("POST", `${R()}/subscriptions/${engine}/logout`, {}),
+  codexLoginStart: () => call<LoginRun>("POST", `${R()}/subscriptions/codex/login`, {}),
+  codexLogin: () => call<LoginRun>("GET", `${R()}/subscriptions/codex/login`),
+  codexLoginCancel: () => call<LoginRun>("DELETE", `${R()}/subscriptions/codex/login`),
+  claudeToken: (token: string) => call<{ ok: boolean; path: string; status: EngineLogin }>("POST", `${R()}/subscriptions/claude/token`, { token }),
   // The router's own admin keys.
   adminKeys: () => call<{ keys: AdminKey[]; local: boolean }>("GET", `${R()}/admin-keys`),
   createAdminKey: (name: string) => call<NewAdminKey>("POST", `${R()}/admin-keys`, { name }),

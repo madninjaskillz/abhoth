@@ -13,6 +13,7 @@ import {
   claudeForm, claudeValue, codexForm, codexValue, deployments, gatewayText, modelBadges, modelForm, modelValue, obj, str, upstreamForm, upstreamValue, validateClaude, validateModel,
   validateUpstream, withDeployment, type ClaudeForm, type CodexForm, type Errors, type GatewayDoc, type ModelForm, type Obj, type UpstreamForm,
 } from "./formModel";
+import { EngineLoginPanel } from "./SubscriptionLogin";
 import { Check2, Field, FormDialog, Grid, ReviewDialog, RowActions, SectionHead, Select, Text, area, errText, hasErrors, type Review } from "./formKit";
 
 const KEY = ["router-gateway"];
@@ -262,13 +263,14 @@ function UpstreamDialog({ state, existing, busy, error, onClose, onSubmit }: { s
 }
 
 /** One subscription engine's settings (the Claude block or the Codex block). */
-function SubscriptionBlock({ id, title, blurb, routesHint, f, setF, errs, children }: {
-  id: string; title: string; blurb: string; routesHint: string; f: ClaudeForm; setF: (f: ClaudeForm) => void; errs: Errors; children?: ReactNode;
+function SubscriptionBlock({ id, title, blurb, routesHint, f, setF, errs, login, children }: {
+  id: string; title: string; blurb: string; routesHint: string; f: ClaudeForm; setF: (f: ClaudeForm) => void; errs: Errors; login?: ReactNode; children?: ReactNode;
 }) {
   const set = (k: keyof ClaudeForm) => (v: string) => setF({ ...f, [k]: v });
   return (
     <div className="space-y-3">
       <SectionHead title={title} blurb={blurb} />
+      {login}
       <Grid>
         <Check2 checked={f.enabled} onChange={(v) => setF({ ...f, enabled: v })} label="Enabled" testid={`${id}-enabled`} />
         <Field label="Who may use it" hint="admins (default), users, anonymous or keys:<names>." error={errs.access}>
@@ -310,6 +312,7 @@ function SubscriptionsSection({ data, submit, busy, error }: SectionProps) {
         f={f}
         setF={setF}
         errs={errs}
+        login={<EngineLoginPanel engine="claude" />}
       />
       <SubscriptionBlock
         id="codex"
@@ -319,6 +322,7 @@ function SubscriptionsSection({ data, submit, busy, error }: SectionProps) {
         f={cx}
         setF={(v) => setCx({ ...cx, ...v })}
         errs={cxErrs}
+        login={<EngineLoginPanel engine="codex" />}
       >
         <Field label="Login folder (CODEX_HOME)" hint="Where the engine's auth.json lives; empty = the router's ~/.codex." wide>
           <Text value={cx.codexHome} onChange={(v) => setCx({ ...cx, codexHome: v })} mono testid="codex-home" />

@@ -5,7 +5,11 @@
 //! - `expect` + `method` + `result` (or `error`): read stdin until a request for `method`,
 //!   answer it with that result (or error), echoing its id;
 //! - `request` + `message`: send a server request (an id is added), wait for its answer;
+//! - `account`: as `expect` for `account/read`, answered from `auth.json` in `$CODEX_HOME`
+//!   (signed in when it exists);
 //! - `sleep` + `ms`; `stderr` + `text`; `exit` + `code`; `hang` (sleep for an hour).
+//!
+//! `login` and `logout` as the first argument play the sign-in instead ([`login_mode`]).
 //!
 //! `--fake-record <file>`: append what it saw (argv, cwd, env of interest, stdin lines) as
 //! JSONL, flushed per line, so a test can read it even after the process was killed.
@@ -27,8 +31,70 @@ impl Rec {
     }
 }
 
+/// `codex login --device-auth` and `codex logout`, in `$CODEX_HOME`. Everything it sees is
+/// appended to `$CODEX_HOME/fake-login-record.jsonl`. `login` plays
+/// `$CODEX_HOME/fake-login.txt`: each line is printed as it is (to stdout), except `@sleep MS`,
+/// `@stderr TEXT`, `@auth` (writes `auth.json`), `@exit CODE` and `@hang`; at the end it exits
+/// 0. Without the file it prints a device code, waits 300 ms, signs in and exits 0. `logout`
+/// removes `auth.json`.
+fn login_mode(args: &[String]) -> ! {
+    let home = std::path::PathBuf::from(std::env::var("CODEX_HOME").unwrap_or_default());
+    let mut rec = Rec(std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join("fake-login-record.jsonl"))
+        .ok());
+    let env = |k: &str| std::env::var(k).ok();
+    rec.put(json!({
+        "argv": args,
+        "env": {
+            "CODEX_HOME": env("CODEX_HOME"),
+            "OPENAI_API_KEY": env("OPENAI_API_KEY"),
+            "NO_COLOR": env("NO_COLOR"),
+        },
+    }));
+    let auth = home.join("auth.json");
+    if args[0] == "logout" {
+        if std::fs::remove_file(&auth).is_ok() {
+            println!("Successfully logged out");
+        } else {
+            println!("Not logged in");
+        }
+        std::process::exit(0);
+    }
+    let script = std::fs::read_to_string(home.join("fake-login.txt")).unwrap_or_else(|_| {
+        "\u{1b}[1mWelcome to Codex\u{1b}[0m\n\
+         1. Open this link in your browser and sign in to your account\n   \
+         https://auth.openai.com/codex/device\n\n\
+         2. Enter this one-time code (expires in 15 minutes)\n   ABCD-12345\n\
+         @sleep 300\n@auth\nSuccessfully logged in\n"
+            .into()
+    });
+    let mut out = std::io::stdout();
+    for line in script.lines() {
+        let (d, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match d {
+            "@sleep" => std::thread::sleep(Duration::from_millis(rest.parse().unwrap_or(0))),
+            "@stderr" => eprintln!("{rest}"),
+            "@auth" => {
+                let _ = std::fs::write(&auth, r#"{"tokens": {"access_token": "fake-secret"}}"#);
+            }
+            "@exit" => std::process::exit(rest.parse().unwrap_or(1)),
+            "@hang" => std::thread::sleep(Duration::from_secs(3600)),
+            _ => {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
+        }
+    }
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("login" | "logout")) {
+        login_mode(&args);
+    }
     let arg = |name: &str| {
         args.iter()
             .position(|a| a == name)
@@ -81,8 +147,20 @@ fn main() {
             continue;
         };
         match d {
-            "expect" => {
-                let method = v["method"].as_str().unwrap_or("");
+            "expect" | "account" => {
+                let method = v["method"].as_str().unwrap_or("account/read");
+                // `account`: answer account/read from `auth.json` in CODEX_HOME
+                let mut v = v.clone();
+                if d == "account" {
+                    let home = std::env::var("CODEX_HOME").unwrap_or_default();
+                    let signed = std::path::Path::new(&home).join("auth.json").is_file();
+                    v["result"] = if signed {
+                        json!({"account": {"type": "chatgpt", "email": "op@example.com",
+                                           "planType": "pro"}, "requiresOpenaiAuth": true})
+                    } else {
+                        json!({"account": null, "requiresOpenaiAuth": true})
+                    };
+                }
                 while let Some(m) = read_line(&mut rec) {
                     if m.get("method").and_then(Value::as_str) == Some(method)
                         && m.get("id").is_some()

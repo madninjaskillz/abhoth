@@ -35,6 +35,7 @@ pub mod server;
 pub mod slots;
 pub mod state;
 pub mod status;
+pub mod sublogin;
 #[cfg(any(feature = "claude-engine", feature = "codex-engine"))]
 pub mod subscription;
 pub mod switch;
@@ -53,6 +54,8 @@ pub struct Extensions {
     /// The Codex engine's sessions, queue and rate-limit state (kept across reloads).
     #[cfg(feature = "codex-engine")]
     pub codex: codex::engine::Engine,
+    /// Sign-ins started from the admin pages and the last login checks (crate::sublogin).
+    pub logins: sublogin::Logins,
 }
 
 impl Extensions {
@@ -67,6 +70,7 @@ impl Extensions {
             claude: claude::engine::Engine::default(),
             #[cfg(feature = "codex-engine")]
             codex: codex::engine::Engine::default(),
+            logins: sublogin::Logins::default(),
         }
     }
 

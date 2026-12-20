@@ -17,7 +17,6 @@
 //! - **Cancellation:** the CLI is killed when the client goes away, at the timeout, and when
 //!   the answer is complete.
 
-use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -41,16 +40,6 @@ pub type Engine = subscription::Engine;
 
 /// After a tool call, how long further calls of the same answer may take to arrive.
 pub const TOOL_SETTLE: Duration = Duration::from_millis(300);
-
-/// Environment variables never passed on: API keys (the subscription only) and the markers a
-/// Codex that started the router sets for its shells.
-const STRIPPED_ENV: &[&str] = &[
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-    "CODEX_THREAD_ID",
-    "CODEX_SANDBOX",
-    "CODEX_SANDBOX_NETWORK_DISABLED",
-];
 
 fn pick(st: &AppState) -> &subscription::Engine {
     &st.ext.codex
@@ -121,14 +110,6 @@ pub async fn send(
     .await
 }
 
-/// The engine's directory; the CLI runs in its empty `work/`.
-fn base_dir(cfg: &CodexConfig) -> PathBuf {
-    cfg.work_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("abhoth-codex"))
-}
-
 /// The CLI's arguments (the rest of the setup goes over JSON-RPC).
 pub fn cli_args(cfg: &CodexConfig) -> Vec<String> {
     let mut a = vec!["app-server".to_string()];
@@ -160,7 +141,7 @@ struct Session {
 
 impl Session {
     fn spawn(cfg: &CodexConfig, p: &Prepared) -> std::io::Result<Session> {
-        let work = base_dir(cfg).join("work");
+        let work = cfg.base_dir().join("work");
         std::fs::create_dir_all(&work)?;
         let mut cmd = Command::new(&cfg.command);
         cmd.args(cli_args(cfg))
@@ -169,15 +150,7 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        for k in STRIPPED_ENV {
-            cmd.env_remove(k);
-        }
-        let home = cfg.codex_home.clone().filter(|h| !h.is_empty());
-        if let Some(h) = &home {
-            std::fs::create_dir_all(h)
-                .map_err(|e| std::io::Error::new(e.kind(), format!("codexHome {h}: {e}")))?;
-            cmd.env("CODEX_HOME", h);
-        }
+        let home = super::cli_env(cfg, &mut cmd)?;
         #[cfg(windows)]
         {
             // no console window per request
@@ -358,7 +331,7 @@ impl Session {
                 status: 503,
                 kind: "upstream_auth_error".into(),
                 message: format!(
-                    "Codex is not logged in (CODEX_HOME {home}): log in there with `codex login --device-auth`"
+                    "Codex is not logged in (CODEX_HOME {home}): sign in on the router admin page (Subscriptions & slots), or there with `codex login --device-auth`"
                 ),
             }));
         }

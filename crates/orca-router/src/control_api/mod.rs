@@ -255,6 +255,7 @@ fn admin_only_read(sub: &str) -> bool {
         || first == "admin-keys"
         || first == "service-keys"
         || first == "gateway"
+        || first == "subscriptions"
         || first == "inventory"
         || first == "bridges"
         || first == "hf"

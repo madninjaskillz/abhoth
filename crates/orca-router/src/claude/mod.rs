@@ -110,6 +110,93 @@ impl Default for ClaudeConfig {
     }
 }
 
+impl ClaudeConfig {
+    /// The engine's directory: `work/` (the CLI's empty cwd), `prompts/` (system prompt files)
+    /// and `oauth-token` (a token saved from the admin pages).
+    pub fn base_dir(&self) -> std::path::PathBuf {
+        self.work_dir
+            .as_deref()
+            .filter(|d| !d.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("abhoth-claude"))
+    }
+
+    /// Where the admin pages save a `claude setup-token` token: `oauthTokenFile` when it is
+    /// set, else `<workDir>/oauth-token`.
+    pub fn token_target(&self) -> std::path::PathBuf {
+        match self
+            .oauth_token_file
+            .as_deref()
+            .filter(|f| !f.trim().is_empty())
+        {
+            Some(f) => std::path::PathBuf::from(f),
+            None => self.base_dir().join(SAVED_TOKEN),
+        }
+    }
+
+    /// The token file the CLI gets its `CLAUDE_CODE_OAUTH_TOKEN` from: `oauthTokenFile`
+    /// (which must exist), else a token saved from the admin pages if there is one; none = the
+    /// CLI's own login.
+    pub fn token_file(&self) -> Option<std::path::PathBuf> {
+        if self
+            .oauth_token_file
+            .as_deref()
+            .is_some_and(|f| !f.trim().is_empty())
+        {
+            return Some(self.token_target());
+        }
+        let saved = self.base_dir().join(SAVED_TOKEN);
+        saved.is_file().then_some(saved)
+    }
+
+    /// `home`, if set (none = the router's own HOME).
+    pub fn cli_home(&self) -> Option<String> {
+        self.home
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+    }
+}
+
+/// The file name of a token saved from the admin pages, in the engine's `workDir`.
+pub const SAVED_TOKEN: &str = "oauth-token";
+
+/// The environment of every Claude CLI the router starts (sessions, its login checks): API keys
+/// and nested-session markers removed, `HOME` set to `home` (created if missing), and the
+/// token file's token as `CLAUDE_CODE_OAUTH_TOKEN`. Returns the token (to scrub from errors).
+pub fn cli_env(
+    cfg: &ClaudeConfig,
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<Option<String>> {
+    // the subscription, never an API key that happens to be in the router's env
+    cmd.env_remove("ANTHROPIC_API_KEY")
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        // not a nested Claude Code session (when the router runs under one)
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    let token = match cfg.token_file() {
+        Some(f) => {
+            let t = std::fs::read_to_string(&f).map_err(|e| {
+                std::io::Error::new(e.kind(), format!("oauthTokenFile {}: {e}", f.display()))
+            })?;
+            Some(t.trim().to_string()).filter(|t| !t.is_empty())
+        }
+        None => None,
+    };
+    if let Some(t) = &token {
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+    }
+    if let Some(h) = cfg.cli_home() {
+        crate::sublogin::ensure_dir(std::path::Path::new(&h))
+            .map_err(|e| std::io::Error::new(e.kind(), format!("home {h}: {e}")))?;
+        // HOME alone decides where the CLI keeps its files
+        cmd.env("HOME", &h).env_remove("CLAUDE_CONFIG_DIR");
+    }
+    Ok(token)
+}
+
 impl Upstream {
     /// A subscription engine's virtual card (the Claude engine's or the Codex engine's): no URL
     /// to dial, no engine process to manage.
