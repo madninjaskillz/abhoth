@@ -391,6 +391,15 @@ fn engine_containers(hj: &Value) -> Vec<(String, Option<u64>, Value)> {
         .unwrap_or_default()
 }
 
+/// The engine a request-logging container runs, from its name. Every engine that writes a
+/// ninfer-format request log was labelled "ninfer"; the others name themselves.
+fn engine_of(name: &str) -> &'static str {
+    ["vxd", "sfnx", "strata"]
+        .into_iter()
+        .find(|e| name.starts_with(e))
+        .unwrap_or("ninfer")
+}
+
 /// host.json + the request logs → the `models` section and the tok/s readings. Reads the
 /// logs (blocking).
 pub fn models_section(
@@ -433,7 +442,7 @@ pub fn models_section(
             if let Err(e) = log.read(&map_path(path, path_map)) {
                 m["error"] = json!(format!("request log: {e}"));
             }
-            m["engine"] = json!("ninfer");
+            m["engine"] = json!(engine_of(&name));
             if let (Value::Object(o), Value::Object(s)) = (&mut m, log.summary(now)) {
                 o.extend(s);
             }
@@ -948,6 +957,13 @@ mod tests {
         assert_eq!(m["total_tok_s"], 0.0);
         let ids: Vec<String> = r.iter().map(|(i, _)| i.to_string()).collect();
         assert_eq!(ids, vec!["engine.ninfer-a.tok_s", "engine.all.tok_s"]);
+    }
+
+    #[test]
+    fn logging_engines_are_labelled_by_name() {
+        assert_eq!(engine_of("ninfer-a"), "ninfer");
+        assert_eq!(engine_of("vxd-b"), "vxd");
+        assert_eq!(engine_of("sfnx-ab"), "sfnx");
     }
 
     #[test]
