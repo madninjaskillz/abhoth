@@ -1,0 +1,152 @@
+# Model cards, reviewed by the user on 2026-12-20 (LAYOUTS-V2.md 4.4).
+# Each table goes into the live router config as [models.<id>.card].
+# "fast" (Jeveration on the CPU) is renamed jeveration-cpu, so it no longer clashes with the
+# team alias "fast".
+
+# ── Chat models ──
+
+[models.swift-qwen4-35b-a3b.card]
+summary = "Main local model: Qwen4 35B-A3B (UkisAI Swift build); fast MoE, good all-round coder and agent."
+strengths = ["agentic coding and tool use", "long multi-step tasks", "fast for its size (3B active)", "reads images"]
+weaknesses = ["less careful than Claude on subtle reviews", "can over-edit when the brief is loose"]
+prompt_tips = ["give a clear 'done' condition and the test command", "keep briefs self-contained"]
+licence = "Apache-2.0 (Qwen base)"
+
+[models.qwen4-35b-a3b.card]
+summary = "Qwen4 35B-A3B, stock build; the same model as Swift without its tuning."
+strengths = ["general coding and chat", "tool use", "reads images"]
+weaknesses = ["slower and less tuned than the Swift build in our runs"]
+licence = "Apache-2.0"
+
+[models."muse-glimmer-1.5-30b".card]
+summary = "Muse Glimmer 1.5 30B (trial, on VoltaXceed): reasoning model with effort levels, 128K context."
+strengths = ["long context (131K)", "reasoning effort from none to xhigh", "reads images"]
+weaknesses = ["trial build: behaviour may change", "one lane per card, so parallel agents queue"]
+prompt_tips = ["use effort low for quick lookups, high for planning"]
+licence = "Apache-2.0"
+
+[models.flash-next.card]
+summary = "Qwen3.8 Flash Next: fast mid-size model."
+strengths = ["quick answers", "reads images"]
+weaknesses = ["older generation than Qwen4"]
+licence = "Apache-2.0"
+
+[models.inkling2-mini.card]
+summary = "Inkling 2 Mini: small, quick to load (~30 s); good for simple research and summaries."
+strengths = ["fast load and answers", "cheap helper for searches", "reads images"]
+weaknesses = ["weak on long multi-file changes", "small context compared with the big models"]
+licence = "Apache-2.0"
+
+[models.caveling2-mini.card]
+summary = "Caveling 2 Mini: small, quick model; a good 'fast' alias for helpers that read and report."
+strengths = ["fast", "fine for research, writing short text, QA notes", "reads images"]
+weaknesses = ["not for large code changes"]
+licence = "Apache-2.0"
+
+[models.dense-pi-abl-v3fork.card]
+summary = "Dense Qwen3.8-27B, Pi-adapted and abliterated (v3 file, 'merged' build): dense, refuses little."
+strengths = ["dense 27B: careful step-by-step work", "tuned for the Pi tool profile", "few refusals"]
+weaknesses = ["abliterated: weaker safety judgement, do not use for user-facing text without review", "slower than the MoE models"]
+licence = "Apache-2.0 base"
+
+[models.dense-pi-abl.card]
+summary = "Dense Qwen3.8-27B, Pi-adapted and abliterated (original file); not loaded on request."
+strengths = ["dense 27B: careful step-by-step work", "tuned for the Pi tool profile", "few refusals"]
+weaknesses = ["the router never loads it on request: an admin must switch to a layout with it"]
+licence = "Apache-2.0 base"
+
+[models.claude-opus.card]
+summary = "Claude Opus through the subscription CLI: the strongest planner and reviewer; slow and metered."
+strengths = ["hard design and debugging", "careful reviews", "long context (400K)"]
+weaknesses = ["uses the subscription's limits", "slower than local models", "needs the internet"]
+prompt_tips = ["use for the decisions that matter, not for routine edits"]
+licence = "Anthropic subscription terms"
+
+[models.claude-sonnet.card]
+summary = "Claude Sonnet through the subscription CLI: the reviewer's default; strong and quicker than Opus."
+strengths = ["code review", "precise edits", "long context (400K)"]
+weaknesses = ["uses the subscription's limits", "needs the internet"]
+licence = "Anthropic subscription terms"
+
+[models.claude-haiku.card]
+summary = "Claude Haiku through the subscription CLI: quick and cheap for small text jobs."
+strengths = ["fast", "short writing, summaries, classification"]
+weaknesses = ["not for large code changes", "uses the subscription's limits"]
+licence = "Anthropic subscription terms"
+
+# ── Image ──
+
+[models.qwen-image.card]
+summary = "Qwen-Image 2.1 on ComfyUI: the best local image model; renders text in images well; edits."
+strengths = ["legible text and signs in the image", "follows long prompts closely", "concept art, illustrations, UI mock-ups", "image edits with reference images"]
+weaknesses = ["about 1 MP per image, so upscale for large art", "pixel art comes out anti-aliased: downscale with nearest-neighbour", "slower than Jeveration"]
+prompt_tips = ["describe subject, style, composition and lighting in plain sentences", "put wanted text in quotes", "for sprites ask for a plain background and resize afterwards"]
+sizes = ["1024x1024", "1184x896", "896x1184", "1248x832", "832x1248", "1376x768", "768x1376"]
+edits = true
+licence = "Apache-2.0"
+
+[models.qwen-image-uncensored.card]
+summary = "Qwen-Image 2.1 with an uncensored text encoder: as qwen-image, with fewer refusals."
+strengths = ["as qwen-image", "fewer refusals of mature themes"]
+weaknesses = ["as qwen-image", "keep to what the project needs; review outputs before shipping"]
+sizes = ["1024x1024", "1184x896", "896x1184", "1248x832", "832x1248", "1376x768", "768x1376"]
+edits = true
+licence = "Apache-2.0 base"
+
+[models.jeveration-cpu.card]
+summary = "Jeveration (CPU): very quick small images for rough concepts and thumbnails."
+strengths = ["about 3 seconds per image", "good for many quick variations", "runs on the CPU, so no GPU is taken"]
+weaknesses = ["small images (512x512)", "weak text rendering", "less detail than qwen-image"]
+prompt_tips = ["short prompts; use it to explore, then redo the chosen idea with qwen-image"]
+sizes = ["512x512"]
+edits = true
+licence = "MIT"
+
+# ── Video ──
+
+[models.ltxv-2b-distilled.card]
+summary = "LTX-Video 2B distilled on ComfyUI: short clips from a prompt or an image; quick for video."
+strengths = ["short clips in minutes", "image-to-video for animating a still"]
+weaknesses = ["a few seconds per clip", "low resolution", "motion can smear; hands and text break"]
+prompt_tips = ["describe one simple motion and the camera move", "start from a good still for consistency"]
+sizes = ["768x512", "about 5 s at 24 fps"]
+licence = "LTX-Video open weights licence"
+
+# ── Music ──
+
+[models.stable-audio-3-medium.card]
+summary = "Stable Audio 3 (medium) on our CPU service: instrumental music, loops and sound effects from text; no vocals."
+strengths = ["loops and beds for games", "short sound effects", "follows genre, instruments and tempo words"]
+weaknesses = ["no sung vocals or lyrics", "on the CPU: a track takes minutes", "long pieces lose structure: make sections and join them"]
+prompt_tips = ["genre, mood, instruments, tempo in bpm, and 'loopable' for loops", "use negative for 'vocals, drums' to keep them out", "never name songs or artists"]
+sizes = ["up to about 3 minutes"]
+licence = "Stability AI Community License"
+
+# ── Speech ──
+
+[models.kokoro.card]
+summary = "Kokoro: small, quick, clear English text-to-speech with many voices."
+strengths = ["fast", "clear narration", "several voices"]
+weaknesses = ["little emotion", "no voice cloning"]
+prompt_tips = ["write numbers and abbreviations out as they should be said"]
+licence = "Apache-2.0"
+
+[models.chatterbox-nano.card]
+summary = "Chatterbox (nano): expressive text-to-speech; the Jarvis voice."
+strengths = ["more expressive than Kokoro", "voice cloning from a reference"]
+weaknesses = ["slower than Kokoro"]
+licence = "MIT"
+
+# ── Transcription ──
+
+[models.whisper-small-en-acft.card]
+summary = "Whisper small.en, FUTO ACFT fine-tune: English transcription tuned for short clips."
+strengths = ["short voice commands", "low latency on the GPU"]
+weaknesses = ["English only", "small model: names and jargon go wrong"]
+licence = "MIT (Whisper)"
+
+[models.faster-whisper-small-en.card]
+summary = "faster-whisper small.en on the CPU: English transcription without a GPU."
+strengths = ["no GPU needed", "longer recordings"]
+weaknesses = ["English only", "slower than the GPU one"]
+licence = "MIT"
