@@ -59,12 +59,25 @@ impl AgentHost for ReplAgentHost {
 pub const MAX_AGENT_MESSAGE_CHARS: usize = 50_000;
 
 /// The web UI's agent tabs and bars over the session's orchestrator.
+///
+/// A profile or mode change (entering Team mode, say) makes the session again, and with it a
+/// new orchestrator for its agent tools: [`WebAgentHost::adopt`] moves the tabs onto it, and
+/// the earlier orchestrators' agents stay listed (some may still be running).
 pub struct WebAgentHost {
-    orchestrator: Arc<AgentOrchestrator>,
-    config: OrcaConfig,
+    /// The orchestrator the Lead's agent tools spawn on now, and its manager.
+    current: std::sync::RwLock<(Arc<AgentOrchestrator>, Option<Arc<AgentManager>>)>,
+    /// Those of the sessions this one replaced, oldest first.
+    earlier: std::sync::Mutex<Vec<Arc<AgentOrchestrator>>>,
+    config: std::sync::RwLock<OrcaConfig>,
     in_turn: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// The session's manager: stopping the Lead also stops its background hand-offs.
-    manager: Option<Arc<AgentManager>>,
+    /// Where [`Self::attach`] publishes (an adopted orchestrator is attached there too).
+    attached: std::sync::Mutex<Option<Attached>>,
+}
+
+#[derive(Clone)]
+struct Attached {
+    bus: Arc<orca_core::live::LiveEventBus>,
+    decorate: Option<orca_webui::bridge::AgentsDecorator>,
 }
 
 impl WebAgentHost {
@@ -75,17 +88,79 @@ impl WebAgentHost {
         in_turn: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Self {
         Self {
-            orchestrator,
-            config,
+            current: std::sync::RwLock::new((orchestrator, None)),
+            earlier: std::sync::Mutex::new(Vec::new()),
+            config: std::sync::RwLock::new(config),
             in_turn,
-            manager: None,
+            attached: std::sync::Mutex::new(None),
         }
     }
 
     /// The session's manager (its background hand-offs stop with the Lead).
-    pub fn with_manager(mut self, manager: Arc<AgentManager>) -> Self {
-        self.manager = Some(manager);
+    pub fn with_manager(self, manager: Arc<AgentManager>) -> Self {
+        self.current.write().unwrap_or_else(|e| e.into_inner()).1 = Some(manager);
         self
+    }
+
+    /// The orchestrator the tabs follow now.
+    pub fn orchestrator(&self) -> Arc<AgentOrchestrator> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+
+    fn manager(&self) -> Option<Arc<AgentManager>> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+
+    /// Every orchestrator of this tab, the current one first.
+    fn orchestrators(&self) -> Vec<Arc<AgentOrchestrator>> {
+        let mut all = vec![self.orchestrator()];
+        all.extend(
+            self.earlier
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .rev()
+                .cloned(),
+        );
+        all
+    }
+
+    /// The session was made again (profile or mode change) with its own agent tools: follow
+    /// `manager`'s orchestrator from now on. Its numbering and letters carry on from the
+    /// current one, the earlier agents stay listed, and the bars are published at once.
+    pub fn adopt(self: &Arc<Self>, manager: Arc<AgentManager>, config: OrcaConfig) {
+        let next = manager.orchestrator().clone();
+        let previous = {
+            let mut cur = self.current.write().unwrap_or_else(|e| e.into_inner());
+            if Arc::ptr_eq(&cur.0, &next) {
+                cur.1 = Some(manager);
+                return;
+            }
+            next.continue_from(&cur.0);
+            std::mem::replace(&mut *cur, (next.clone(), Some(manager))).0
+        };
+        self.earlier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(previous);
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        let attached = self
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(a) = attached {
+            self.subscribe(&next, &a);
+            self.publish(&a);
+        }
     }
 
     /// Publish on `bus`: the agent bars whenever an agent changes (`OnAgentEvent` +
@@ -97,39 +172,71 @@ impl WebAgentHost {
         bus: Arc<orca_core::live::LiveEventBus>,
         decorate: Option<orca_webui::bridge::AgentsDecorator>,
     ) {
-        let me = Arc::downgrade(self);
-        let b = bus.clone();
-        self.orchestrator.subscribe(move |_| {
-            let Some(me) = me.upgrade() else { return };
-            if !b.is_active() {
-                return;
-            }
-            let mut agents = orca_webui::live::AgentHost::agents(&*me);
-            if let Some(d) = &decorate {
-                agents = d(agents);
-            }
-            b.publish(
-                orca_core::live::types::AGENTS,
-                serde_json::json!({ "agents": agents }),
-            );
-        });
-        self.orchestrator
-            .on_user_agent_replied(move |agent: &AgentContext, _note: &str| {
-                bus.publish(
-                    orca_core::live::types::NOTICE,
-                    serde_json::json!({"level": "info", "text": reply_notice(agent)}),
-                );
-            });
+        let a = Attached { bus, decorate };
+        *self.attached.lock().unwrap_or_else(|e| e.into_inner()) = Some(a.clone());
+        for o in self.orchestrators() {
+            self.subscribe(&o, &a);
+        }
     }
 
-    fn by_id(&self, id: &str) -> Option<Arc<AgentContext>> {
+    fn publish(&self, a: &Attached) {
+        if !a.bus.is_active() {
+            return;
+        }
+        let mut agents = orca_webui::live::AgentHost::agents(self);
+        if let Some(d) = &a.decorate {
+            agents = d(agents);
+        }
+        a.bus.publish(
+            orca_core::live::types::AGENTS,
+            serde_json::json!({ "agents": agents }),
+        );
+    }
+
+    fn subscribe(self: &Arc<Self>, o: &Arc<AgentOrchestrator>, a: &Attached) {
+        let me = Arc::downgrade(self);
+        let on_event = a.clone();
+        o.subscribe(move |_| {
+            if let Some(me) = me.upgrade() {
+                me.publish(&on_event);
+            }
+        });
+        let bus = a.bus.clone();
+        o.on_user_agent_replied(move |agent: &AgentContext, _note: &str| {
+            bus.publish(
+                orca_core::live::types::NOTICE,
+                serde_json::json!({"level": "info", "text": reply_notice(agent)}),
+            );
+        });
+    }
+
+    /// The agent and the orchestrator it belongs to.
+    fn owned(&self, id: &str) -> Option<(Arc<AgentOrchestrator>, Arc<AgentContext>)> {
         if id.is_empty() {
             return None;
         }
-        self.orchestrator
-            .get_all_agents()
-            .into_iter()
-            .find(|a| a.id == id)
+        self.orchestrators().into_iter().find_map(|o| {
+            let a = o.get_all_agents().into_iter().find(|a| a.id == id)?;
+            Some((o, a))
+        })
+    }
+
+    fn by_id(&self, id: &str) -> Option<Arc<AgentContext>> {
+        self.owned(id).map(|(_, a)| a)
+    }
+
+    /// Every agent of this tab (earlier orchestrators' too), each once.
+    fn all_agents(&self) -> Vec<Arc<AgentContext>> {
+        let mut seen = std::collections::HashSet::new();
+        let mut all = Vec::new();
+        for o in self.orchestrators().iter().rev() {
+            for a in o.get_all_agents() {
+                if seen.insert(a.id.clone()) {
+                    all.push(a);
+                }
+            }
+        }
+        all
     }
 }
 
@@ -203,12 +310,17 @@ pub fn to_live(agent_id: &str, e: &AgentTranscriptEntry) -> LiveAgentEntry {
 impl orca_webui::live::AgentHost for WebAgentHost {
     /// `BuildAgents`: the Lead's bar, then running helpers and the six most recent finished.
     fn agents(&self) -> Vec<LiveAgent> {
-        let o = &self.orchestrator;
+        let o = &self.orchestrator();
         // The model this conversation asks for now (its picker or /model), not the one the
         // session started with.
-        let model = o
-            .lead_model()
-            .or_else(|| self.config.lm_studio.primary_model().map(str::to_string));
+        let model = o.lead_model().or_else(|| {
+            self.config
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .lm_studio
+                .primary_model()
+                .map(str::to_string)
+        });
         let mut list = vec![LiveAgent {
             id: LEAD_ID.into(),
             letter: "L".into(),
@@ -225,7 +337,7 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             served_model: None,
             model_source: None,
         }];
-        let all = o.get_all_agents();
+        let all = self.all_agents();
         let mut finished: Vec<_> = all.iter().filter(|a| !a.is_active()).cloned().collect();
         finished.sort_by_key(|a| std::cmp::Reverse(a.completed_at()));
         let shown = all
@@ -314,7 +426,7 @@ impl orca_webui::live::AgentHost for WebAgentHost {
                 )),
             );
         }
-        let Some(a) = self.by_id(agent_id) else {
+        let Some((owner, a)) = self.owned(agent_id) else {
             return LiveAgentMessageResult::new(
                 false,
                 "notFound",
@@ -322,7 +434,7 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             );
         };
         let tag = a.tag();
-        match self.orchestrator.send_message(&a.id, text.trim()) {
+        match owner.send_message(&a.id, text.trim()) {
             AgentMessageResult::Queued => LiveAgentMessageResult::new(
                 true,
                 "queued",
@@ -349,16 +461,26 @@ impl orca_webui::live::AgentHost for WebAgentHost {
     }
 
     async fn cancel(&self, agent_id: &str) -> bool {
-        match self.by_id(agent_id) {
-            Some(a) => self.orchestrator.cancel_agent(&a.id),
+        match self.owned(agent_id) {
+            Some((owner, a)) => owner.cancel_agent(&a.id),
             None => false,
         }
     }
 
     fn cancel_lead_agents(&self) -> usize {
-        match &self.manager {
+        let now = match self.manager() {
             Some(m) => m.cancel_lead_work(),
-            None => self.orchestrator.cancel_lead_agents(),
-        }
+            None => self.orchestrator().cancel_lead_agents(),
+        };
+        // Agents the Lead started before the session was made again stop with it too.
+        let earlier: Vec<_> = self
+            .earlier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        now + earlier
+            .iter()
+            .map(|o| o.cancel_lead_agents())
+            .sum::<usize>()
     }
 }

@@ -3751,7 +3751,6 @@ async fn finished_agent_without_its_conversation_refuses_a_message() {
     assert_eq!(result(&agent), "done");
 }
 
-
 // ── the model an agent runs on (model_choice) ────────────────────────────────
 
 fn config_on(model: &str) -> OrcaConfig {
@@ -3827,9 +3826,15 @@ async fn parallel_agents_inherit_the_leads_model_unless_given_one() {
         },
     ];
     let agents = o.spawn_parallel(&batch, 0, &none()).await.unwrap();
-    assert_eq!(agents[0].model_choice().model.as_deref(), Some("qwen4-35b-a3b"));
+    assert_eq!(
+        agents[0].model_choice().model.as_deref(),
+        Some("qwen4-35b-a3b")
+    );
     assert_eq!(agents[0].model_choice().source, AgentModelSource::Lead);
-    assert_eq!(agents[1].model_choice().model.as_deref(), Some("caveling-2-mini"));
+    assert_eq!(
+        agents[1].model_choice().model.as_deref(),
+        Some("caveling-2-mini")
+    );
     assert_eq!(agents[1].model_choice().source, AgentModelSource::Spawn);
     let sent = models_sent(&client);
     assert!(sent.iter().any(|m| m.as_deref() == Some("qwen4-35b-a3b")));
@@ -3846,7 +3851,11 @@ async fn an_auto_lead_hands_auto_to_its_agents() {
     o.set_lead_model(Some("auto".into()));
     let c = spawn_at(&o, "Look around", "general", 0).await;
     assert_eq!(c.model_choice().model.as_deref(), Some("auto"));
-    assert!(models_sent(&client).iter().all(|m| m.as_deref() == Some("auto")));
+    assert!(
+        models_sent(&client)
+            .iter()
+            .all(|m| m.as_deref() == Some("auto"))
+    );
 }
 
 /// A follow-up (or a message from its tab) keeps the model the agent was spawned on, even
@@ -3954,4 +3963,44 @@ async fn the_sessions_model_pick_reaches_its_agents() {
     let c = spawn_at(&o, "Look around", "general", 0).await;
     assert_eq!(c.model_choice().model.as_deref(), Some("qwen4-35b-a3b"));
     assert_eq!(c.model_choice().source, AgentModelSource::Lead);
+}
+
+/// An agent type naming a model (a Team member's `model`, its alias resolved) that no provider
+/// builds a client for: in router mode its requests name that model, since the router serves
+/// them all by name. Before, they asked for the session's configured model, which the router
+/// may not have loaded (a 503 at once, and the member failed after one iteration).
+#[tokio::test]
+async fn a_type_model_is_asked_for_by_name_in_router_mode() {
+    let run = |router: bool| async move {
+        let client = FuncClient::stub("Done.");
+        let mut config = config_on("swift-default");
+        if router {
+            config.lm_studio.connection = Some("router".into());
+        }
+        let mut types = AgentTypeRegistry::new();
+        let mut def = AgentTypeDefinition::new("engineer", "builds", None, "general.md");
+        def.model = Some("muse-big".into());
+        types.register(def);
+        let o = AgentOrchestrator::new(
+            Arc::new(DefaultClientProvider::new(client.clone())),
+            config,
+            types,
+            std::env::temp_dir(),
+        );
+        let c = spawn_at(&o, "Build it", "engineer", 0).await;
+        assert_eq!(c.status(), AgentStatus::Completed);
+        models_sent(&client)
+    };
+    let sent = run(true).await;
+    assert!(!sent.is_empty());
+    assert!(
+        sent.iter().all(|m| m.as_deref() == Some("muse-big")),
+        "{sent:?}"
+    );
+    // Outside router mode the default client answers as before.
+    let sent = run(false).await;
+    assert!(
+        sent.iter().all(|m| m.as_deref() != Some("muse-big")),
+        "{sent:?}"
+    );
 }

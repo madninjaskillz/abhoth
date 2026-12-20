@@ -724,6 +724,22 @@ impl AgentOrchestrator {
         });
     }
 
+    /// Take over from the orchestrator of the session this one replaces (a profile or mode
+    /// change makes the session, and its orchestrator, again): agent numbers, letters and the
+    /// agent.maxAgents count carry on, so the new agents' tabs never reuse an earlier letter.
+    pub fn continue_from(&self, earlier: &AgentOrchestrator) {
+        if std::ptr::eq(self, earlier) {
+            return;
+        }
+        let e = earlier.create.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.create.lock().unwrap_or_else(|e| e.into_inner());
+        c.next_number = c.next_number.max(e.next_number);
+        c.scheduled = c.scheduled.max(e.scheduled);
+        if c.letters_used.len() < e.letters_used.len() {
+            c.letters_used = e.letters_used.clone();
+        }
+    }
+
     // ── caps ─────────────────────────────────────────────────────────────────
 
     /// Sub-agents created this session (each counts toward agent.maxAgents).
@@ -1830,6 +1846,16 @@ impl AgentOrchestrator {
         if let Some(model) = &type_def.model {
             match self.provider.client_for_model(model) {
                 Some(c) => return c,
+                // Router mode: the router serves every model and alias by name, so the
+                // default client asks for this one (a Team member's model). Without this the
+                // agent asked for the session's configured model, which the router may not
+                // have loaded (a 503 at once).
+                None if self.config().lm_studio.is_router() => {
+                    return Arc::new(super::client::PinnedModelClient::new(
+                        self.provider.default_client(),
+                        model.clone(),
+                    ));
+                }
                 None => tracing::warn!(
                     "Agent type {} requests model '{model}' but it could not be resolved; using default client.",
                     type_def.name

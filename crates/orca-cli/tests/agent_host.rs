@@ -334,3 +334,70 @@ async fn an_agent_with_no_model_on_a_router_gets_the_routers_pick() {
     assert!(!requests.is_empty());
     assert!(requests.iter().all(|r| r.body["model"] == "auto"));
 }
+
+/// A profile or mode change (entering Team mode) makes the session again with a new
+/// orchestrator for its agent tools: the tabs follow it, so agents the new Lead spawns get a
+/// tab and a bar, with letters that carry on from the earlier ones.
+#[tokio::test]
+async fn tabs_follow_the_orchestrator_of_a_session_made_again() {
+    let (o1, host, bus) = create(scripted(|_| "done".into()), "hands-on");
+    let first = o1.spawn_agent("before", "general").await;
+
+    let mut config = OrcaConfig::default();
+    config.lm_studio.models = vec!["m2".into()];
+    config.lm_studio.native_tool_calling = true;
+    config.agent.lead_mode = "hands-on".into();
+    let o2 = AgentOrchestrator::new(
+        Arc::new(DefaultClientProvider::new(Arc::new(scripted(|_| {
+            "done".into()
+        })))),
+        config.clone(),
+        AgentTypeRegistry::new(),
+        std::env::temp_dir(),
+    );
+    o2.set_use_streaming(true);
+    let published: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let p2 = published.clone();
+    let _sub = bus.subscribe(move |ev| {
+        if ev.kind == orca_core::live::types::AGENTS {
+            p2.lock().unwrap().push(ev.data.clone());
+        }
+    });
+    host.adopt(AgentManager::new(o2.clone()), config);
+    assert!(Arc::ptr_eq(&host.orchestrator(), &o2));
+
+    let second = o2.spawn_agent("after", "general").await;
+    assert_eq!(second.number, first.number + 1);
+    assert_ne!(second.letter(), first.letter());
+
+    // The bars list both agents, and the new one's events reached the browser.
+    let bars = host.agents();
+    let ids: Vec<_> = bars.iter().map(|b| b.id.clone()).collect();
+    assert!(
+        ids.contains(&first.id) && ids.contains(&second.id),
+        "{ids:?}"
+    );
+    assert_eq!(bars.iter().filter(|b| b.is_lead).count(), 1);
+    assert_eq!(bars[0].model.as_deref(), Some("m2"));
+    let seen = published.lock().unwrap().iter().any(|d| {
+        d["agents"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["id"] == second.id.as_str()))
+    });
+    assert!(seen, "an agents event lists the new session's agent");
+
+    // Both tabs open, whichever orchestrator ran the agent.
+    assert_eq!(
+        host.transcript(&second.id).await.unwrap().agent_id,
+        second.id
+    );
+    assert_eq!(host.transcript(&first.id).await.unwrap().agent_id, first.id);
+    assert_eq!(
+        host.send_message(&second.id, "more").await.outcome,
+        "notAccepting"
+    );
+
+    // Adopting the same orchestrator again changes nothing.
+    host.adopt(AgentManager::new(o2.clone()), OrcaConfig::default());
+    assert_eq!(host.agents().len(), 3);
+}

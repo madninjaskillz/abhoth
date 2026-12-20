@@ -205,14 +205,20 @@ fn client_factory() -> orca_webui::native::ClientFactory {
 }
 
 /// Start the live session over `session` with its sub-agents wired (`ToolWiring`): the agent
-/// tools, and the agent tabs and bars on `bus`.
+/// tools, and the agent tabs and bars on `bus`. Also returns the tabs' host, which a session
+/// made again (profile or mode change) hands its new agent tools to ([`WebAgentHost::adopt`]).
+///
+/// [`WebAgentHost::adopt`]: crate::agent_host::WebAgentHost::adopt
 fn start_live(
     mut session: AgentSession,
     services: &ToolServices,
     bus: Arc<LiveEventBus>,
     mode: &str,
     mut options: NativeOptions,
-) -> Arc<AgentLiveSession> {
+) -> (
+    Arc<AgentLiveSession>,
+    Option<Arc<crate::agent_host::WebAgentHost>>,
+) {
     let config_dir = orca_core::config::manager::default_config_dir();
     // The Tools tab's custom tools, registered again when it changes them (TOOLS.md).
     options.tool_sync.get_or_insert_with(|| {
@@ -253,10 +259,10 @@ fn start_live(
         options.client_factory = Some(client_factory());
     }
     let live = AgentLiveSession::start_with(session, bus.clone(), mode, options);
-    if let Some(host) = web_host {
+    if let Some(host) = &web_host {
         host.attach(bus, Some(live.agents_decorator()));
     }
-    live
+    (live, web_host)
 }
 
 fn clock() -> String {
@@ -443,7 +449,7 @@ pub async fn run_with(
         .start_mcp(&config, &cwd, &mut session.registry)
         .await;
     // The primary session's profile and mode are set where it was started, as in C#.
-    let primary = start_live(
+    let (primary, _) = start_live(
         session,
         &services,
         bus.clone(),
@@ -476,36 +482,51 @@ pub async fn run_with(
                     questions.clone(),
                     scope.clone(),
                 );
+                // The tabs' host, once started: a session made again gives it its agent tools.
+                let tabs: Arc<Mutex<Option<Arc<crate::agent_host::WebAgentHost>>>> =
+                    Arc::new(Mutex::new(None));
+                let tabs_for_rebuild = tabs.clone();
                 let rebuild: orca_webui::native::RebuildFn =
                     Arc::new(move |profile: Option<String>, mode: Option<String>| {
-                        let (base, keep, q, dir, sc) = (
+                        let (base, keep, q, dir, sc, tabs) = (
                             base.clone(),
                             keep.clone(),
                             q.clone(),
                             dir.clone(),
                             sc.clone(),
+                            tabs_for_rebuild.clone(),
                         );
                         Box::pin(async move {
                             let (config, overlay) =
                                 config_for(&base, profile.as_deref(), mode.as_deref()).await?;
                             let (mut session, svc) = browser_session(&config, &dir, &q, &sc)
                                 .map_err(|e| e.to_string())?;
-                            // The agent tools again (the tabs keep the first session's agents).
+                            // The agent tools again, on a new orchestrator: the tabs follow it
+                            // (they keep listing the earlier agents), or the agents this
+                            // session's Lead spawns would get no tab or bar.
                             let home = orca_core::config::manager::default_config_dir();
-                            if let Err(e) = crate::wire_agents(
+                            match crate::wire_agents(
                                 &mut session,
                                 &svc.agent_tools,
                                 Some(&home),
                                 true,
                                 None,
                             ) {
-                                tracing::warn!("rebuilt web UI session: no sub-agents: {e}");
+                                Ok(manager) => {
+                                    let host = tabs.lock().unwrap().clone();
+                                    if let Some(host) = host {
+                                        host.adopt(manager, session.config.clone());
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("rebuilt web UI session: no sub-agents: {e}")
+                                }
                             }
                             keep.lock().unwrap().push(svc);
                             Ok(Rebuilt { session, overlay })
                         })
                     });
-                let live = start_live(
+                let (live, host) = start_live(
                     s,
                     &svc,
                     bus,
@@ -517,6 +538,7 @@ pub async fn run_with(
                         ..Default::default()
                     },
                 );
+                *tabs.lock().unwrap() = host;
                 factory_services.lock().unwrap().push(svc);
                 live
             }
@@ -765,7 +787,7 @@ fn bench_options(
             });
             match session_logged(&config, Path::new(folder), log) {
                 Ok((s, svc)) => {
-                    let live = start_live(
+                    let (live, _) = start_live(
                         s,
                         &svc,
                         Arc::new(LiveEventBus::new()),

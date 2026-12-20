@@ -193,7 +193,11 @@ impl Tool for SpawnAgentTool {
         if let Some(to) = to.filter(|t| !t.trim().is_empty()) {
             return ToolResult::success(manager.run_follow_up_tool(to.trim(), &task, &ct).await);
         }
-        ToolResult::success(manager.run_spawn_tool(&task, agent_type, label, model, &ct).await)
+        ToolResult::success(
+            manager
+                .run_spawn_tool(&task, agent_type, label, model, &ct)
+                .await,
+        )
     }
 }
 
@@ -288,13 +292,13 @@ impl Tool for SpawnAgentsTool {
         let Some(manager) = self.handle.get() else {
             return ToolResult::error("Parallel agent spawning not configured.");
         };
-        let Some(Value::Array(entries)) = args.get("agents") else {
+        let Some(entries) = agents_arg(args) else {
             return ToolResult::error_with(
                 "'agents' must be an array of {task, agent_type} objects.",
                 ToolErrorCode::InvalidArguments,
             );
         };
-        let specs = parse_specs(entries);
+        let specs = parse_specs(&entries);
         if specs.is_empty() {
             return ToolResult::error_with(
                 "No valid agent specs \u{2014} each entry needs a non-empty 'task'.",
@@ -311,6 +315,19 @@ impl Tool for SpawnAgentsTool {
             Ok(digest) => ToolResult::success(digest),
             Err(e) => ToolResult::error(format!("Parallel spawn failed: {e}")),
         }
+    }
+}
+
+/// The `agents` argument as an array. Some models (Claude through the router's Claude engine,
+/// whose tools arrive over MCP) send a long nested array as a JSON string: that is accepted too.
+pub fn agents_arg(args: &Value) -> Option<Vec<Value>> {
+    match args.get("agents")? {
+        Value::Array(a) => Some(a.clone()),
+        Value::String(s) => match serde_json::from_str::<Value>(s.trim()).ok()? {
+            Value::Array(a) => Some(a),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -449,6 +466,18 @@ mod tests {
         assert_eq!(try_read_percent(&json!({"percent": true})), None);
         assert_eq!(try_read_percent(&json!({})), None);
         assert_eq!(try_read_percent(&json!([1])), None);
+    }
+
+    #[test]
+    fn agents_arg_takes_an_array_or_an_array_sent_as_a_json_string() {
+        let a = agents_arg(&json!({"agents": [{"task": "a"}]})).unwrap();
+        assert_eq!(a.len(), 1);
+        let s = agents_arg(&json!({"agents": "[{\"task\": \"a\"}, {\"task\": \"b\"}]"})).unwrap();
+        assert_eq!(parse_specs(&s).len(), 2);
+        assert!(agents_arg(&json!({"agents": "not json"})).is_none());
+        assert!(agents_arg(&json!({"agents": "{\"task\": \"a\"}"})).is_none());
+        assert!(agents_arg(&json!({"agents": 3})).is_none());
+        assert!(agents_arg(&json!({})).is_none());
     }
 
     #[test]
