@@ -47,14 +47,40 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
         .into_iter()
         .map(|t| t.name)
         .collect();
+    let aliases = model_aliases(&m.config).await;
     axum::Json(json!({
         "agents": team::list(&config_dir(&state)),
         "tools": tools,
         "kinds": WATCH_KINDS,
         "mode": m.config.agent.lead_mode,
         "teamMode": orca_core::agent::policies::is_team_lead(&m.config),
+        "aliases": aliases,
     }))
     .into_response()
+}
+
+/// The model aliases as the router resolves them now (LAYOUTS-V2.md 9.1): `{layout, aliases:
+/// {alias: model}, sources: {alias: "layout" | "default"}}`, or `{error}` when the router can't
+/// be asked; null outside router mode.
+async fn model_aliases(config: &orca_core::config::OrcaConfig) -> serde_json::Value {
+    let lm = &config.lm_studio;
+    if config.demo_mode || !lm.is_router() {
+        return serde_json::Value::Null;
+    }
+    match orca_core::router_mode::models_cached(
+        &lm.base_url,
+        &lm.resolve_api_key(),
+        &orca_core::router_mode::probe_client(),
+    )
+    .await
+    {
+        Ok(m) => json!({
+            "layout": m.layout,
+            "aliases": m.layout_aliases,
+            "sources": m.alias_sources,
+        }),
+        Err(e) => json!({ "error": e }),
+    }
 }
 
 async fn save(

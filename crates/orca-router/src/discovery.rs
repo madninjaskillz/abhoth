@@ -526,9 +526,10 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
     if !may_list {
         cards.clear();
     }
-    let (layout, layout_aliases) = match crate::available::active_layout(st) {
-        Some((l, a)) if may_list => (Some(l), a),
-        _ => (None, Default::default()),
+    let now = if may_list {
+        crate::available::aliases_now(st)
+    } else {
+        Default::default()
     };
     RouterModels {
         principal: p.map(Principal::label).unwrap_or_else(|| "anyone".into()),
@@ -536,8 +537,9 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
         claude,
         cards,
         rev: snap.config.rev.clone(),
-        layout,
-        layout_aliases,
+        layout: now.layout,
+        layout_aliases: now.aliases,
+        alias_sources: now.sources,
     }
 }
 

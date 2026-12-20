@@ -639,3 +639,59 @@ async fn key_requests_go_to_the_accounts_server_rate_limited_and_never_reach_a_c
     assert_ne!(resp.status(), 200);
     assert!(a.seen().is_empty() && b.seen().is_empty() && relay.seen().is_empty());
 }
+
+/// LAYOUTS-V2.md 9.1: with no layout active, the router-wide `[model_aliases]` defaults still
+/// resolve, in `/v1/abhoth/available` and `/v1/abhoth/models`, each marked `default`.
+#[tokio::test]
+async fn default_model_aliases_resolve_without_a_layout() {
+    let (a, b, relay) = (
+        Fake::ok("A").await,
+        Fake::ok("B").await,
+        Fake::ok("relay").await,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let r = start_router(
+        cfg(&a.url(), &b.url(), &relay.url(), dir.path()),
+        None,
+        Mode::Gateway,
+    )
+    .await;
+    let control: orca_router::control::schema::ControlConfig = toml::from_str(&format!(
+        "{}\n[model_aliases]\nlead = \"dense\"\nbig = \"small\"\n\
+         [layouts.dense-x2.model_aliases]\nbig = \"dense\"\n",
+        include_str!("fixtures/control/sample.toml")
+    ))
+    .unwrap();
+    let _ = r.st.bridges.set(orca_router::bridges::Hub::new(
+        dir.path(),
+        std::sync::Arc::new(control),
+    ));
+    let doc: orca_core::router_available::AvailableModels = http()
+        .get(format!(
+            "{}{}?kind=llm",
+            r.url,
+            orca_core::router_available::AVAILABLE_PATH
+        ))
+        .header("x-abhoth-no-switch", "1")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(doc.layout, None);
+    assert_eq!(doc.aliases["lead"], "dense");
+    // no layout is active, so the layout's `big` does not apply
+    assert_eq!(doc.aliases["big"], "small");
+    assert_eq!(doc.alias_sources["lead"], "default");
+    assert_eq!(doc.alias_sources["big"], "default");
+    assert!(
+        doc.alias_lines()
+            .contains(&"lead -> dense (default)".to_string()),
+        "{:?}",
+        doc.alias_lines()
+    );
+    let m = models_of(&r.url).await;
+    assert_eq!(m.alias_target("LEAD"), Some("dense"));
+    assert_eq!(m.alias_sources["big"], "default");
+}

@@ -5,8 +5,9 @@
 //!   `watches`, `tools`, `team: true`), as custom agents are. The starter team is built in; a
 //!   file of the same name in `<config>/agents/` (global) or `<project>/.orca/agents/` replaces
 //!   one. Team members are offered only while the agent mode is Team.
-//! - **Models** are a router model or a layout alias (`big`, `fast`, `image`, `music`): an alias
-//!   resolves against the active layout when the agent starts (see
+//! - **Models** are a router model or a model alias (`lead`, `big`, `fast`, `image`, `music`): an
+//!   alias resolves against the active layout, else the router-wide default, when the agent
+//!   starts (see
 //!   [`super::AgentOrchestrator::set_model_alias_hook`]), so switching layouts never breaks the
 //!   team.
 //! - **Notes**: each member keeps notes per project in `.orca/agents/<name>/notes.md`; they are
@@ -489,6 +490,8 @@ mod tests {
     fn the_lead_section_lists_the_team_with_resolved_models() {
         let team = starter_team(None);
         let lead = team.iter().find(|d| d.name == LEAD).unwrap();
+        // the Lead runs on its own alias, so a layout (or the router default) picks its model
+        assert_eq!(lead.model.as_deref(), Some("lead"));
         let resolve = |m: &str| (m == "big").then(|| "swift-qwen4-35b-a3b".to_string());
         let tmp = tempfile::tempdir().unwrap();
         let s = lead_section(lead, &team, &resolve, tmp.path());

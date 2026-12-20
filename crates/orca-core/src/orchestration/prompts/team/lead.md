@@ -1,7 +1,7 @@
 ---
 name: lead
 description: Plans the work, delegates each piece to the team member whose description fits, checks the results and reports to the user.
-model: big
+model: lead
 effort: high
 watches: [llm, image, video, music, tts, stt]
 tools: all

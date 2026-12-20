@@ -124,7 +124,7 @@ config, the operator's login step).
 
 | Agent | Does | Default model |
 |---|---|---|
-| Lead | plans, delegates, reports; replaces orchestrator mode | big |
+| Lead | plans, delegates, reports; replaces orchestrator mode | lead (9.1) |
 | Researcher | reads code, docs and the web; never edits | fast |
 | Engineer | writes and tests code | big |
 | Reviewer | checks another agent's work before it is reported done | claude-sonnet |
@@ -241,9 +241,9 @@ add §4–5.
   override `model`, `effort` and `watches`. Tool names of the other tool profile map to their
   twins (`read_file` = `read`).
 - **Aliases.** The layout's model aliases are `[layouts.X.model_aliases]` (`big = "..."`), because
-  `aliases` already names the layout itself. The router returns the active layout's aliases in
+  `aliases` already names the layout itself. The router returns the aliases in force in
   `/v1/abhoth/models` (`layoutAliases`); an agent's model, a spawn's `model` and the media tools'
-  `model` are resolved against them, else used as given.
+  `model` are resolved against them, else used as given. Defaults and the Lead's alias: 9.1.
 - **Artists' model.** An agent needs a chat model to run, so the artists and the sound designer
   run on `fast`; their prompts name `image` / `music` as the model to pass to the media tools.
 - **Notes.** `.orca/agents/<name>/notes.md` is put in the member's first message; its prompt says
@@ -257,3 +257,29 @@ add §4–5.
   licence). Drafts for the current models: `docs/design/model-cards-draft.toml`, to review.
 - **Settings › Team** lists the team, edits members (saved as `<config>/agents/<name>.md`), makes
   new ones, and resets an edited starter member.
+
+### 9.1 The Lead's model per layout, and alias defaults (0.17.5)
+
+- **Decided:** layouts never override an agent directly; every difference between layouts goes
+  through an alias.
+- **`lead` alias.** The starter Lead's model is `lead` (it was `big`), so the Lead's model can
+  differ from the members' `big`. The other members are unchanged.
+- **Defaults.** `[model_aliases]` in router.toml holds the router-wide default of each alias
+  (`lead = "claude-opus"`); a layout's `model_aliases` overrides it alias by alias. Resolution:
+  the active layout's value, then the default, then the name as given. A layout that doesn't
+  mention `lead` still resolves it, and with no active layout the defaults apply.
+- **Validation.** An alias (default or a layout's) naming a model the router doesn't know is a
+  config error, as a layout card's model is. Known: `[models]` ids and their aliases, routes, the
+  Cloud upstreams' models, and what router.json serves (deployments, the Claude and Codex
+  engines' routes when on).
+- **Source shown.** `/v1/abhoth/models` and `/v1/abhoth/available` add `aliasSources`
+  (`layout` | `default`); the "Available to you" block and `models_available` list
+  `lead -> claude-opus (default)`, `big -> swift (layout daily)`; Settings › Team shows
+  `lead → <model> (from layout <name> | default)` under the Lead (and under each member whose
+  model is an alias), with "Change in the router", which opens the router admin at
+  `#setup/layouts/<name>` or `#setup/aliases`.
+- **Editor.** Router admin › Setup › Layouts: **Team models: defaults** above the layout list,
+  and a **Team models** section in each layout's dialog, one dropdown per alias (lead, big, fast,
+  image, music, and any other the config uses), filtered by kind (chat for lead/big/fast, image,
+  music), first option "use default (X)". Both go through the forms' audited config edit and
+  review. ROUTER-CONFIG.md 4.16.

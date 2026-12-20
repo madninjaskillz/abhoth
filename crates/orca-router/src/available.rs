@@ -6,8 +6,9 @@
 //!   stop and the learned load time) or `down` (why);
 //! - **speed**: measured from this router's requests since it started;
 //! - **card**: the model's `[models.X.card]`;
-//! - the active layout and its model aliases (`big` -> a model), each model listing the
-//!   aliases that name it now;
+//! - the active layout and the model aliases (`big` -> a model) with where each comes from
+//!   (`aliasSources`: the layout's own, or the router-wide `[model_aliases]` default), each
+//!   model listing the aliases that name it now;
 //! - the media engines and whether each is up.
 //!
 //! Read-only and never switches; the same access as `/v1/abhoth/models`.
@@ -28,27 +29,49 @@ use crate::media::choices;
 use crate::proxy::json_response;
 use crate::state::AppState;
 
-/// The active layout and its model aliases (LAYOUTS-V2.md 4.1). None without a control plane
-/// or an active layout.
-pub fn active_layout(st: &AppState) -> Option<(String, BTreeMap<String, String>)> {
-    let cp = st.control.get()?;
-    let layout = cp
-        .backend
-        .state()
-        .servers
-        .iter()
-        .find_map(|s| s.active_layout.clone())?;
-    let aliases = st
-        .bridges
-        .get()
-        .and_then(|h| {
-            h.config()
-                .layouts
-                .get(&layout)
-                .map(|l| l.model_aliases.clone().into_iter().collect())
-        })
-        .unwrap_or_default();
-    Some((layout, aliases))
+/// The active layout (None without a control plane or an active layout) and the model aliases
+/// as they resolve now (LAYOUTS-V2.md 4.1, 9.1).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AliasesNow {
+    pub layout: Option<String>,
+    /// alias -> the model it names: the layout's own, else the router-wide default.
+    pub aliases: BTreeMap<String, String>,
+    /// alias -> `layout` or `default`.
+    pub sources: BTreeMap<String, String>,
+}
+
+impl AliasesNow {
+    /// The aliases of config `c` while `layout` is active (no layout: the defaults alone).
+    pub fn of(c: &ControlConfig, layout: Option<String>) -> Self {
+        let mut out = AliasesNow {
+            layout,
+            ..Default::default()
+        };
+        for r in c.resolved_model_aliases(out.layout.as_deref()) {
+            out.sources
+                .insert(r.alias.clone(), r.source.as_str().into());
+            out.aliases.insert(r.alias, r.target);
+        }
+        out
+    }
+}
+
+/// The active layout and the model aliases now; empty without a control plane.
+pub fn aliases_now(st: &AppState) -> AliasesNow {
+    let layout = st.control.get().and_then(|cp| {
+        cp.backend
+            .state()
+            .servers
+            .iter()
+            .find_map(|s| s.active_layout.clone())
+    });
+    match st.bridges.get() {
+        Some(h) => AliasesNow::of(&h.config(), layout),
+        None => AliasesNow {
+            layout,
+            ..Default::default()
+        },
+    }
 }
 
 fn kind_of(c: Option<&ControlConfig>, id: &str) -> ModelKind {
@@ -248,10 +271,11 @@ async fn media(
 pub async fn document(st: &AppState, p: Option<&Principal>, kind: Option<&str>) -> AvailableModels {
     let want = |k: &str| kind.is_none_or(|w| w == k);
     let c = st.bridges.get().map(|h| h.config());
-    let (layout, aliases) = match active_layout(st) {
-        Some((l, a)) => (Some(l), a),
-        None => (None, BTreeMap::new()),
-    };
+    let AliasesNow {
+        layout,
+        aliases,
+        sources,
+    } = aliases_now(st);
     let mut models: Vec<AvailableModel> = Vec::new();
     if want("llm") || want("embedding") {
         models.extend(
@@ -276,6 +300,7 @@ pub async fn document(st: &AppState, p: Option<&Principal>, kind: Option<&str>) 
     AvailableModels {
         layout,
         aliases,
+        alias_sources: sources,
         models,
         engines,
     }
@@ -332,4 +357,33 @@ fn err(status: u16, message: &str) -> Response {
         status,
         &serde_json::json!({"error": {"message": message, "type": "auth_error"}}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_active_layouts_alias_wins_over_the_default_and_says_so() {
+        let c: ControlConfig = toml::from_str(&format!(
+            "{}\n[model_aliases]\nlead = \"dense\"\nbig = \"small\"\n\
+             [layouts.dense-x2.model_aliases]\nbig = \"dense\"\nimage = \"flash\"\n",
+            crate::control::validate::tests::SAMPLE
+        ))
+        .unwrap();
+        let now = AliasesNow::of(&c, Some("dense-x2".into()));
+        assert_eq!(now.layout.as_deref(), Some("dense-x2"));
+        assert_eq!(now.aliases["lead"], "dense");
+        assert_eq!(now.sources["lead"], "default");
+        assert_eq!(now.aliases["big"], "dense");
+        assert_eq!(now.sources["big"], "layout");
+        assert_eq!(now.sources["image"], "layout");
+        // another layout, without aliases of its own: the defaults
+        let other = AliasesNow::of(&c, Some("flash-x2".into()));
+        assert_eq!(other.aliases["big"], "small");
+        assert_eq!(other.sources["big"], "default");
+        assert!(!other.aliases.contains_key("image"));
+        // the models a resolved alias names list it
+        assert_eq!(aliases_of(&now.aliases, "dense"), ["big", "lead"]);
+    }
 }

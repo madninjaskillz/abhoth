@@ -5,7 +5,7 @@
 export interface TeamAgentDoc {
   name: string;
   description: string;
-  /** A router model or a layout alias (big, fast, image, music...); empty: the Lead's model. */
+  /** A router model or a model alias (lead, big, fast, image, music...); empty: the Lead's model. */
   model?: string;
   effort?: string;
   /** The kinds of model this member watches ("llm", "image", ...). */
@@ -26,6 +26,50 @@ export interface TeamDoc {
   kinds: string[];
   mode: string;
   teamMode: boolean;
+  /** The model aliases as the router resolves them now; null outside router mode. */
+  aliases?: TeamAliases | null;
+}
+
+/** The router's model aliases now (LAYOUTS-V2.md 9.1): the active layout's, else the router-wide default. */
+export interface TeamAliases {
+  layout?: string | null;
+  aliases?: Record<string, string>;
+  /** alias -> "layout" (the active layout's) or "default" (the router-wide [model_aliases]). */
+  sources?: Record<string, string>;
+  /** The router could not be asked. */
+  error?: string;
+}
+
+/** One alias as Settings › Team shows it, and the router admin link (a hash) that edits its value. */
+export interface AliasLine {
+  alias: string;
+  text: string;
+  /** `#setup/layouts/<id>` (the active layout sets it) or `#setup/aliases` (the default, or nothing yet). */
+  hash: string;
+}
+
+/**
+ * `lead → claude-opus (default)`, `lead → swift (from layout daily)`; null when `model` is no alias
+ * the router knows and isn't the Lead's (the Lead's alias is shown even unset, so it can be set).
+ */
+export function aliasLine(a: TeamAliases | null | undefined, model: string | undefined, isLead = false): AliasLine | null {
+  const alias = (model ?? "").trim();
+  if (!a || !alias) return null;
+  const layout = a.layout ?? null;
+  const target = Object.entries(a.aliases ?? {}).find(([k]) => k.toLowerCase() === alias.toLowerCase());
+  if (a.error) return isLead ? { alias, text: `${alias} → ? (the router can't be asked: ${a.error})`, hash: "#setup/aliases" } : null;
+  if (!target) return isLead ? { alias, text: `${alias} → not set (passed on as a model name)`, hash: "#setup/aliases" } : null;
+  const source = a.sources?.[target[0]];
+  if (source === "layout" && layout) return { alias, text: `${alias} → ${target[1]} (from layout ${layout})`, hash: `#setup/layouts/${encodeURIComponent(layout)}` };
+  if (source === "default") return { alias, text: `${alias} → ${target[1]} (default)`, hash: "#setup/aliases" };
+  // a router before 0.17.5: layout aliases only, no sources
+  return { alias, text: `${alias} → ${target[1]}${layout ? ` (layout ${layout})` : ""}`, hash: layout ? `#setup/layouts/${encodeURIComponent(layout)}` : "#setup/aliases" };
+}
+
+/** The router admin's page for a hash, from the Parts menu's Sothoth entry (`/sothoth/admin/`). */
+export function routerAdminLink(adminUrl: string | null | undefined, hash: string): string | null {
+  if (!adminUrl) return null;
+  return `${adminUrl.split("#")[0]}${hash}`;
 }
 
 /** The editor's state. */

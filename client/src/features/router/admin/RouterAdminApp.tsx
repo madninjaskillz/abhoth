@@ -16,6 +16,7 @@ import { BridgesForms } from "../forms/BridgesForms";
 import { GatewayForms } from "../forms/GatewayForms";
 import { InventoryForms } from "../forms/InventoryForms";
 import { RouterSetupForms } from "../forms/SetupForms";
+import { parseSetupHash } from "../forms/aliasesModel";
 import { pageUrl, type RouterSession } from "./session";
 
 const ConfigEditor = lazy(() => import("../ConfigEditor"));
@@ -155,17 +156,23 @@ function SignIn({ s, onDone }: { s: RouterSession; onDone: () => void }) {
 
 function Shell({ s, onSignedOut }: { s: RouterSession; onSignedOut: () => void }) {
   const [tab, setTab] = useState<TabId>(() => {
-    const h = location.hash.slice(1) as TabId;
+    const h = parseSetupHash(location.hash).tab as TabId;
     return TABS.some((t) => t.id === h) ? h : "overview";
   });
+  // `#setup/layouts/<id>` or `#setup/aliases` (Settings › Team's links): that editor, opened once
+  const [focus, setFocus] = useState(() => parseSetupHash(location.hash).focus);
   useEffect(() => {
     history.replaceState(null, "", `#${tab}`);
+    if (tab !== "setup") setFocus(null);
   }, [tab]);
   // A link to another tab of this page (the app's Parts menu: "#store") switches to it.
   useEffect(() => {
     const on = () => {
-      const h = location.hash.slice(1);
-      if (TABS.some((t) => t.id === h)) setTab(h as TabId);
+      const p = parseSetupHash(location.hash);
+      if (TABS.some((t) => t.id === p.tab)) {
+        setTab(p.tab as TabId);
+        if (p.focus) setFocus(p.focus);
+      }
     };
     window.addEventListener("hashchange", on);
     return () => window.removeEventListener("hashchange", on);
@@ -206,7 +213,7 @@ function Shell({ s, onSignedOut }: { s: RouterSession; onSignedOut: () => void }
         {tab === "inventory" && <InventoryForms onBridgeTokens={() => setTab("bridges")} onAddEngine={() => setTab("setup")} />}
         {tab === "store" && <EngineStore />}
         {tab === "bridges" && <div className="min-h-0 flex-1 overflow-y-auto p-4"><BridgesForms /></div>}
-        {tab === "setup" && <RouterSetupForms />}
+        {tab === "setup" && <RouterSetupForms key={JSON.stringify(focus)} focus={focus} />}
         {tab === "models" && <GatewayForms />}
         {tab === "routes" && <RouterRoutesPane />}
         {tab === "avatars" && <AvatarsForms />}

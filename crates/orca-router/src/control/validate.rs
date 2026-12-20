@@ -109,6 +109,11 @@ pub fn validate(c: &ControlConfig) -> Vec<Issue> {
     standing(c, &mut v);
     models(c, &mut v);
     layouts(c, &mut v);
+    model_aliases(c, "model_aliases", &c.model_aliases, &mut v);
+    for (lid, l) in &c.layouts {
+        let p = format!("layouts.{}.model_aliases", key(lid));
+        model_aliases(c, &p, &l.model_aliases, &mut v);
+    }
     label_twins(c, &mut v);
     if let Some(l) = &c.on_demand.return_layout
         && !c.layouts.contains_key(l)
@@ -126,6 +131,60 @@ pub fn validate(c: &ControlConfig) -> Vec<Issue> {
     access(c, &mut v);
     v.sort_by(|a, b| b.level.cmp(&a.level).then(a.path.cmp(&b.path)));
     v
+}
+
+/// The model names `router.json` serves that `router.toml` does not list (the Claude and Codex
+/// engines' routes, hand-written deployments), as the running router last loaded them.
+static SERVED_ELSEWHERE: std::sync::RwLock<BTreeSet<String>> =
+    std::sync::RwLock::new(BTreeSet::new());
+
+/// Tell the validator the names `router.json` serves (the router calls it whenever it loads
+/// one), so a model alias may name a subscription model such as `claude-opus`. Names are only
+/// added: one dropped from `router.json` stays accepted until the router restarts.
+pub fn set_served_elsewhere(names: impl IntoIterator<Item = String>) {
+    SERVED_ELSEWHERE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(names);
+}
+
+fn served_elsewhere(name: &str) -> bool {
+    SERVED_ELSEWHERE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(name)
+}
+
+/// Model aliases (LAYOUTS-V2.md 9.1), the router-wide defaults or a layout's: each names a model
+/// the config knows (an unknown one is an error, as for every other model reference).
+fn model_aliases(
+    c: &ControlConfig,
+    p: &str,
+    aliases: &indexmap::IndexMap<String, String>,
+    v: &mut Vec<Issue>,
+) {
+    for (a, target) in aliases {
+        if c.models.contains_key(a) {
+            v.push(Issue::warn(
+                p,
+                format!("alias `{a}` is also a model's id; the alias wins for agents"),
+            ));
+        }
+        let ap = format!("{p}.{}", key(a));
+        if target.trim().is_empty() {
+            v.push(Issue::err(
+                ap,
+                "an alias names a model (remove it to use the default)",
+            ));
+        } else if !c.knows_model(target) && !served_elsewhere(target) {
+            v.push(Issue::err(
+                ap,
+                format!(
+                    "no model `{target}` (not a model, a model's alias, a route or an upstream's model)"
+                ),
+            ));
+        }
+    }
 }
 
 /// Two profiles of one engine that render the same label for the same model: a running
@@ -1115,25 +1174,6 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                 }
             }
             fit_one(c, l, &card_id, &s, prof, art, &cp, v);
-        }
-        for (a, target) in &l.model_aliases {
-            if c.models.contains_key(a) {
-                v.push(Issue::warn(
-                    format!("{p}.model_aliases"),
-                    format!("alias `{a}` is also a model's id; the alias wins for agents"),
-                ));
-            }
-            let known = c.models.contains_key(target)
-                || c.models
-                    .values()
-                    .any(|m| m.aliases.iter().any(|x| x == target))
-                || c.routes.contains_key(target);
-            if !known {
-                v.push(Issue::warn(
-                    format!("{p}.model_aliases.{a}"),
-                    format!("`{target}` is not a model or route this config knows"),
-                ));
-            }
         }
         for a in &l.aliases {
             if let Some(o) = alias_owner.insert(a, lid) {

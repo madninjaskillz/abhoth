@@ -287,10 +287,15 @@ pub struct RouterModels {
     /// The active layout (routers from 0.17.3, with the control plane on).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
-    /// The active layout's model aliases (`big` -> `swift-qwen4-35b-a3b`; LAYOUTS-V2.md 4.1):
-    /// what agents' and tools' alias model names mean now.
+    /// The model aliases as they resolve now (`big` -> `swift-qwen4-35b-a3b`; LAYOUTS-V2.md
+    /// 4.1, 9.1): the active layout's own, else the router-wide default. What agents' and
+    /// tools' alias model names mean now.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub layout_aliases: std::collections::BTreeMap<String, String>,
+    /// Where each of `layout_aliases` comes from: `layout` (the active layout's) or `default`
+    /// (the router-wide `[model_aliases]`); routers from 0.17.5.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub alias_sources: std::collections::BTreeMap<String, String>,
 }
 
 impl RouterModels {

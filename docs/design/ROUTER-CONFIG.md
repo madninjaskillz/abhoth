@@ -1560,6 +1560,44 @@ it switches as before (the kept roles are left alone).
 
 **An older router refuses** a list of roles, `vram_cap`, `start_first` and `allowed`.
 
+### 4.16 Model aliases for the agent team (0.17.5, LAYOUTS-V2.md 9.1)
+
+Agents name a model alias (`lead`, `big`, `fast`, `image`, `music`) instead of a model, so a
+layout switch changes their models without touching their definitions. Layouts never override
+an agent directly: every difference between layouts goes through an alias.
+
+```toml
+[model_aliases]                 # router-wide defaults
+lead  = "claude-opus"
+big   = "swift-qwen4-35b-a3b"
+fast  = "inkling2-mini"
+image = "qwen-image"
+
+[layouts.music.model_aliases]   # this layout's own values, alias by alias
+big   = "inkling2-mini"
+music = "sa3"
+```
+
+- **Resolution:** the active layout's `model_aliases`, else `[model_aliases]`, else the name as
+  given (an alias nothing defines is passed on as a model name). A layout that doesn't mention
+  `lead` still resolves it from the default; with no layout active the defaults alone apply.
+- **Validation:** an alias must name a model this router knows: a `[models]` id or one of its
+  `aliases`, a route, a Cloud upstream's model, or a name `router.json` serves (its deployments,
+  the Claude and Codex engines' routes when they are on). Anything else is an error
+  (`no model `x``), as for a layout card's model; an empty value is an error too (remove the
+  key to use the default). An alias that is also a model's id is a warning (the alias wins).
+- **Shown with its source:** `GET /v1/abhoth/models` (`layoutAliases`, `aliasSources`) and
+  `GET /v1/abhoth/available` (`aliases`, `aliasSources`: `layout` or `default`), the members'
+  "Available to you" block (`Aliases — lead -> claude-opus (default); big -> swift (layout
+  daily)`), `models_available`, and Settings › Team (`lead → claude-opus (default)` with a link
+  to the editor).
+- **Editing:** the admin's Setup › Layouts tab has **Team models: defaults** above the layouts
+  list (`[model_aliases]`) and a **Team models** section in each layout's dialog: one dropdown per
+  alias, filtered by its kind (chat models for lead/big/fast, image models for image, music
+  models for music; any for others), "use default (X)" first. Both save through the forms' audited
+  config edit. `#setup/aliases` and `#setup/layouts/<id>` open them directly.
+- **An older router** refuses `[model_aliases]` (unknown key) and sends no `aliasSources`.
+
 ## 5. Engine lifecycle and layout switches
 
 ### 5.1 The state machine

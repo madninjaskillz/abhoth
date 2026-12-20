@@ -43,6 +43,11 @@ pub struct ControlConfig {
     pub models: IndexMap<String, Model>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub layouts: IndexMap<String, Layout>,
+    /// `[model_aliases]` (LAYOUTS-V2.md 9.1): the router-wide default of each model alias
+    /// (`lead = "claude-opus"`). A layout's `[layouts.X.model_aliases]` overrides it per alias, so
+    /// an alias a layout leaves out still resolves.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub model_aliases: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub client_profiles: IndexMap<String, ClientProfile>,
     #[serde(default)]
@@ -791,6 +796,84 @@ impl ControlConfig {
             })
             .map(|(_, e)| e.memory_gib.unwrap_or(0.0))
             .sum()
+    }
+
+    /// Every model alias as it resolves while `layout` is active (LAYOUTS-V2.md 9.1): the
+    /// layout's own value, else the router-wide `[model_aliases]` default. In alias order
+    /// (defaults first, then the layout's own aliases).
+    pub fn resolved_model_aliases(&self, layout: Option<&str>) -> Vec<ResolvedAlias> {
+        let own = layout
+            .and_then(|l| self.layouts.get(l))
+            .map(|l| &l.model_aliases);
+        let mut out: Vec<ResolvedAlias> = self
+            .model_aliases
+            .iter()
+            .map(|(a, t)| match own.and_then(|o| o.get(a)) {
+                Some(lt) => ResolvedAlias::layout(a, lt),
+                None => ResolvedAlias {
+                    alias: a.clone(),
+                    target: t.clone(),
+                    source: AliasSource::Default,
+                },
+            })
+            .collect();
+        for (a, t) in own.into_iter().flatten() {
+            if !self.model_aliases.contains_key(a) {
+                out.push(ResolvedAlias::layout(a, t));
+            }
+        }
+        out
+    }
+
+    /// Whether `name` is something a request may name: a model's id or one of its aliases, a
+    /// route, or a model an upstream lists.
+    pub fn knows_model(&self, name: &str) -> bool {
+        self.models.contains_key(name)
+            || self
+                .models
+                .values()
+                .any(|m| m.aliases.iter().any(|x| x == name))
+            || self.routes.contains_key(name)
+            || self
+                .upstreams
+                .values()
+                .any(|u| u.models.iter().any(|x| x == name))
+    }
+}
+
+/// Where a resolved model alias came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasSource {
+    /// The active layout's `[layouts.X.model_aliases]`.
+    Layout,
+    /// The router-wide `[model_aliases]`.
+    Default,
+}
+
+impl AliasSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AliasSource::Layout => "layout",
+            AliasSource::Default => "default",
+        }
+    }
+}
+
+/// One model alias and the model it names now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAlias {
+    pub alias: String,
+    pub target: String,
+    pub source: AliasSource,
+}
+
+impl ResolvedAlias {
+    fn layout(alias: &str, target: &str) -> Self {
+        ResolvedAlias {
+            alias: alias.to_string(),
+            target: target.to_string(),
+            source: AliasSource::Layout,
+        }
     }
 }
 

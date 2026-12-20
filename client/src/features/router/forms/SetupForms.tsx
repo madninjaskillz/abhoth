@@ -14,6 +14,9 @@ import {
 } from "./formModel";
 import { Check2, Field, FormDialog, Grid, ReviewDialog, RowActions, SectionHead, Select, Text, area, errText, hasErrors, type Review } from "./formKit";
 import { BridgedMachinesPane } from "./BridgedMachines";
+import {
+  aliasNames, aliasOptions, defaultAliases, defaultsEdit, layoutAliases, modelChoices, resolveAlias, servedNames, defaultOptionLabel, withLayoutAliases, type SetupFocus,
+} from "./aliasesModel";
 
 const KEY = ["router-config-json"];
 
@@ -45,7 +48,8 @@ export function useEditFlow() {
   return { pending, setPending, error, setError, prepare, save };
 }
 
-export function RouterSetupForms() {
+/** `focus`: what a link opened (`#setup/layouts/<id>`, `#setup/aliases`): the Layouts tab, and that editor. */
+export function RouterSetupForms({ focus = null }: { focus?: SetupFocus | null } = {}) {
   const doc = useQuery({ queryKey: KEY, queryFn: routerApi.configJson, refetchOnWindowFocus: false });
   const flow = useEditFlow();
   if (doc.isLoading) return <Loader2 className="m-4 size-4 animate-spin text-muted-foreground" />;
@@ -61,7 +65,7 @@ export function RouterSetupForms() {
           {d.includes.length > 0 && <div className="text-muted-foreground">Only {d.path} is shown here; sections in its included files ({d.includes.join(", ")}) are edited in Advanced.</div>}
         </div>
       )}
-      <Tabs defaultValue="servers" className="flex flex-col">
+      <Tabs defaultValue={focus ? "layouts" : "servers"} className="flex flex-col">
         <div className="border-b px-4 py-2">
           <TabsList>
             <TabsTrigger value="servers" data-testid="setup-servers"><Server className="mr-1 size-3.5" />Servers & cards</TabsTrigger>
@@ -79,7 +83,7 @@ export function RouterSetupForms() {
             </div>
           </TabsContent>
           <TabsContent value="engines"><EnginesSection d={d} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>
-          <TabsContent value="layouts"><LayoutsSection d={d} submit={submit} busy={flow.prepare.isPending} error={flow.error} /></TabsContent>
+          <TabsContent value="layouts"><LayoutsSection d={d} submit={submit} busy={flow.prepare.isPending} error={flow.error} focus={focus} /></TabsContent>
         </div>
       </Tabs>
       {flow.pending && (
@@ -425,17 +429,40 @@ function EngineDialog({ state, existing, busy, error, onClose, onSubmit }: { sta
 
 // ── layouts ──────────────────────────────────────────────────────────────────────────────────
 
-function LayoutsSection({ d, submit, busy, error }: SectionProps) {
+/** router.json's own model names (subscription engines, hand-written deployments), for the alias dropdowns. */
+function useServedNames(): string[] {
+  const gw = useQuery({ queryKey: ["router-gateway"], queryFn: routerApi.gateway, refetchOnWindowFocus: false });
+  return servedNames(gw.data?.data ?? null);
+}
+
+function LayoutsSection({ d, submit, busy, error, focus }: SectionProps & { focus?: SetupFocus | null }) {
   const data = d.data as Obj;
   const layouts = obj(data.layouts);
   // D153: CPU cards never run a layout
   const cardIds = ids(data, "cards").filter((c) => obj(obj(data.cards)[c]).device !== "cpu");
-  const [editing, setEditing] = useState<{ form: LayoutForm; original: string | null } | null>(null);
+  const served = useServedNames();
+  // a link (#setup/layouts/<id>) opens that layout's editor once
+  const [editing, setEditing] = useState<{ form: LayoutForm; original: string | null } | null>(() =>
+    focus?.kind === "layout" && layouts[focus.id] !== undefined ? { form: layoutForm(focus.id, layouts[focus.id], cardIds), original: focus.id } : null,
+  );
+  const [defaults, setDefaults] = useState(focus?.kind === "aliases");
+  const defs = defaultAliases(data);
   return (
     <section className="space-y-2">
       <SectionHead title="Layouts" blurb="What each card runs, as a set you switch between. Saving a layout never switches: switching is a plan with guards on the Inference page." onAdd={() => setEditing({ form: layoutForm("", {}, cardIds), original: null })} addLabel="Add layout" testid="layout-add" />
+      <div className="flex items-start gap-2 rounded-md border border-dashed px-3 py-2" data-testid="alias-defaults">
+        <div className="min-w-0 flex-1 text-xs">
+          <div className="text-sm font-medium">Team models: defaults</div>
+          <div className="text-muted-foreground">The model each alias the agent team names (lead, big, fast, image, music) gets when the active layout doesn't set it.</div>
+          <div className="mt-1 font-mono" data-testid="alias-defaults-summary">
+            {aliasNames(data).map((a) => `${a} → ${defs[a] ?? "(not set)"}`).join(" · ")}
+          </div>
+        </div>
+        <button className="rounded px-2 py-1 text-xs text-primary hover:bg-accent/50" onClick={() => setDefaults(true)} data-testid="alias-defaults-edit">Edit</button>
+      </div>
       {Object.entries(layouts).map(([lid, l]) => {
         const lo = obj(l);
+        const own = layoutAliases(data, lid);
         return (
           <div key={lid} className="flex items-start gap-2 rounded-md border px-3 py-2" data-testid="layout-row" data-layout={lid}>
             <div className="min-w-0 flex-1 text-xs">
@@ -443,6 +470,11 @@ function LayoutsSection({ d, submit, busy, error }: SectionProps) {
               <div className="text-muted-foreground">
                 {Object.entries(obj(lo.cards)).map(([c, s]) => `${c}: ${cardSummary(s)}`).join(" · ")}
               </div>
+              {Object.keys(own).length > 0 && (
+                <div className="font-mono text-muted-foreground" data-testid="layout-row-aliases">
+                  {Object.entries(own).map(([a, m]) => `${a} → ${m}`).join(" · ")}
+                </div>
+              )}
             </div>
             <RowActions testid="layout" onEdit={() => setEditing({ form: layoutForm(lid, l, cardIds), original: lid })} onRemove={() => submit(removeEdits("layouts", lid))} />
           </div>
@@ -453,18 +485,64 @@ function LayoutsSection({ d, submit, busy, error }: SectionProps) {
           state={editing}
           existing={ids(data, "layouts")}
           data={data}
+          served={served}
           busy={busy}
           error={error}
           onClose={() => setEditing(null)}
-          onSubmit={(f) => submit(sectionEdits("layouts", f.id, editing.original, layoutValue(f, editing.original ? layouts[editing.original] : undefined)), () => setEditing(null))}
+          onSubmit={(f, aliases) => submit(sectionEdits("layouts", f.id, editing.original, withLayoutAliases(layoutValue(f, editing.original ? layouts[editing.original] : undefined), aliases)), () => setEditing(null))}
         />
+      )}
+      {defaults && (
+        <AliasDefaultsDialog data={data} served={served} busy={busy} error={error} onClose={() => setDefaults(false)} onSubmit={(m) => submit([defaultsEdit(m)], () => setDefaults(false))} />
       )}
     </section>
   );
 }
 
-function LayoutDialog({ state, existing, data, busy, error, onClose, onSubmit }: { state: { form: LayoutForm; original: string | null }; existing: string[]; data: Obj; busy: boolean; error: string | null; onClose: () => void; onSubmit: (f: LayoutForm) => void }) {
+/**
+ * One dropdown per alias, its models filtered by the alias's kind. `fallback(alias)` is the first
+ * option's words ("use default (X)" in a layout, "not set" for the defaults).
+ */
+export function AliasFields({ data, served, values, onChange, fallback, resolved }: {
+  data: Obj; served: string[]; values: Record<string, string>; onChange: (v: Record<string, string>) => void;
+  fallback: (alias: string) => string; resolved?: (alias: string) => string;
+}) {
+  return (
+    <div className="grid grid-cols-[5rem_1fr] items-center gap-x-2 gap-y-1" data-testid="alias-fields">
+      {aliasNames(data).map((a) => (
+        <div key={a} className="contents" data-testid="alias-field" data-alias={a}>
+          <span className="font-mono text-xs font-medium">{a}</span>
+          <div className="min-w-0">
+            <Select value={values[a] ?? ""} onChange={(v) => onChange({ ...values, [a]: v })} options={aliasOptions(modelChoices(data, a, served), values[a] ?? "", { label: fallback(a) })} testid={`alias-${a}`} />
+            {resolved && <span className="block text-[11px] text-muted-foreground">{resolved(a)}</span>}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function AliasDefaultsDialog({ data, served, busy, error, onClose, onSubmit }: { data: Obj; served: string[]; busy: boolean; error: string | null; onClose: () => void; onSubmit: (m: Record<string, string>) => void }) {
+  const [values, setValues] = useState(() => defaultAliases(data));
+  return (
+    <FormDialog
+      title="Team models: defaults"
+      description="[model_aliases]: what each alias names when the active layout doesn't set it. A layout's Team models override these one by one. Not set: the alias is passed on as a model name."
+      onClose={onClose}
+      busy={busy}
+      error={error}
+      testid="alias-defaults-dialog"
+      onSubmit={() => onSubmit(values)}
+    >
+      <AliasFields data={data} served={served} values={values} onChange={setValues} fallback={() => "not set"} />
+    </FormDialog>
+  );
+}
+
+function LayoutDialog({ state, existing, data, served, busy, error, onClose, onSubmit }: { state: { form: LayoutForm; original: string | null }; existing: string[]; data: Obj; served: string[]; busy: boolean; error: string | null; onClose: () => void; onSubmit: (f: LayoutForm, aliases: Record<string, string>) => void }) {
   const [f, setF] = useState(state.form);
+  const [aliases, setAliases] = useState(() => (state.original ? layoutAliases(data, state.original) : {}));
+  const defs = defaultAliases(data);
   const [errs, setErrs] = useState<Errors>({});
   const engines = obj(data.engines);
   const models = Object.keys(obj(data.models));
@@ -480,7 +558,7 @@ function LayoutDialog({ state, existing, data, busy, error, onClose, onSubmit }:
       onSubmit={() => {
         const e = validateLayout(f, existing, state.original, data);
         setErrs(e);
-        if (!hasErrors(e)) onSubmit(f);
+        if (!hasErrors(e)) onSubmit(f, aliases);
       }}
     >
       <Grid>
@@ -515,6 +593,21 @@ function LayoutDialog({ state, existing, data, busy, error, onClose, onSubmit }:
             </div>
           );
         })}
+      </div>
+      <div className="space-y-1.5" data-testid="layout-team-models">
+        <div className="text-xs font-medium">Team models</div>
+        <p className="text-[11px] text-muted-foreground">The model each alias names while this layout is active. "Use default" takes the router-wide default (Team models: defaults, above the layouts).</p>
+        <AliasFields
+          data={data}
+          served={served}
+          values={aliases}
+          onChange={setAliases}
+          fallback={(a) => defaultOptionLabel(defs[a])}
+          resolved={(a) => {
+            const r = resolveAlias(a, aliases, defs);
+            return r.source === "layout" ? "from this layout" : r.source === "default" ? `from the default: ${r.model}` : "not set anywhere: passed on as the name";
+          }}
+        />
       </div>
     </FormDialog>
   );

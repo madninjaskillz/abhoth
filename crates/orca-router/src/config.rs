@@ -66,6 +66,22 @@ fn claude_off(c: &crate::claude::ClaudeConfig) -> bool {
     *c == crate::claude::ClaudeConfig::default()
 }
 
+impl RouterConfig {
+    /// The model names this file serves by itself: its deployments and the routes of the
+    /// Claude and Codex engines when they are on (what a model alias in `router.toml` may name
+    /// besides its own models).
+    pub fn served_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.deployments.iter().map(|d| d.name.clone()).collect();
+        if self.claude.enabled {
+            out.extend(self.claude.routes.keys().cloned());
+        }
+        if self.codex.enabled {
+            out.extend(self.codex.routes.keys().cloned());
+        }
+        out
+    }
+}
+
 /// Decision-only shadow (`observe`): follow the engines' own request logs, rebuild each card's
 /// true load at every real arrival, run the placement policy on it and score that choice
 /// against the card the request actually landed on. Reads files and GETs pig-slots `/list`;

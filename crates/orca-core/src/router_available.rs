@@ -110,20 +110,52 @@ pub struct AvailableEngine {
 pub struct AvailableModels {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<String>,
+    /// Each model alias and the model it names now: the active layout's, else the router-wide
+    /// default (LAYOUTS-V2.md 9.1).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, String>,
+    /// Where each alias comes from: `layout` or `default` (routers from 0.17.5).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub alias_sources: BTreeMap<String, String>,
     pub models: Vec<AvailableModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub engines: Vec<AvailableEngine>,
 }
 
+/// `lead -> claude-opus (default)`, `big -> swift (layout daily)`: an alias with what it names
+/// and where that comes from.
+pub fn alias_text(alias: &str, target: &str, source: Option<&str>, layout: Option<&str>) -> String {
+    match (source, layout) {
+        (Some("default"), _) => format!("{alias} -> {target} (default)"),
+        (Some("layout"), Some(l)) => format!("{alias} -> {target} (layout {l})"),
+        (Some("layout"), None) => format!("{alias} -> {target} (layout)"),
+        _ => format!("{alias} -> {target}"),
+    }
+}
+
 impl AvailableModels {
+    /// Every alias as [`alias_text`], in name order.
+    pub fn alias_lines(&self) -> Vec<String> {
+        self.aliases
+            .iter()
+            .map(|(a, t)| {
+                alias_text(
+                    a,
+                    t,
+                    self.alias_sources.get(a).map(String::as_str),
+                    self.layout.as_deref(),
+                )
+            })
+            .collect()
+    }
+
     /// The part for `kinds` (all when empty).
     pub fn of_kinds(&self, kinds: &[String]) -> AvailableModels {
         let want = |k: &str| kinds.is_empty() || kinds.iter().any(|w| w == k);
         AvailableModels {
             layout: self.layout.clone(),
             aliases: self.aliases.clone(),
+            alias_sources: self.alias_sources.clone(),
             models: self
                 .models
                 .iter()
@@ -366,6 +398,9 @@ pub fn block(doc: &AvailableModels, kinds: &[String]) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
+    if !doc.aliases.is_empty() {
+        lines.push(format!("Aliases — {}", doc.alias_lines().join("; ")));
+    }
     Some(format!(
         "## Available to you\n{}\nmodels_available(kind) has full cards. Pass the model you pick as `model`.",
         lines.join("\n")
@@ -381,14 +416,7 @@ pub fn detail(doc: &AvailableModels, kinds: &[String]) -> String {
         out.push_str(&format!("Active layout: {l}\n"));
     }
     if !doc.aliases.is_empty() {
-        out.push_str(&format!(
-            "Aliases: {}\n",
-            doc.aliases
-                .iter()
-                .map(|(a, t)| format!("{a} -> {t}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        out.push_str(&format!("Aliases: {}\n", doc.alias_lines().join(", ")));
     }
     if doc.models.is_empty() {
         out.push_str("No models of this kind are known to the router.\n");
@@ -507,7 +535,8 @@ mod tests {
     fn doc() -> AvailableModels {
         serde_json::from_value(serde_json::json!({
             "layout": "daily",
-            "aliases": {"image": "jeveration", "big": "swift"},
+            "aliases": {"image": "jeveration", "big": "swift", "lead": "claude-opus"},
+            "aliasSources": {"image": "layout", "big": "layout", "lead": "default"},
             "models": [
                 {"id": "jeveration", "kind": "image", "state": "loaded", "cards": ["C"],
                  "aliases": ["image"], "speed": {"seconds": 0.7, "samples": 12},
@@ -531,14 +560,36 @@ mod tests {
         assert!(b.contains("on demand: qwen-image-2.1 (~40 s to load, stops qwen3-9b, 1328x1328, best text rendering)"), "{b}");
         assert!(b.contains("down: chroma (ComfyUI is down)"), "{b}");
         assert!(b.contains("engines down: ComfyUI (down)"), "{b}");
-        assert!(!b.contains("swift"));
+        assert!(!b.contains("big = swift"), "{b}");
+        assert!(
+            b.contains("Aliases — big -> swift (layout daily); image -> jeveration (layout daily); lead -> claude-opus (default)"),
+            "{b}"
+        );
         assert!(block(&doc(), &["music".into()]).is_none());
+    }
+
+    #[test]
+    fn alias_text_names_the_source() {
+        assert_eq!(
+            alias_text("lead", "opus", Some("default"), Some("daily")),
+            "lead -> opus (default)"
+        );
+        assert_eq!(
+            alias_text("big", "swift", Some("layout"), Some("daily")),
+            "big -> swift (layout daily)"
+        );
+        // a router before 0.17.5 sends no sources
+        assert_eq!(alias_text("big", "swift", None, None), "big -> swift");
     }
 
     #[test]
     fn the_detail_gives_cards_and_costs() {
         let d = detail(&doc(), &["image".into()]);
         assert!(d.contains("Active layout: daily"));
+        assert!(
+            d.contains("Aliases: big -> swift (layout daily), image -> jeveration (layout daily), lead -> claude-opus (default)"),
+            "{d}"
+        );
         assert!(
             d.contains(
                 "loading takes ~40 s (35-50 s, from 3 past loads) on card B and stops qwen3-9b"

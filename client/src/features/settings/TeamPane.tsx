@@ -1,11 +1,14 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Users } from "lucide-react";
-import { teamApi } from "@/lib/api";
+import { ExternalLink, Plus, Users } from "lucide-react";
+import { api, teamApi } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { EFFORTS, badgeText, bodyOf, emptyForm, formOf, modelText, nameError, removeLabel, toggle, type TeamAgentDoc, type TeamDoc, type TeamForm } from "./teamModel";
+import {
+  EFFORTS, aliasLine, badgeText, bodyOf, emptyForm, formOf, modelText, nameError, removeLabel, routerAdminLink, toggle,
+  type AliasLine, type TeamAgentDoc, type TeamDoc, type TeamForm,
+} from "./teamModel";
 
 const field = "h-8 w-full rounded-md border bg-background px-2 text-sm outline-none focus:border-primary disabled:opacity-60";
 const area = "w-full rounded-md border bg-background p-2 font-mono text-xs outline-none focus:border-primary";
@@ -15,6 +18,9 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 /** Settings › Team: the agents the Lead hands work to when the agent mode is Team. */
 export function TeamPane() {
   const q = useQuery({ queryKey: ["admin-team"], queryFn: teamApi.get });
+  // the router admin (Parts menu's Sothoth entry), where the aliases are edited
+  const parts = useQuery({ queryKey: ["parts-launcher"], queryFn: api.partsLauncher, staleTime: 15000, retry: false });
+  const adminUrl = parts.data?.parts.find((p) => p.id === "sothoth")?.url ?? null;
   // null: the list; "": a new agent; a name: that member.
   const [open, setOpen] = useState<string | null>(null);
   if (q.isError) return <div className="p-4 text-xs text-destructive" data-testid="team-error">{errText(q.error)}</div>;
@@ -61,9 +67,26 @@ export function TeamPane() {
                   )}
                 </div>
               </button>
+              <AliasRow line={aliasLine(doc.aliases, a.model, a.name === "lead")} adminUrl={adminUrl} />
             </li>
           ))}
         </ul>
+      )}
+    </div>
+  );
+}
+
+/** `lead → claude-opus (from layout daily)`, with a link to the router admin's editor for it. */
+function AliasRow({ line, adminUrl }: { line: AliasLine | null; adminUrl: string | null }) {
+  if (!line) return null;
+  const href = routerAdminLink(adminUrl, line.hash);
+  return (
+    <div className="flex flex-wrap items-center gap-2 px-3 pb-2 text-xs text-muted-foreground" data-testid="team-alias" data-alias={line.alias}>
+      <span className="font-mono">{line.text}</span>
+      {href && (
+        <a className="inline-flex items-center gap-1 text-primary hover:underline" href={href} target="_blank" rel="noreferrer" data-testid="team-alias-edit">
+          Change in the router <ExternalLink className="size-3" />
+        </a>
       )}
     </div>
   );
@@ -145,7 +168,7 @@ function Editor({ doc, agent, onClose }: { doc: TeamDoc; agent?: TeamAgentDoc; o
       <div className="flex flex-wrap gap-3">
         <label className="block min-w-48 flex-1 space-y-1">
           <span className={label}>Model</span>
-          <input className={cn(field, "font-mono")} value={f.model} onChange={(e) => set({ model: e.target.value })} placeholder="big, fast, image, music or a model name" data-testid="team-model" />
+          <input className={cn(field, "font-mono")} value={f.model} onChange={(e) => set({ model: e.target.value })} placeholder="lead, big, fast, image, music or a model name" data-testid="team-model" />
           <span className="block text-[11px] text-muted-foreground">Empty: the Lead's model.</span>
         </label>
         <label className="block space-y-1">

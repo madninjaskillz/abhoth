@@ -74,6 +74,7 @@ impl AppState {
             .expect("http client");
         let log = RequestLog::open(snap.config.settings.request_log.as_deref());
         let ext = crate::Extensions::new(&snap);
+        crate::control::validate::set_served_elsewhere(snap.config.served_names());
         Arc::new(Self {
             base: RwLock::new(snap.config.clone()),
             snap: RwLock::new(Arc::new(snap)),
@@ -109,6 +110,7 @@ impl AppState {
 
     /// Swap in a new snapshot; requests in flight keep theirs.
     pub fn swap(&self, mut snap: Snapshot) {
+        crate::control::validate::set_served_elsewhere(snap.config.served_names());
         *self.base.write().unwrap() = snap.config.clone();
         if let Some(f) = self.overlay.get() {
             f(&mut snap.config);

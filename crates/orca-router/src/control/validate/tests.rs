@@ -538,28 +538,82 @@ fn a_spanning_instance_is_fitted_per_card_share() {
 // ── LAYOUTS-V2.md 4.1 / 4.4: model aliases per layout, model cards ──────────────────────────
 
 #[test]
-fn layout_model_aliases_parse_and_unknown_targets_warn() {
+fn layout_model_aliases_parse_and_unknown_targets_are_errors() {
     let c: ControlConfig = toml::from_str(&format!(
-        "{SAMPLE}\n[layouts.dense-x2.model_aliases]\nbig = \"dense\"\nfast = \"nope\"\nsmall = \"dense\"\n"
+        "{SAMPLE}\n[layouts.dense-x2.model_aliases]\nbig = \"dense\"\nfast = \"no-such-model-x\"\nsmall = \"dense\"\n"
     ))
     .expect("parses");
     assert_eq!(c.layouts["dense-x2"].model_aliases["big"], "dense");
-    assert!(errors(&c).is_empty(), "{:#?}", errors(&c));
-    assert!(has(
-        &c,
-        "layouts.dense-x2.model_aliases.fast",
-        "not a model or route"
-    ));
+    let e = errors(&c);
+    assert_eq!(e.len(), 1, "{e:#?}");
+    assert_eq!(e[0].path, "layouts.dense-x2.model_aliases.fast");
+    assert!(
+        e[0].message.contains("no model `no-such-model-x`"),
+        "{e:#?}"
+    );
     assert!(has(
         &c,
         "layouts.dense-x2.model_aliases",
         "also a model's id"
     ));
-    assert!(!has(
-        &c,
-        "layouts.dense-x2.model_aliases.big",
-        "not a model"
-    ));
+    assert!(!has(&c, "layouts.dense-x2.model_aliases.big", "no model"));
+}
+
+// ── LAYOUTS-V2.md 9.1: router-wide defaults of the model aliases ─────────────────────────────
+
+#[test]
+fn default_model_aliases_are_checked_like_a_layouts() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[model_aliases]\nlead = \"dense\"\nfast = \"no-such-model-y\"\nempty = \"\"\n"
+    ))
+    .expect("parses");
+    assert_eq!(c.model_aliases["lead"], "dense");
+    let e: Vec<String> = errors(&c).iter().map(|i| i.path.clone()).collect();
+    assert_eq!(e, ["model_aliases.empty", "model_aliases.fast"], "{e:?}");
+    // a route, or a name router.json serves (the Claude engine's), is a model too
+    let mut c = c;
+    c.model_aliases.shift_remove("empty");
+    c.model_aliases
+        .insert("fast".into(), "claude-test-alias-target".into());
+    assert!(!errors(&c).is_empty());
+    set_served_elsewhere(["claude-test-alias-target".to_string()]);
+    assert!(errors(&c).is_empty(), "{:#?}", errors(&c));
+}
+
+#[test]
+fn an_alias_resolves_to_the_layouts_then_the_default() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[model_aliases]\nlead = \"dense\"\nbig = \"dense\"\n\
+         [layouts.dense-x2.model_aliases]\nbig = \"swift\"\nimage = \"pic\"\n"
+    ))
+    .expect("parses");
+    let r = c.resolved_model_aliases(Some("dense-x2"));
+    let got: Vec<(&str, &str, &str)> = r
+        .iter()
+        .map(|a| (a.alias.as_str(), a.target.as_str(), a.source.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("lead", "dense", "default"),
+            ("big", "swift", "layout"),
+            ("image", "pic", "layout"),
+        ]
+    );
+    // a layout that says nothing, or none active: the defaults alone
+    let none: Vec<(String, AliasSource)> = c
+        .resolved_model_aliases(None)
+        .into_iter()
+        .map(|a| (a.target, a.source))
+        .collect();
+    assert_eq!(
+        none,
+        [
+            ("dense".to_string(), AliasSource::Default),
+            ("dense".to_string(), AliasSource::Default)
+        ]
+    );
+    assert_eq!(c.resolved_model_aliases(Some("no-layout")).len(), 2);
 }
 
 #[test]
