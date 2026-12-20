@@ -1,0 +1,101 @@
+// Settings › Team: the agent team the Lead hands work to when the agent mode is Team. Pure (no
+// imports, no DOM), so plain node can test it (test/teamModel.test.ts).
+
+/** One team member as the server sends it (GET /api/admin/team) and takes it (PUT). */
+export interface TeamAgentDoc {
+  name: string;
+  description: string;
+  /** A router model or a layout alias (big, fast, image, music...); empty: the Lead's model. */
+  model?: string;
+  effort?: string;
+  /** The kinds of model this member watches ("llm", "image", ...). */
+  watches: string[];
+  /** The tools it may use; null: all of them. */
+  tools: string[] | null;
+  /** The prompt body (markdown; may hold {{TASK}}, {{CWD}}, {{PLATFORM}}). */
+  prompt: string;
+  /** Read-only: built in as it is, a changed built-in, or one an admin added. */
+  source: "starter" | "edited" | "custom";
+  /** Read-only: the file it was loaded from. */
+  path?: string;
+}
+
+export interface TeamDoc {
+  agents: TeamAgentDoc[];
+  tools: string[];
+  kinds: string[];
+  mode: string;
+  teamMode: boolean;
+}
+
+/** The editor's state. */
+export interface TeamForm {
+  name: string;
+  description: string;
+  model: string;
+  effort: string;
+  watches: string[];
+  allTools: boolean;
+  tools: string[];
+  prompt: string;
+}
+
+export const EFFORTS = ["", "low", "medium", "high"] as const;
+
+export const emptyForm = (): TeamForm => ({ name: "", description: "", model: "", effort: "", watches: [], allTools: true, tools: [], prompt: "" });
+
+export function formOf(a: TeamAgentDoc): TeamForm {
+  return {
+    name: a.name,
+    description: a.description ?? "",
+    model: a.model ?? "",
+    effort: a.effort ?? "",
+    watches: [...(a.watches ?? [])],
+    allTools: a.tools === null || a.tools === undefined,
+    tools: [...(a.tools ?? [])],
+    prompt: a.prompt ?? "",
+  };
+}
+
+/** Why a name can't be used (null: it can): 1-40 of a-z, 0-9 and '-'. */
+export function nameError(name: string, taken: string[] = []): string | null {
+  if (!name) return "Give the agent a name.";
+  if (name.length > 40) return "Names are at most 40 characters.";
+  if (!/^[a-z0-9-]+$/.test(name)) return "Use only a-z, 0-9 and '-'.";
+  if (taken.includes(name)) return `There is already an agent called ${name}.`;
+  return null;
+}
+
+/** The PUT body for the form (source and path are the server's, so they are left out). */
+export function bodyOf(f: TeamForm): Omit<TeamAgentDoc, "source" | "path"> {
+  const model = f.model.trim();
+  const effort = f.effort.trim();
+  return {
+    name: f.name.trim(),
+    description: f.description.trim(),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    watches: [...f.watches],
+    tools: f.allTools ? null : [...f.tools],
+    prompt: f.prompt,
+  };
+}
+
+/** The badge by a member's name. */
+export function badgeText(source: TeamAgentDoc["source"]): string {
+  return source === "starter" ? "starter" : source === "edited" ? "edited" : "custom";
+}
+
+/** What removing a member does (null: it can't be removed; a starter is already built-in). */
+export function removeLabel(source: TeamAgentDoc["source"]): string | null {
+  return source === "edited" ? "Reset to built-in" : source === "custom" ? "Delete" : null;
+}
+
+/** The model line in the list. */
+export const modelText = (a: TeamAgentDoc) => (a.model?.trim() ? a.model.trim() : "the Lead's model");
+
+/** Adds or removes one item from a list, keeping the order of `all` when given. */
+export function toggle(list: string[], item: string, on: boolean, all?: string[]): string[] {
+  const next = on ? (list.includes(item) ? list : [...list, item]) : list.filter((x) => x !== item);
+  return all ? all.filter((x) => next.includes(x)).concat(next.filter((x) => !all.includes(x))) : next;
+}

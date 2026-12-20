@@ -637,6 +637,7 @@ async fn run_direct(
                     t.key(),
                     started.elapsed().as_secs_f64()
                 );
+                crate::metrics::media_time(&d.model, started.elapsed().as_secs_f64());
                 let mut r = crate::proxy::json_response(200, &v);
                 send::mark(&mut r, &t);
                 return Ok(Tried {
@@ -1291,6 +1292,7 @@ async fn run_comfy(
                     t.key(),
                     started.elapsed().as_secs_f64()
                 );
+                crate::metrics::media_time(&p.model, started.elapsed().as_secs_f64());
                 let mut r = crate::proxy::json_response(
                     200,
                     &json!({"created": chrono::Utc::now().timestamp(), "backend": t.server,

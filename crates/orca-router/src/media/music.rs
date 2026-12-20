@@ -217,6 +217,7 @@ async fn generate(cx: &super::Cx<'_>, query: &str, raw: &Bytes) -> Tried {
     }
     let payload = Bytes::from(Value::Object(body).to_string());
     let ts = targets(cx, model.as_deref(), server.as_deref());
+    let started = std::time::Instant::now();
     // a job runs for minutes behind others in the engine's queue
     let patience = Patience(Duration::from_secs(if is_async { 60 } else { 3600 }));
     let tried = send::try_all(cx.http, cx.hub, cx.c, &ts, "music", patience, |_| {
@@ -240,6 +241,12 @@ async fn generate(cx: &super::Cx<'_>, query: &str, raw: &Bytes) -> Tried {
         remember(id, &t);
     }
     if !is_async || tried.response.status().as_u16() != 202 {
+        if !is_async
+            && tried.response.status().is_success()
+            && let Some(m) = model.as_deref()
+        {
+            crate::metrics::media_time(m, started.elapsed().as_secs_f64());
+        }
         return tried;
     }
     match read_json(tried.response).await {

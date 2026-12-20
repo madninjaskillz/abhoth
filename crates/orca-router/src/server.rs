@@ -174,6 +174,11 @@ async fn dispatch(State(cx): State<Ctx>, req: Request) -> Response {
         (Method::GET, orca_core::router_mode::MODELS_PATH) => {
             crate::discovery::models(&st, &headers, peer.map(|p| p.ip())).await
         }
+        // LAYOUTS-V2.md 4.4: what agents can use now, per kind (read-only).
+        (Method::GET, orca_core::router_available::AVAILABLE_PATH) => {
+            let q = path_q.split_once('?').map(|(_, q)| q);
+            crate::available::handle(&st, q, &headers, peer.map(|p| p.ip())).await
+        }
         (Method::GET, orca_core::router_mode::PLAN_PATH) if st.control.get().is_some() => {
             let q = path_q.split_once('?').map(|(_, q)| q);
             crate::user_plan::handle(&st, q, &headers, peer.map(|p| p.ip())).await

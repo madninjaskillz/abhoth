@@ -49,7 +49,7 @@ export function StatusStrip() {
           title={mode.title}
           current={d?.projectModes?.[pid] ?? null}
           defaultMode={prof?.defaultMode ?? "auto"}
-          modes={d?.allModes ?? ["auto", "hands-on", "orchestrator", "peer"]}
+          modes={d?.allModes ?? ["auto", "hands-on", "orchestrator", "team", "peer"]}
           pid={pid}
           switchable={canSwitch}
           disabledWhy={why}

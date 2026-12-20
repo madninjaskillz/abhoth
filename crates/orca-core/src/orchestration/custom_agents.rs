@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use indexmap::IndexMap;
 use regex::Regex;
 
-use super::types::{AgentTypeDefinition, CiMap, ci_key};
+use super::types::{AgentTypeDefinition, CiMap, ci_key, eq_ci};
 use crate::config::project_instructions::find_project_root;
 
 /// YAML frontmatter delimited by `---` lines at the start of the file.
@@ -26,6 +26,31 @@ static MAX_ITERATIONS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^max_iterations:\s*(\d+)\s*$").unwrap());
 static TIMEOUT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^timeout:\s*(\d+)\s*$").unwrap());
+static EFFORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^effort:\s*(.+)$").unwrap());
+static WATCHES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^watches:\s*\[([^\]]*)\]").unwrap());
+static WATCHES_BLOCK_LIST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^watches:\s*\r?\n((?:[ \t]+-[ \t]*.+(?:\r?\n|$))+)").unwrap()
+});
+static TEAM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^team:\s*(true|yes)\s*$").unwrap());
+/// `tools: all` (or `[*]`, `[all]`): every tool the session has.
+static TOOLS_ALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^tools:\s*(?:all|\*|"\*"|\[\s*(?:all|\*|"\*")\s*\])\s*$"#).unwrap()
+});
+
+/// The model kinds an agent may watch.
+pub const WATCH_KINDS: [&str; 7] = ["llm", "image", "video", "music", "tts", "stt", "embedding"];
+
+/// OpenOrca tool names and the Pi profile's names for the same tools, so a definition written
+/// for one profile keeps its tools in the other.
+const TOOL_TWINS: [(&str, &str); 5] = [
+    ("read_file", "read"),
+    ("write_file", "write"),
+    ("edit_file", "edit"),
+    ("list_directory", "ls"),
+    ("glob", "find"),
+];
 
 /// Discovers and parses custom agent definitions from `.orca/agents/` and
 /// `~/.openorca/agents/`. Each `.md` file with YAML frontmatter becomes a custom agent type.
@@ -124,7 +149,12 @@ impl CustomAgentLoader {
                 Some("frontmatter is missing required field 'description'".to_string()),
             );
         };
-        let Some(mut tools) = parse_tools_list(frontmatter) else {
+        let all_tools = TOOLS_ALL.is_match(frontmatter);
+        let Some(mut tools) = (if all_tools {
+            Some(Vec::new())
+        } else {
+            parse_tools_list(frontmatter)
+        }) else {
             return (
                 None,
                 Some(
@@ -139,9 +169,29 @@ impl CustomAgentLoader {
         let mut error = None;
 
         // Validate tool names if a registry is available.
-        if let Some(registered) = registered_tool_names {
+        if let Some(registered) = registered_tool_names.filter(|_| !all_tools) {
             let valid: std::collections::HashSet<String> =
                 registered.iter().map(|t| ci_key(t)).collect();
+            // A name the other profile uses for a registered tool is that tool.
+            for t in tools.iter_mut() {
+                if valid.contains(&ci_key(t)) {
+                    continue;
+                }
+                if let Some(twin) = TOOL_TWINS.iter().find_map(|(a, b)| {
+                    if eq_ci(a, t) {
+                        Some(*b)
+                    } else if eq_ci(b, t) {
+                        Some(*a)
+                    } else {
+                        None
+                    }
+                }) && valid.contains(&ci_key(twin))
+                {
+                    *t = twin.to_string();
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            tools.retain(|t| seen.insert(ci_key(t)));
             let unknown: Vec<String> = tools
                 .iter()
                 .filter(|t| !valid.contains(&ci_key(t)))
@@ -162,14 +212,18 @@ impl CustomAgentLoader {
             }
         }
 
-        if tools.is_empty() {
+        if tools.is_empty() && !all_tools {
             return (None, Some("'tools' list is empty".to_string()));
         }
 
-        let mut def = AgentTypeDefinition::new(name, description, Some(tools), file_path);
+        let mut def =
+            AgentTypeDefinition::new(name, description, (!all_tools).then_some(tools), file_path);
         def.model = parse_model(frontmatter);
         def.max_iterations = parse_positive_int(&MAX_ITERATIONS, frontmatter);
         def.timeout_seconds = parse_positive_int(&TIMEOUT, frontmatter);
+        def.effort = parse_scalar(&EFFORT, frontmatter);
+        def.watches = parse_watches(frontmatter);
+        def.team = TEAM.is_match(frontmatter);
         (Some(def), error)
     }
 
@@ -200,6 +254,48 @@ fn parse_model(frontmatter: &str) -> Option<String> {
     } else {
         Some(model.to_string())
     }
+}
+
+fn parse_scalar(pattern: &Regex, frontmatter: &str) -> Option<String> {
+    let caps = pattern.captures(frontmatter)?;
+    let v = caps[1]
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// `watches: [image, video]` (or a block list): the known kinds, lower case, once each.
+pub fn parse_watches(frontmatter: &str) -> Vec<String> {
+    let raw: Vec<String> = if let Some(inline) = WATCHES.captures(frontmatter) {
+        inline[1].split(',').map(str::to_string).collect()
+    } else if let Some(block) = WATCHES_BLOCK_LIST.captures(frontmatter) {
+        block[1]
+            .split('\n')
+            .map(|l| l.trim().trim_start_matches('-').to_string())
+            .collect()
+    } else {
+        return Vec::new();
+    };
+    normalize_watches(raw.iter().map(String::as_str))
+}
+
+/// Watched kinds as given (`chat` = `llm`, `speech` = `tts`, `all`): the known ones, once each.
+pub fn normalize_watches<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in raw {
+        let w = w.trim().trim_matches(is_trim_quote).to_ascii_lowercase();
+        let w = match w.as_str() {
+            "all" | "*" => return WATCH_KINDS.iter().map(|k| k.to_string()).collect(),
+            "chat" => "llm".to_string(),
+            "speech" => "tts".to_string(),
+            _ => w,
+        };
+        if WATCH_KINDS.contains(&w.as_str()) && !out.contains(&w) {
+            out.push(w);
+        }
+    }
+    out
 }
 
 fn parse_positive_int(pattern: &Regex, frontmatter: &str) -> Option<i32> {

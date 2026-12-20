@@ -284,12 +284,61 @@ pub struct RouterModels {
     /// The router's config revision.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub rev: String,
+    /// The active layout (routers from 0.17.3, with the control plane on).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// The active layout's model aliases (`big` -> `swift-qwen4-35b-a3b`; LAYOUTS-V2.md 4.1):
+    /// what agents' and tools' alias model names mean now.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub layout_aliases: std::collections::BTreeMap<String, String>,
 }
 
 impl RouterModels {
     pub fn find(&self, id: &str) -> Option<&RouterModel> {
         self.models.iter().find(|m| m.id.eq_ignore_ascii_case(id))
     }
+
+    /// What `name` means under the active layout: its alias target, else `None`.
+    pub fn alias_target(&self, name: &str) -> Option<&str> {
+        let name = name.trim();
+        self.layout_aliases
+            .iter()
+            .find(|(a, _)| a.eq_ignore_ascii_case(name))
+            .map(|(_, t)| t.as_str())
+    }
+}
+
+/// The active layout's aliases from the last model list fetched for this router and key, at
+/// any age (never asks the router: for code that can't wait). Empty: none known.
+pub fn cached_layout_aliases(
+    base_url: &str,
+    api_key: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let key = (
+        root_of(base_url),
+        crate::router_link::key_digest(api_key.trim()),
+    );
+    CACHE
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|(_, m)| m.layout_aliases.clone())
+        .unwrap_or_default()
+}
+
+/// `name` with a layout alias resolved (`big` -> the model the active layout maps it to), from
+/// the cached model list of the router `config` talks to; as given when it is no alias, the
+/// router is not known, or this is not router mode.
+pub fn resolve_alias_cached(lm: &crate::config::LmStudioConfig, name: &str) -> String {
+    if !lm.is_router() {
+        return name.to_string();
+    }
+    let aliases = cached_layout_aliases(&lm.base_url, &lm.resolve_api_key());
+    aliases
+        .iter()
+        .find(|(a, _)| a.eq_ignore_ascii_case(name.trim()))
+        .map(|(_, t)| t.clone())
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// The root of a base URL: `http://h:8010/v1/` -> `http://h:8010`. A URL without a scheme gets

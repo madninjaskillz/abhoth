@@ -1432,6 +1432,48 @@ pub struct Model {
     /// How `/v1/images` renders this recipe (D153 phase 4); unset: the defaults of its `arch`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<Recipe>,
+    /// What it is good and bad at, for agents choosing a model (LAYOUTS-V2.md 4.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<ModelCardSpec>,
+}
+
+/// `[models.X.card]` (LAYOUTS-V2.md 4.4): a short, hand-edited card agents read before picking
+/// a model. Measured speed and load times are not written here; the router learns them.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCardSpec {
+    /// One line: what it is for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strengths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weaknesses: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_tips: Vec<String>,
+    /// Sizes or aspect ratios it makes (`1328x1328`, `16:9`), or lengths for audio and video.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<String>,
+    /// Edits (or inpaints) an image it is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<String>,
+}
+
+impl ModelCardSpec {
+    /// The card as clients get it.
+    pub fn wire(&self) -> orca_core::router_available::ModelCard {
+        orca_core::router_available::ModelCard {
+            summary: self.summary.clone(),
+            strengths: self.strengths.clone(),
+            weaknesses: self.weaknesses.clone(),
+            prompt_tips: self.prompt_tips.clone(),
+            sizes: self.sizes.clone(),
+            edits: self.edits,
+            licence: self.licence.clone(),
+        }
+    }
 }
 
 /// An image or video recipe's workflow settings (ROUTER-MEDIA-PLAN.md 4.3). Its files are its `needs`, by
@@ -1738,6 +1780,11 @@ pub struct Layout {
     pub client: IndexMap<String, Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    /// Model aliases while this layout is active (LAYOUTS-V2.md 4.1): `big = "swift-qwen4"`,
+    /// `image = "qwen-image"`. Agents name aliases, so switching layouts never breaks the team.
+    /// (`aliases` above are other names of the layout itself.)
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub model_aliases: IndexMap<String, String>,
     /// `file` (default), `user`, `composed`, `on_demand`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,

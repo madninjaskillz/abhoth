@@ -102,7 +102,7 @@ fn mode_over_the_profile_wins_and_stays_out_of_config_json() {
     assert!(manager.config.agent.peer_mode);
     assert_eq!(
         manager.apply_mode("sideways").unwrap_err(),
-        "Unknown mode 'sideways' (one of auto, hands-on, orchestrator, peer)."
+        "Unknown mode 'sideways' (one of auto, hands-on, orchestrator, team, peer)."
     );
 }
 

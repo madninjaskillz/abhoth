@@ -361,7 +361,7 @@ export function SwitchAllCardsDialog({ pid, busy, open, onClose }: { pid: string
 }
 
 export const MODE_HELP =
-  "auto: the Lead decides when to hand work to helpers. hands-on: the Lead does the work itself. orchestrator: the Lead plans and delegates. peer: parallel pieces go to equal helpers.";
+  "auto: the Lead decides when to hand work to helpers. hands-on: the Lead does the work itself. orchestrator: the Lead plans and delegates. team: the Lead delegates to the agent team (Settings › Team). peer: parallel pieces go to equal helpers.";
 
 type PickState = { engine: string; engineProfile: string; model: string };
 const emptyPick: PickState = { engine: "", engineProfile: "", model: "" };
@@ -471,7 +471,7 @@ function ProfileBuilder({ d, open, onClose, onUse }: { d: ProfileList; open: boo
         <label className="flex items-center gap-2 text-xs">
           Mode
           <select className="rounded border bg-background px-1 py-0.5" value={mode} onChange={(e) => setMode(e.target.value)} title={MODE_HELP} data-testid="builder-mode">
-            {(d.allModes ?? ["auto", "hands-on", "orchestrator", "peer"]).map((m) => (
+            {(d.allModes ?? ["auto", "hands-on", "orchestrator", "team", "peer"]).map((m) => (
               <option key={m}>{m}</option>
             ))}
           </select>
@@ -515,7 +515,7 @@ export function ProfilePicker({ pid, busy, onChanged }: { pid: string; busy: boo
   const prof = current ? all[current] : null;
   const mode = d.projectModes?.[pid] ?? null;
   const defaultMode = prof?.defaultMode ?? "auto";
-  const modes = d.allModes ?? ["auto", "hands-on", "orchestrator", "peer"];
+  const modes = d.allModes ?? ["auto", "hands-on", "orchestrator", "team", "peer"];
   const disabled = busy || saving || primary;
   const why = primary
     ? "This project's session is the TUI's own: /profile there switches it"

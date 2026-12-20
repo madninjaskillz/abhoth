@@ -221,6 +221,12 @@ pub fn is_orchestrator_lead(config: &OrcaConfig) -> bool {
             .eq_ignore_ascii_case("orchestrator")
 }
 
+/// `agent.leadMode` "team" (LAYOUTS-V2.md 4): the Lead delegates to the agent team, picking
+/// members by their descriptions (never in peer mode).
+pub fn is_team_lead(config: &OrcaConfig) -> bool {
+    !config.agent.peer_mode && config.agent.lead_mode.trim().eq_ignore_ascii_case("team")
+}
+
 fn contains_ignore_case(set: &[&str], name: &str) -> bool {
     set.iter().any(|s| s.eq_ignore_ascii_case(name))
 }

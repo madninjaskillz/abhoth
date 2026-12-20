@@ -78,6 +78,15 @@ pub struct AgentTypeDefinition {
     pub max_iterations: Option<i32>,
     /// Optional wall-clock timeout override (seconds); `None` uses `config.agent.timeout_seconds`.
     pub timeout_seconds: Option<i32>,
+    /// Reasoning effort its requests ask for (`low`, `medium`, `high`, ...); `None` = the
+    /// spawn's or the config's.
+    pub effort: Option<String>,
+    /// The model kinds it cares about (`llm`, `image`, `video`, `music`, `tts`, `stt`,
+    /// `embedding`): each turn it is told which models of these kinds it can use now.
+    pub watches: Vec<String>,
+    /// A team member (LAYOUTS-V2.md 4.3): the starter team and agents made in Settings › Team.
+    /// Team members are offered only while the agent mode is Team.
+    pub team: bool,
 }
 
 impl AgentTypeDefinition {
@@ -96,6 +105,9 @@ impl AgentTypeDefinition {
             model: None,
             max_iterations: None,
             timeout_seconds: None,
+            effort: None,
+            watches: Vec::new(),
+            team: false,
         }
     }
 }
@@ -172,6 +184,13 @@ pub struct AgentTypeRegistry {
     /// OpenOrca built-ins name tools the Pi profile doesn't advertise, so they would run with
     /// no tools at all.
     pi_types: Option<CiMap<AgentTypeDefinition>>,
+    /// The starter team (LAYOUTS-V2.md 4.3), offered while [`Self::team_enabled`]; a custom
+    /// type of the same name replaces one.
+    team_types: CiMap<AgentTypeDefinition>,
+    /// The agent mode is Team: team members (starter and custom) are offered.
+    team_enabled: bool,
+    /// The starter Lead (its prompt is the Team mode's part of the main agent's).
+    team_lead: Option<AgentTypeDefinition>,
 }
 
 /// Old OpenOrca type names → Pi profile types, so either vocabulary works.
@@ -271,6 +290,9 @@ impl AgentTypeRegistry {
             built_in_types,
             custom_types: CiMap::default(),
             pi_types: None,
+            team_types: CiMap::default(),
+            team_enabled: false,
+            team_lead: None,
         }
     }
 
@@ -327,6 +349,58 @@ impl AgentTypeRegistry {
         self.pi_types = Some(pi);
     }
 
+    /// The starter team's types (replacing any set before). Offered only while
+    /// [`Self::set_team_enabled`] is on.
+    pub fn set_team(&mut self, team: impl IntoIterator<Item = AgentTypeDefinition>) {
+        self.team_types.clear();
+        self.team_lead = None;
+        for def in team {
+            if eq_ci(&def.name, super::team::LEAD) {
+                self.team_lead = Some(def);
+                continue;
+            }
+            let name = def.name.clone();
+            self.team_types.insert(&name, def);
+        }
+    }
+
+    /// Offer the team (the agent mode is Team) or not.
+    pub fn set_team_enabled(&mut self, on: bool) {
+        self.team_enabled = on;
+    }
+
+    pub fn team_enabled(&self) -> bool {
+        self.team_enabled
+    }
+
+    /// The team members offered now (starter team with custom replacements, then custom team
+    /// members), in that order; empty unless the team is enabled.
+    pub fn team_members(&self) -> Vec<AgentTypeDefinition> {
+        if !self.team_enabled {
+            return Vec::new();
+        }
+        let mut merged = self.team_types.clone();
+        for (name, def) in self.custom_types.iter() {
+            if (def.team || merged.get(name).is_some()) && self.custom_visible(def) {
+                merged.insert(name, def.clone());
+            }
+        }
+        merged.iter().map(|(_, d)| d.clone()).collect()
+    }
+
+    /// The Lead's definition: a custom team file named `lead`, else the starter one.
+    pub fn team_lead(&self) -> Option<AgentTypeDefinition> {
+        self.custom_types
+            .get(super::team::LEAD)
+            .filter(|d| d.team)
+            .cloned()
+            .or_else(|| self.team_lead.clone())
+    }
+
+    fn custom_visible(&self, def: &AgentTypeDefinition) -> bool {
+        !def.team || (self.team_enabled && !eq_ci(&def.name, super::team::LEAD))
+    }
+
     /// Register a single custom agent type. Overwrites any existing custom type with the same
     /// name.
     pub fn register(&mut self, def: AgentTypeDefinition) {
@@ -353,8 +427,17 @@ impl AgentTypeRegistry {
     /// Resolve an agent type by name (case-insensitive). Custom types take precedence over
     /// built-in types. Returns `None` if not found.
     pub fn resolve(&self, name: &str) -> Option<AgentTypeDefinition> {
-        if let Some(custom) = self.custom_types.get(name) {
+        if let Some(custom) = self
+            .custom_types
+            .get(name)
+            .filter(|d| self.custom_visible(d))
+        {
             return Some(custom.clone());
+        }
+        if self.team_enabled
+            && let Some(def) = self.team_types.get(name)
+        {
+            return Some(def.clone());
         }
         if let Some(pi) = &self.pi_types {
             if let Some(def) = pi.get(name) {
@@ -388,8 +471,15 @@ impl AgentTypeRegistry {
     /// built-in in the built-in's position, other customs follow in registration order).
     pub fn get_all(&self) -> Vec<AgentTypeDefinition> {
         let mut merged = self.built_ins().clone();
+        if self.team_enabled {
+            for (name, def) in self.team_types.iter() {
+                merged.insert(name, def.clone());
+            }
+        }
         for (name, def) in self.custom_types.iter() {
-            merged.insert(name, def.clone());
+            if self.custom_visible(def) {
+                merged.insert(name, def.clone());
+            }
         }
         merged.iter().map(|(_, d)| d.clone()).collect()
     }
@@ -400,8 +490,15 @@ impl AgentTypeRegistry {
         for (name, _) in self.built_ins().iter() {
             names.insert(name, ());
         }
-        for (name, _) in self.custom_types.iter() {
-            names.insert(name, ());
+        if self.team_enabled {
+            for (name, _) in self.team_types.iter() {
+                names.insert(name, ());
+            }
+        }
+        for (name, def) in self.custom_types.iter() {
+            if self.custom_visible(def) {
+                names.insert(name, ());
+            }
         }
         names.iter().map(|(k, _)| k.to_string()).collect()
     }

@@ -19,6 +19,21 @@ struct Inner {
     queued_total: u64,
     /// on-demand action -> count
     ondemand: BTreeMap<String, u64>,
+    /// model -> (count, sum duration s, count with a ttft, sum ttft s): successful requests,
+    /// for the speed agents see (LAYOUTS-V2.md 4.4).
+    by_model: BTreeMap<String, (u64, f64, u64, f64)>,
+}
+
+/// Media renders that succeeded, by model: (count, sum seconds). Process-wide, as the media
+/// paths have no `AppState` at hand.
+static MEDIA: Mutex<BTreeMap<String, (u64, f64)>> = Mutex::new(BTreeMap::new());
+
+/// A media request for `model` (an image, a video, a track) that succeeded in `seconds`.
+pub fn media_time(model: &str, seconds: f64) {
+    let mut g = MEDIA.lock().unwrap();
+    let m = g.entry(model.to_string()).or_default();
+    m.0 += 1;
+    m.1 += seconds;
 }
 
 #[derive(Default)]
@@ -36,6 +51,33 @@ impl Metrics {
         t.0 += 1;
         t.1 += ttft.unwrap_or(0.0);
         t.2 += total;
+        if (200..300).contains(&status) {
+            let m = g.by_model.entry(model.to_string()).or_default();
+            m.0 += 1;
+            m.1 += total;
+            if let Some(t) = ttft {
+                m.2 += 1;
+                m.3 += t;
+            }
+        }
+    }
+
+    /// `model`'s measured speed since the router started, chat or media (None: no request
+    /// yet).
+    pub fn model_speed(&self, model: &str) -> Option<orca_core::router_available::ModelSpeed> {
+        let g = self.inner.lock().unwrap();
+        let (n, total, nt, ttft) = g.by_model.get(model).copied().or_else(|| {
+            MEDIA
+                .lock()
+                .unwrap()
+                .get(model)
+                .map(|(n, t)| (*n, *t, 0, 0.0))
+        })?;
+        (n > 0).then(|| orca_core::router_available::ModelSpeed {
+            seconds: (total / n as f64 * 100.0).round() / 100.0,
+            ttft_seconds: (nt > 0).then(|| (ttft / nt as f64 * 100.0).round() / 100.0),
+            samples: n,
+        })
     }
 
     pub fn failover(&self) {

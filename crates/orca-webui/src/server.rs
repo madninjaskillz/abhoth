@@ -592,6 +592,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(crate::settings::routes())
         .merge(crate::overrides_api::routes())
         .merge(crate::tools::routes())
+        .merge(crate::team::routes())
         .merge(crate::connection::routes())
         .merge(crate::engine_choices::routes())
         .merge(crate::files::attachments::routes())

@@ -757,7 +757,7 @@ async fn profiles_catalog_compose_and_the_project_pickers() {
     assert_eq!(cat["available"], true, "{cat}");
     assert_eq!(cat["profiles"]["coder"]["title"], "Coder");
     assert_eq!(cat["profiles"]["coder"]["bridge"], false);
-    assert!(cat["allModes"].as_array().unwrap().len() == 4);
+    assert!(cat["allModes"].as_array().unwrap().len() == 5);
     assert!(cat["projects"].as_object().unwrap().contains_key(&pid));
 
     let composed: Value = host

@@ -437,7 +437,7 @@ export interface LayoutSlot {
 }
 export interface LayoutForm { id: string; title: string; description: string; mode: string; hidden: boolean; cards: Record<string, LayoutSlot> }
 
-export const AGENT_MODES = ["", "auto", "hands-on", "orchestrator", "peer"];
+export const AGENT_MODES = ["", "auto", "hands-on", "orchestrator", "team", "peer"];
 
 export function layoutForm(id: string, l: Json | undefined, cardIds: string[]): LayoutForm {
   const o = obj(l);

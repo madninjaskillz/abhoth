@@ -4,6 +4,7 @@ import type { LoadEstimate, ModelPlan } from "@/features/chat/modelPicker";
 import { csrfHeaders, sessionEnded } from "@/lib/auth";
 import { connectionPath, type RouterAdminDoc } from "@/features/settings/connection";
 import type { OverridesDoc } from "@/features/settings/overridesModel";
+import type { TeamAgentDoc, TeamDoc } from "@/features/settings/teamModel";
 import type { LauncherDoc } from "./parts";
 
 export class ApiError extends Error {
@@ -344,6 +345,13 @@ export const overridesApi = {
   set: (pid: string, key: string, value: unknown) =>
     request<OverridesDoc>("PUT", `/api/projects/${encodeURIComponent(pid)}/overrides/${encodeURIComponent(key)}`, { value }),
   reset: (pid: string, key: string) => request<OverridesDoc>("DELETE", `/api/projects/${encodeURIComponent(pid)}/overrides/${encodeURIComponent(key)}`),
+};
+
+/** Settings › Team: the agent team (admin only). */
+export const teamApi = {
+  get: () => request<TeamDoc>("GET", "/api/admin/team"),
+  put: (name: string, doc: Omit<TeamAgentDoc, "source" | "path">) => request<{ ok: boolean; error?: string }>("PUT", `/api/admin/team/${encodeURIComponent(name)}`, doc),
+  remove: (name: string) => request<{ ok: boolean; removed: boolean }>("DELETE", `/api/admin/team/${encodeURIComponent(name)}`),
 };
 
 export interface GitOpResult {

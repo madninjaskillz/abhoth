@@ -1074,6 +1074,7 @@ pub fn import(src: &Sources, opt: &Options) -> Result<Imported, String> {
                 cards: lc,
                 client,
                 aliases: al,
+                model_aliases: IndexMap::new(),
                 source: source.map(String::from),
                 force: pv["force"].as_bool().unwrap_or(false),
                 hidden: source == Some("composed"),

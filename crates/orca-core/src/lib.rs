@@ -19,6 +19,7 @@ pub mod net_error;
 pub mod orchestration;
 pub mod profiles;
 pub mod progress;
+pub mod router_available;
 pub mod router_link;
 pub mod router_mode;
 pub mod session;

@@ -20,6 +20,7 @@ import { modeOf, visibleInMode } from "./connection";
 import { MigoPanel } from "@/features/machine/MigoSharing";
 import { LocalEnginesPane } from "@/features/machine/LocalEnginesPane";
 import { ToolsPane } from "@/features/tools/ToolsPane";
+import { TeamPane } from "./TeamPane";
 import { onMachineTab, takeMachineTab } from "@/features/machine/machineNav";
 import { AboutPane } from "./AboutPane";
 import { UpdatesPanel } from "./UpdatesPanel";
@@ -362,6 +363,7 @@ function Pane({ id, onTab }: { id: string; onTab: (tab: string) => void }) {
   if (id === "about") return <AboutPane />;
   if (id === "local-engines") return <LocalEnginesPane />;
   if (id === "tools") return <ToolsPane onTab={onTab} />;
+  if (id === "team") return <TeamPane />;
   if (id === "machine") return <MachineFrame />;
   if (id === "inference") return <div className="flex h-full flex-col"><RouterOverviewPane /></div>;
   if (id === "routes") return <div className="flex h-full flex-col"><RouterRoutesPane /></div>;

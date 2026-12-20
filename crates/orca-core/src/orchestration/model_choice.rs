@@ -96,6 +96,11 @@ pub struct RoleModelRequest<'a> {
 /// ([`super::AgentOrchestrator::set_role_model_hook`]).
 pub type RoleModelHook = Arc<dyn Fn(&RoleModelRequest<'_>) -> Option<String> + Send + Sync>;
 
+/// What a model name means under the active layout: the model a layout alias (`big`, `fast`,
+/// `image`) names now, None for a name that is no alias (LAYOUTS-V2.md 4.1). Applied to an
+/// agent type's model and a spawn's before rule 1-2, so an agent's model follows the layout.
+pub type ModelAliasHook = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// The inputs of [`resolve`], one per rule (blank strings count as not given).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModelInputs<'a> {
@@ -114,7 +119,11 @@ pub struct ModelInputs<'a> {
 /// The first rule that names a model, in the order of the module docs. Rule 3 (a named
 /// provider) is decided by the caller, which skips this step for such an agent.
 pub fn resolve(inputs: &ModelInputs<'_>) -> AgentModelChoice {
-    let pick = |m: Option<&str>| m.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string);
+    let pick = |m: Option<&str>| {
+        m.map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+    };
     let rules = [
         (inputs.spawn, AgentModelSource::Spawn),
         (inputs.role, AgentModelSource::Role),
@@ -137,6 +146,7 @@ pub fn check_against_router(
     requested: &str,
 ) -> Result<String, String> {
     let requested = requested.trim();
+    let requested = models.alias_target(requested).unwrap_or(requested);
     if requested.eq_ignore_ascii_case("auto") {
         return Ok(requested.to_string());
     }
@@ -152,7 +162,9 @@ pub fn check_against_router(
         Some(m) if m.can_load == Some(false) => Err(format!(
             "Model '{}' can't run now: {}",
             m.id,
-            m.why_not.as_deref().unwrap_or("the router says it can't be served")
+            m.why_not
+                .as_deref()
+                .unwrap_or("the router says it can't be served")
         )),
         Some(m) => Ok(m.id.clone()),
         None => {
@@ -259,7 +271,10 @@ mod tests {
             "caveling-2-mini"
         );
         assert_eq!(check_against_router(&r, "qwen4").unwrap(), "qwen4-35b");
-        assert_eq!(check_against_router(&r, "Qwen4 35B-A3B").unwrap(), "qwen4-35b");
+        assert_eq!(
+            check_against_router(&r, "Qwen4 35B-A3B").unwrap(),
+            "qwen4-35b"
+        );
         assert_eq!(check_against_router(&r, "auto").unwrap(), "auto");
         let e = check_against_router(&r, "gpt-9").unwrap_err();
         assert!(e.contains("Unknown model 'gpt-9'"), "{e}");

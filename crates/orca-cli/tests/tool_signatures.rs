@@ -71,6 +71,7 @@ fn registry_order_matches_csharp_plugin_order() {
         "transcribe",
         "make_music",
         "make_video",
+        "models_available",
         "ask_user",
         "lsp_call_hierarchy",
         "lsp_diagnostics",

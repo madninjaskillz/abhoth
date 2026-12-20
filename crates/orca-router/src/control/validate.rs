@@ -1116,6 +1116,25 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
             }
             fit_one(c, l, &card_id, &s, prof, art, &cp, v);
         }
+        for (a, target) in &l.model_aliases {
+            if c.models.contains_key(a) {
+                v.push(Issue::warn(
+                    format!("{p}.model_aliases"),
+                    format!("alias `{a}` is also a model's id; the alias wins for agents"),
+                ));
+            }
+            let known = c.models.contains_key(target)
+                || c.models
+                    .values()
+                    .any(|m| m.aliases.iter().any(|x| x == target))
+                || c.routes.contains_key(target);
+            if !known {
+                v.push(Issue::warn(
+                    format!("{p}.model_aliases.{a}"),
+                    format!("`{target}` is not a model or route this config knows"),
+                ));
+            }
+        }
         for a in &l.aliases {
             if let Some(o) = alias_owner.insert(a, lid) {
                 v.push(Issue::err(

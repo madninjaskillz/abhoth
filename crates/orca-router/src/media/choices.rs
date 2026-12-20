@@ -200,6 +200,11 @@ async fn status(c: &ControlConfig, ch: &Choice) -> &'static str {
     }
 }
 
+/// The status of each of `all`, probed concurrently.
+pub async fn statuses(c: &ControlConfig, all: &[Choice]) -> Vec<&'static str> {
+    futures_util::future::join_all(all.iter().map(|ch| status(c, ch))).await
+}
+
 /// The kinds `?kind=` asks for (all of [`KINDS`] without one).
 pub fn kinds(kind: Option<&str>) -> Vec<ModelKind> {
     KINDS

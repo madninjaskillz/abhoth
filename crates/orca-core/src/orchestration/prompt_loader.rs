@@ -42,14 +42,28 @@ impl AgentPromptLoader {
         cwd: &str,
         platform: &str,
     ) -> Option<String> {
-        let template = if is_file_path(&agent_type.prompt_resource_name) {
-            load_from_file(&agent_type.prompt_resource_name)?
-        } else {
-            load_from_embedded_resource(&agent_type.prompt_resource_name)?.to_string()
-        };
+        let mut template = Self::load_body(agent_type)?;
+        // Team members (LAYOUTS-V2.md 4.3) all keep notes and follow the model rules.
+        if agent_type.team {
+            template.push_str("\n\n");
+            template.push_str(&super::team::common_section(&agent_type.name));
+        }
         Some(CustomAgentLoader::substitute_template_vars(
             &template, task, cwd, platform,
         ))
+    }
+
+    /// The prompt template of `agent_type` as written (no variables substituted): its file's
+    /// body, an embedded prompt, or a starter team member's body.
+    pub fn load_body(agent_type: &AgentTypeDefinition) -> Option<String> {
+        let name = &agent_type.prompt_resource_name;
+        if is_file_path(name) {
+            load_from_file(name)
+        } else if let Some(body) = super::team::embedded_prompt(name) {
+            Some(body)
+        } else {
+            load_from_embedded_resource(name).map(str::to_string)
+        }
     }
 
     /// Strip YAML frontmatter if present (the body is the prompt template). Tolerates CRLF

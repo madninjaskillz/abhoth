@@ -26,6 +26,19 @@ fn opt_str<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// `args` with a layout alias in `model` (`image`, `music`) resolved to the model the active
+/// layout maps it to (LAYOUTS-V2.md 4.1); unchanged when it names no alias.
+pub fn with_model_alias(lm: Option<&LmStudioConfig>, args: &Value) -> Value {
+    let mut out = args.clone();
+    if let (Some(lm), Some(m)) = (lm, opt_str(args, "model")) {
+        let resolved = orca_core::router_mode::resolve_alias_cached(lm, m);
+        if resolved != m {
+            out["model"] = Value::String(resolved);
+        }
+    }
+    out
+}
+
 fn slug(text: &str) -> String {
     let mut s = String::new();
     for c in text.chars().flat_map(char::to_lowercase) {
@@ -244,6 +257,7 @@ impl Tool for SpeakTool {
         })
     }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let args = &with_model_alias(Some(&self.lm), args);
         let text = match required_str(args, "text") {
             Ok(t) => t,
             Err(e) => return ToolResult::error(e),
@@ -337,6 +351,7 @@ impl Tool for TranscribeTool {
         })
     }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let args = &with_model_alias(Some(&self.lm), args);
         let path = match required_str(args, "path") {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
@@ -445,6 +460,7 @@ impl Tool for MakeMusicTool {
         })
     }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let args = &with_model_alias(Some(&self.lm), args);
         let prompt = match required_str(args, "prompt") {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
@@ -561,6 +577,7 @@ impl Tool for MakeVideoTool {
         })
     }
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let args = &with_model_alias(Some(&self.lm), args);
         let prompt = match required_str(args, "prompt") {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
@@ -625,6 +642,70 @@ impl Tool for MakeVideoTool {
     }
 }
 
+// ── models_available ──
+
+/// `models_available(kind)` (LAYOUTS-V2.md 4.4): the router's models of a kind with their
+/// state (loaded, on demand, down), card, speed and load cost, so an agent can pick one and
+/// pass it as `model`. Read-only: it never loads anything.
+pub struct ModelsAvailableTool {
+    pub lm: LmStudioConfig,
+}
+
+pub const MODELS_AVAILABLE: &str = "models_available";
+
+#[async_trait::async_trait]
+impl Tool for ModelsAvailableTool {
+    fn name(&self) -> &str {
+        MODELS_AVAILABLE
+    }
+    fn description(&self) -> &str {
+        "List the models of a kind (llm, image, video, music, tts, stt, embedding) the router can run: which are loaded now, which it loads on demand (load time, and what loading would stop) and which are down, with each model's card (strengths, weaknesses, prompt tips, sizes, edit support, licence) and its measured speed. Use it to choose the `model` for generate_image, edit_image, make_music, speak or make_video. It never loads anything."
+    }
+    fn risk_level(&self) -> ToolRiskLevel {
+        ToolRiskLevel::ReadOnly
+    }
+    fn parameter_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["llm", "image", "video", "music", "tts", "stt", "embedding", "all"],
+                         "description": "The kind of model; 'all' lists every kind."}
+            },
+            "required": ["kind"]
+        })
+    }
+    fn render_hints(&self) -> Option<ToolRenderHints> {
+        Some(ToolRenderHints {
+            emoji: "\u{1f9e9}",
+            short_description: "Models available",
+            summary_arg_keys: &["kind"],
+            aliases: &[],
+        })
+    }
+    async fn execute(&self, args: &Value, _ctx: &ToolContext) -> ToolResult {
+        let kind = opt_str(args, "kind").unwrap_or("all").to_ascii_lowercase();
+        let kinds: Vec<String> = if kind == "all" {
+            Vec::new()
+        } else {
+            let k = orca_core::orchestration::custom_agents::normalize_watches([kind.as_str()]);
+            if k.is_empty() {
+                return ToolResult::error(format!(
+                    "Unknown kind '{kind}': one of llm, image, video, music, tts, stt, embedding, all."
+                ));
+            }
+            k
+        };
+        let config = orca_core::config::OrcaConfig {
+            lm_studio: self.lm.clone(),
+            ..Default::default()
+        };
+        match orca_core::router_available::for_config(&config).await {
+            Ok(doc) => ToolResult::success(orca_core::router_available::detail(&doc, &kinds)),
+            Err(e) => ToolResult::error(format!("Could not list the models: {e}")),
+        }
+    }
+}
+
 /// The media tools for a connection.
 pub fn tools(lm: &LmStudioConfig) -> Vec<std::sync::Arc<dyn Tool>> {
     vec![
@@ -632,5 +713,6 @@ pub fn tools(lm: &LmStudioConfig) -> Vec<std::sync::Arc<dyn Tool>> {
         std::sync::Arc::new(TranscribeTool { lm: lm.clone() }),
         std::sync::Arc::new(MakeMusicTool { lm: lm.clone() }),
         std::sync::Arc::new(MakeVideoTool { lm: lm.clone() }),
+        std::sync::Arc::new(ModelsAvailableTool { lm: lm.clone() }),
     ]
 }

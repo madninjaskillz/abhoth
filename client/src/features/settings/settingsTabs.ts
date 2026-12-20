@@ -175,6 +175,15 @@ export const SETTINGS_TABS: TabDef[] = [
     visible: admins,
   },
   {
+    id: "team",
+    label: "Team",
+    kind: "pane",
+    group: "app",
+    blurb: "The agents the Lead hands work to in Team mode: what each does, its model, tools and prompt.",
+    keywords: ["team", "agents", "agent team", "lead", "art lead", "music lead", "roles", "members", "subagents", "models for agents", "team mode", "prompt"],
+    visible: admins,
+  },
+  {
     id: "desktop",
     label: "Desktop app",
     kind: "config",

@@ -4,6 +4,7 @@
 pub mod access;
 pub mod admin_sso;
 pub mod admin_ui;
+pub mod available;
 pub mod avatars;
 pub mod bridges;
 pub mod calendar;

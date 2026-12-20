@@ -291,13 +291,16 @@ pub fn wire_agents(
     if orca_tools_pi::is_pi_profile(&config.tool_profile) && config.pi.agent_tools {
         types.use_pi_profile(config.pi.extra_tools);
     }
+    let names: Vec<String> = session
+        .registry
+        .definitions()
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    // The starter team (LAYOUTS-V2.md 4.3), offered in Team mode; files of the same name replace
+    // its members.
+    types.set_team(orca_core::orchestration::team::starter_team(Some(&names)));
     if let Some(dir) = config_dir {
-        let names: Vec<String> = session
-            .registry
-            .definitions()
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
         let custom = CustomAgentLoader::discover_agents(dir, &cwd, Some(&names), &mut |w| {
             tracing::warn!("{w}");
             if !quiet {

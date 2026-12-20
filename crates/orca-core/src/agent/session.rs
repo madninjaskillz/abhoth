@@ -321,12 +321,23 @@ impl AgentSession {
             .map(|t| PromptTool::new(t.name(), t.description(), t.parameter_schema()))
             .collect();
         let native = self.native_tools && !tools.is_empty();
-        self.prompt_builder.get_system_prompt_for_mode(
+        let mut prompt = self.prompt_builder.get_system_prompt_for_mode(
             &self.config,
             Some(&tools),
             self.plan_mode,
             native,
-        )
+        );
+        // Team mode: the Lead's part, with the team's roster (LAYOUTS-V2.md 4.1).
+        if super::policies::is_team_lead(&self.config)
+            && let Some(section) = self
+                .orchestrator
+                .as_ref()
+                .and_then(|o| o.team_lead_section())
+        {
+            prompt.push_str("\n\n");
+            prompt.push_str(&section);
+        }
+        prompt
     }
 
     /// `SyncSystemPromptToolModeAsync`: rebuild the system prompt when it was built by this

@@ -534,3 +534,54 @@ fn a_spanning_instance_is_fitted_per_card_share() {
         "over 2 cards) but card `B` has"
     ));
 }
+
+// ── LAYOUTS-V2.md 4.1 / 4.4: model aliases per layout, model cards ──────────────────────────
+
+#[test]
+fn layout_model_aliases_parse_and_unknown_targets_warn() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[layouts.dense-x2.model_aliases]\nbig = \"dense\"\nfast = \"nope\"\nsmall = \"dense\"\n"
+    ))
+    .expect("parses");
+    assert_eq!(c.layouts["dense-x2"].model_aliases["big"], "dense");
+    assert!(errors(&c).is_empty(), "{:#?}", errors(&c));
+    assert!(has(
+        &c,
+        "layouts.dense-x2.model_aliases.fast",
+        "not a model or route"
+    ));
+    assert!(has(
+        &c,
+        "layouts.dense-x2.model_aliases",
+        "also a model's id"
+    ));
+    assert!(!has(
+        &c,
+        "layouts.dense-x2.model_aliases.big",
+        "not a model"
+    ));
+}
+
+#[test]
+fn the_drafted_model_cards_fit_the_schema() {
+    // docs/design/model-cards-draft.toml: each card must paste into [models.X.card] as it is
+    let draft: toml::Table = toml::from_str(include_str!(
+        "../../../../../docs/design/model-cards-draft.toml"
+    ))
+    .expect("the draft parses");
+    let models = draft["models"].as_table().unwrap();
+    assert!(models.len() >= 15);
+    for (id, m) in models {
+        let card: ModelCardSpec = m["card"]
+            .clone()
+            .try_into()
+            .unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert!(card.summary.is_some(), "{id}");
+        assert_eq!(card.wire().strengths, card.strengths);
+    }
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[models.dense.card]\nsummary = \"x\"\nedits = false\nsizes = [\"1:1\"]\n"
+    ))
+    .expect("a card parses");
+    assert_eq!(c.models["dense"].card.as_ref().unwrap().sizes, ["1:1"]);
+}

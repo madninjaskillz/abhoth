@@ -81,6 +81,10 @@ pub fn is_advertised_by_lists(name: &str, config: &OrcaConfig) -> bool {
     if name == LEAD_MODE_TOOL {
         return true;
     }
+    // the router's live model list (LAYOUTS-V2.md 4.4)
+    if name == "models_available" {
+        return config.lm_studio.is_router();
+    }
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("mcp_") {
         return true;

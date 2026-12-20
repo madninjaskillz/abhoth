@@ -750,6 +750,23 @@ pub struct AgentConfig {
     pub max_agents: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub planner: Option<PlannerConfig>,
+    /// `agent.team`: per team member, what replaces its definition's model, effort or watched
+    /// kinds (LAYOUTS-V2.md 4.1), e.g. `{"writer": {"model": "claude-haiku"}}`.
+    #[serde(skip_serializing_if = "indexmap::IndexMap::is_empty")]
+    pub team: indexmap::IndexMap<String, TeamMemberConfig>,
+}
+
+/// `agent.team.<name>`: settings over a team member's definition (unset: the definition's).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TeamMemberConfig {
+    /// A router model or a layout alias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watches: Option<Vec<String>>,
 }
 
 impl AgentConfig {
@@ -808,6 +825,7 @@ impl Default for AgentConfig {
             provider_schedule: None,
             max_agents: 0,
             planner: None,
+            team: indexmap::IndexMap::new(),
         }
     }
 }

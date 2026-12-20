@@ -398,6 +398,7 @@ impl Tool for GenerateImageTool {
     }
 
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let args = &crate::media::with_model_alias(self.lm.as_ref(), args);
         let r = match resolve(&self.config, self.lm.as_ref()) {
             Ok(r) => r,
             Err(e) => return ToolResult::error(e),
@@ -542,6 +543,7 @@ impl Tool for EditImageTool {
     }
 
     async fn execute(&self, args: &Value, ctx: &ToolContext) -> ToolResult {
+        let args = &crate::media::with_model_alias(self.lm.as_ref(), args);
         let r = match resolve(&self.config, self.lm.as_ref()) {
             Ok(r) => r,
             Err(e) => return ToolResult::error(e),

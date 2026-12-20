@@ -227,3 +227,33 @@ add §4–5.
   editor grid **(decided)**.
 - Open: what VRAM cap mechanism each engine actually supports (survey per engine, before
   phase 2).
+
+## 9. Phase 4 as built (0.17.3)
+
+- **Team mode.** A fifth agent mode, `team` (`agent.leadMode`), next to auto, hands-on,
+  orchestrator and peer, which are unchanged. In Team mode the starter team and team files are
+  offered as agent types, and the main agent's system prompt gets the Lead's prompt with a roster
+  of the members (description, model with its alias resolved, watched kinds). The Lead delegates
+  with spawn_agent / spawn_agents by agent name. Outside Team mode nothing changes.
+- **Definitions.** `.md` frontmatter gains `effort`, `watches`, `team: true` and `tools: all`.
+  The starter team is built in (`crates/orca-core/src/orchestration/prompts/team/`); a file of the
+  same name in `<config>/agents/` replaces a member. `agent.team.<name>` in config.json may
+  override `model`, `effort` and `watches`. Tool names of the other tool profile map to their
+  twins (`read_file` = `read`).
+- **Aliases.** The layout's model aliases are `[layouts.X.model_aliases]` (`big = "..."`), because
+  `aliases` already names the layout itself. The router returns the active layout's aliases in
+  `/v1/abhoth/models` (`layoutAliases`); an agent's model, a spawn's `model` and the media tools'
+  `model` are resolved against them, else used as given.
+- **Artists' model.** An agent needs a chat model to run, so the artists and the sound designer
+  run on `fast`; their prompts name `image` / `music` as the model to pass to the media tools.
+- **Notes.** `.orca/agents/<name>/notes.md` is put in the member's first message; its prompt says
+  to append to it. Read-only members (researcher, reviewer) put notes in their reply instead.
+- **Availability.** `GET /v1/abhoth/available[?kind=]` (router) gives every model's state
+  (loaded, on demand, down), cards, speed measured since the router started (chat and media),
+  load estimates, aliases and media engine status. Members with `watches` get the compact
+  "Available to you" block in their first message and every follow-up; `models_available(kind)`
+  returns the full detail (router mode only).
+- **Cards.** `[models.X.card]` (summary, strengths, weaknesses, prompt_tips, sizes, edits,
+  licence). Drafts for the current models: `docs/design/model-cards-draft.toml`, to review.
+- **Settings › Team** lists the team, edits members (saved as `<config>/agents/<name>.md`), makes
+  new ones, and resets an edited starter member.

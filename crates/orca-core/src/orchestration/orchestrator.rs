@@ -260,6 +260,8 @@ pub struct AgentOrchestrator {
     lead_model: RwLock<Option<String>>,
     /// Rule 2's hook (a configured model per role); None = no such rule.
     role_model_hook: RwLock<Option<super::model_choice::RoleModelHook>>,
+    /// What a model name means under the active layout (`big` -> a model); None = as given.
+    model_alias_hook: RwLock<Option<super::model_choice::ModelAliasHook>>,
     /// A follow-up after at least this pause gets the thinking-aware compaction first.
     pub resume_compaction_idle: Mutex<Duration>,
     /// How long the report after a timeout may take.
@@ -274,6 +276,8 @@ impl AgentOrchestrator {
         types: AgentTypeRegistry,
         cwd: impl Into<PathBuf>,
     ) -> Arc<Self> {
+        let mut types = types;
+        types.set_team_enabled(crate::agent::policies::is_team_lead(&config));
         Arc::new(Self {
             config: RwLock::new(Arc::new(config)),
             types: RwLock::new(types),
@@ -295,6 +299,7 @@ impl AgentOrchestrator {
             platform: crate::agent::system_prompt::os_version_string(),
             lead_model: RwLock::new(None),
             role_model_hook: RwLock::new(None),
+            model_alias_hook: RwLock::new(None),
             resume_compaction_idle: Mutex::new(Duration::from_secs(120)),
             timeout_report_grace: Mutex::new(Duration::from_secs(180)),
         })
@@ -311,7 +316,89 @@ impl AgentOrchestrator {
     /// Replace the settings agents start with (the session's, after its client or model
     /// changed). Running agents keep reading the new ones from their next request on.
     pub fn set_config(&self, config: OrcaConfig) {
+        self.type_registry_mut()
+            .set_team_enabled(crate::agent::policies::is_team_lead(&config));
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(config);
+    }
+
+    /// How a model name is resolved against the active layout's aliases (LAYOUTS-V2.md 4.1):
+    /// the hook answers the model an alias names now, None for a name that is no alias.
+    pub fn set_model_alias_hook(&self, hook: Option<super::model_choice::ModelAliasHook>) {
+        *self
+            .model_alias_hook
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// `name` with a layout alias resolved; as given when it is none. Without a hook, the
+    /// router's aliases (router mode) answer.
+    pub fn resolve_model_alias(&self, name: &str) -> String {
+        let hook = self
+            .model_alias_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match hook {
+            Some(h) => h(name.trim())
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| name.trim().to_string()),
+            // router mode: the active layout's aliases from the router's last model list
+            None => crate::router_mode::resolve_alias_cached(&self.config().lm_studio, name.trim()),
+        }
+    }
+
+    /// An agent type as it runs: `agent.team` settings over a team member's definition, and
+    /// its model's layout alias resolved.
+    pub fn effective_type(&self, def: AgentTypeDefinition) -> AgentTypeDefinition {
+        let mut def = self.team_configured(def);
+        if let Some(m) = def.model.take() {
+            def.model = Some(self.resolve_model_alias(&m));
+        }
+        def
+    }
+
+    /// The Team mode part of the Lead's system prompt (LAYOUTS-V2.md 4.1): the Lead's prompt
+    /// with the roster of team members (their descriptions, models with aliases resolved, and
+    /// watched kinds). The caller has checked the mode is Team (the session's settings may be
+    /// newer than this orchestrator's), so the team is turned on here.
+    pub fn team_lead_section(&self) -> Option<String> {
+        let (lead, members) = {
+            let mut types = self.type_registry_mut();
+            types.set_team_enabled(true);
+            (types.team_lead()?, types.team_members())
+        };
+        let members: Vec<AgentTypeDefinition> = members
+            .into_iter()
+            .map(|d| self.team_configured(d))
+            .collect();
+        let resolve = |m: &str| Some(self.resolve_model_alias(m));
+        Some(super::team::lead_section(
+            &lead, &members, &resolve, &self.cwd,
+        ))
+    }
+
+    /// `agent.team` settings over a team member's definition.
+    fn team_configured(&self, mut def: AgentTypeDefinition) -> AgentTypeDefinition {
+        if def.team
+            && let Some(o) = self
+                .config()
+                .agent
+                .team
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&def.name))
+                .map(|(_, v)| v.clone())
+        {
+            if let Some(m) = o.model.filter(|m| !m.trim().is_empty()) {
+                def.model = Some(m);
+            }
+            if let Some(e) = o.effort.filter(|e| !e.trim().is_empty()) {
+                def.effort = Some(e);
+            }
+            if let Some(w) = o.watches {
+                def.watches = super::custom_agents::normalize_watches(w.iter().map(String::as_str));
+            }
+        }
+        def
     }
 
     pub fn cwd(&self) -> &std::path::Path {
@@ -395,6 +482,7 @@ impl AgentOrchestrator {
         if config.demo_mode || !config.lm_studio.is_router() {
             return Ok(model.to_string());
         }
+        let model = &self.resolve_model_alias(model);
         match crate::router_mode::models_cached(
             &config.lm_studio.base_url,
             &config.lm_studio.resolve_api_key(),
@@ -822,8 +910,11 @@ impl AgentOrchestrator {
     }
 
     fn resolve_type(&self, name: &str) -> AgentTypeDefinition {
-        let types = self.type_registry();
-        types.resolve(name).unwrap_or_else(|| types.get_default())
+        let def = {
+            let types = self.type_registry();
+            types.resolve(name).unwrap_or_else(|| types.get_default())
+        };
+        self.effective_type(def)
     }
 
     /// Notes for the Lead about agents the user messaged after they finished (each once).
@@ -1046,6 +1137,7 @@ impl AgentOrchestrator {
             })
         });
         let lead_delegates = (is_orchestrator_lead(&self.config())
+            || crate::agent::policies::is_team_lead(&self.config())
             || is_auto_lead(&self.config())
             || self.config().agent.peer_mode)
             && Self::current_agent().is_none();
@@ -1066,7 +1158,7 @@ impl AgentOrchestrator {
             origin: options.origin,
             read_only: options.read_only,
             max_output_tokens_override: options.max_output_tokens,
-            effort: options.effort.clone(),
+            effort: options.effort.clone().or_else(|| type_def.effort.clone()),
             timeout_seconds_override: options.timeout_seconds,
             max_iterations_override: options.max_iterations,
             full_result: options.full_result,
@@ -1826,11 +1918,15 @@ impl AgentOrchestrator {
                 if !native {
                     system_prompt = append_text_tool_instructions(&system_prompt, &filtered);
                 }
-                let user = if self.config().agent.preload_brief_files {
+                let mut user = if self.config().agent.preload_brief_files {
                     brief_files::append(&context.task, &self.cwd)
                 } else {
                     context.task.clone()
                 };
+                if let Some(extra) = self.turn_context(type_def, true).await {
+                    user.push_str("\n\n");
+                    user.push_str(&extra);
+                }
                 let mut s = context.state();
                 s.conversation.add_system_message(system_prompt);
                 s.conversation.add_user_message(user);
@@ -1884,7 +1980,11 @@ impl AgentOrchestrator {
                         }
                     }
                 }
-                context.state().conversation.add_user_message(message);
+                let with_context = match self.turn_context(type_def, false).await {
+                    Some(extra) => format!("{message}\n\n{extra}"),
+                    None => message.to_string(),
+                };
+                context.state().conversation.add_user_message(with_context);
                 let from = if context.state().resumed_by_user {
                     "user"
                 } else {
@@ -2256,6 +2356,30 @@ impl AgentOrchestrator {
             budget.max()
         );
         Some(notice)
+    }
+
+    /// What a turn of an agent starts with besides its task (LAYOUTS-V2.md 4.1, 4.4): a team
+    /// member's notes (on its first turn) and, for the kinds it watches, the "Available to you"
+    /// block from the router's live state (every turn, so a layout switch shows on the next).
+    async fn turn_context(&self, type_def: &AgentTypeDefinition, first: bool) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if first && type_def.team {
+            parts.push(super::team::notes_block(&self.cwd, &type_def.name));
+        }
+        if !type_def.watches.is_empty() {
+            let config = self.config();
+            if !config.demo_mode && config.lm_studio.is_router() {
+                match crate::router_available::for_config(&config).await {
+                    Ok(doc) => {
+                        if let Some(b) = crate::router_available::block(&doc, &type_def.watches) {
+                            parts.push(b);
+                        }
+                    }
+                    Err(e) => tracing::debug!("available models for {}: {e}", type_def.name),
+                }
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     fn build_system_prompt(
@@ -2647,7 +2771,9 @@ impl AgentOrchestrator {
             request_parameters::apply(
                 options,
                 &config,
-                request_model.as_deref().or(config.lm_studio.primary_model()),
+                request_model
+                    .as_deref()
+                    .or(config.lm_studio.primary_model()),
                 false,
             );
             request_parameters::apply_effort(

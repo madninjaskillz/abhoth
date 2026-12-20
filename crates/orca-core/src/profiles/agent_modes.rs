@@ -1,5 +1,5 @@
 //! How the main agent works, chosen separately from the inference profile (`AgentModes`):
-//! "auto", "hands-on", "orchestrator" (agent.leadMode) or "peer" (agent.peerMode, which
+//! "auto", "hands-on", "orchestrator", "team" (agent.leadMode) or "peer" (agent.peerMode, which
 //! overrides the lead mode). A profile's own mode is its default; a project's choice replaces it.
 //! Bridge profiles (agent.engine claude / codex) have no mode.
 
@@ -10,13 +10,16 @@ use super::catalog::ProfileDefinition;
 pub const LEAD_MODE_AUTO: &str = "auto";
 pub const LEAD_MODE_HANDS_ON: &str = "hands-on";
 pub const LEAD_MODE_ORCHESTRATOR: &str = "orchestrator";
+/// The Lead delegates to the agent team (LAYOUTS-V2.md 4).
+pub const LEAD_MODE_TEAM: &str = "team";
 pub const PEER: &str = "peer";
 
 /// Every mode, in picker order.
-pub const ALL: [&str; 4] = [
+pub const ALL: [&str; 5] = [
     LEAD_MODE_AUTO,
     LEAD_MODE_HANDS_ON,
     LEAD_MODE_ORCHESTRATOR,
+    LEAD_MODE_TEAM,
     PEER,
 ];
 
@@ -29,7 +32,7 @@ pub fn normalize(mode: Option<&str>) -> Option<&'static str> {
     ALL.into_iter().find(|m| m.eq_ignore_ascii_case(mode))
 }
 
-/// "Unknown mode 'x' (one of auto, hands-on, orchestrator, peer)."
+/// "Unknown mode 'x' (one of auto, hands-on, orchestrator, team, peer)."
 pub fn unknown_mode_message(mode: &str) -> String {
     format!("Unknown mode '{mode}' (one of {}).", ALL.join(", "))
 }
