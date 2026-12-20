@@ -8,6 +8,8 @@ import {
   AlertTriangle, Brain, Check, ChevronRight, CircleStop, Cloud, Info, Loader2, SendHorizontal, ShieldQuestion, TerminalSquare, Wrench, X,
 } from "lucide-react";
 import { addLocalNotice, useConnection, useProject, useRemoteLinks, useSession, type ChatItem } from "@/store/session";
+import { tabModel, thinkingLabel } from "@/lib/modelNames";
+import { useModelTitles } from "./useRouterModels";
 import { cancelTurn, resolvePermission, runCommand, sendPrompt, sendPromptWithAttachments } from "@/lib/hub";
 import { api } from "@/lib/api";
 import { helpText, modelArg, parseInput, type ParsedInput } from "./slashCommands";
@@ -317,14 +319,21 @@ function BlockMedia({ item }: { item: ChatItem }) {
 
 function Thinking({ item }: { item: Extract<ChatItem, { kind: "thinking" }> }) {
   const [open, setOpen] = useState(false);
-  const { text, streaming } = item;
+  const { id: pid } = useProject();
+  const { text, streaming, model } = item;
+  // The router's titles only matter when the block names a model.
+  const titles = useModelTitles(pid, !!model);
+  const label = thinkingLabel(streaming, model, titles);
+  const tip = tabModel(model, titles)?.full;
   return (
     <div className="rounded-md border border-dashed text-xs text-muted-foreground" data-testid="thinking">
       <button className="flex w-full items-center gap-1.5 px-3 py-1.5" onClick={() => setOpen(!open)} aria-expanded={open}>
-        <ChevronRight className={cn("size-3.5 transition-transform", open && "rotate-90")} />
-        <Brain className="size-3.5" />
-        <span>{streaming ? "thinking…" : "thought"}</span>
-        <span className="ml-auto tabular-nums">{text.length.toLocaleString()} chars</span>
+        <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+        <Brain className="size-3.5 shrink-0" />
+        <span className="min-w-0 truncate whitespace-nowrap" title={tip} data-testid="thinking-label">
+          {label}
+        </span>
+        <span className="ml-auto shrink-0 tabular-nums">{text.length.toLocaleString()} chars</span>
       </button>
       {open && <pre className="max-h-72 overflow-auto whitespace-pre-wrap px-3 pb-2 font-mono">{text}</pre>}
       {open && <BlockMedia item={item} />}

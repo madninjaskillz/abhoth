@@ -160,7 +160,14 @@ export interface LiveSnapshot {
 export type ChatItem =
   | { kind: "user"; key: number; text: string; source: string }
   | { kind: "assistant"; key: number; text: string; streaming: boolean }
-  | { kind: "thinking"; key: number; text: string; streaming: boolean }
+  | {
+      kind: "thinking";
+      key: number;
+      text: string;
+      streaming: boolean;
+      /** The model the turn ran on, from the block's first chunk; absent when the server didn't say. */
+      model?: string;
+    }
   | {
       kind: "tool";
       key: number;
@@ -287,10 +294,17 @@ function reduce(state: SessionState, ev: LiveEvent): Partial<SessionState> {
       const last = items[items.length - 1];
       // One more chunk of the phase it belongs to (the working line's token count).
       const phase = countChunk(state.phase, kind === "assistant" ? "writing" : "thinking");
+      // A thinking block names its model on its first chunk (kept: a later switch doesn't change it).
+      const model = kind === "thinking" && typeof d.model === "string" && d.model ? (d.model as string) : undefined;
       if (last && last.kind === kind && last.streaming) {
-        return { items: [...items.slice(0, -1), { ...last, text: last.text + (d.text ?? "") }], phase };
+        const named = model && last.kind === "thinking" && !last.model ? { model } : {};
+        return { items: [...items.slice(0, -1), { ...last, text: last.text + (d.text ?? ""), ...named }], phase };
       }
-      return { items: [...closeStreaming(items), { kind, key: nextKey++, text: d.text ?? "", streaming: true }], phase };
+      const item: ChatItem =
+        kind === "thinking"
+          ? { kind, key: nextKey++, text: d.text ?? "", streaming: true, ...(model ? { model } : {}) }
+          : { kind, key: nextKey++, text: d.text ?? "", streaming: true };
+      return { items: [...closeStreaming(items), item], phase };
     }
     case "assistantRetract":
       // A stream broke mid-reply and is asked again: drop the text it had shown (UTF-16 units,

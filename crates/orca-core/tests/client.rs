@@ -449,16 +449,27 @@ async fn gateway_header_names_the_served_model() {
         (Some("qwen3.8-27b"), Some("inkling-2-mini"))
     );
 
+    let mut reading = Vec::new();
     let r = c
         .stream(
             "b",
             &[ChatMessage::user("hi")],
             &ChatOptions::default(),
-            &mut |_| {},
+            &mut |e| {
+                if let orca_core::client::StreamEvent::Phase(
+                    orca_core::live::phase::TurnPhase::ReadingPrompt { model, .. },
+                ) = e
+                {
+                    reading.push(model);
+                }
+            },
         )
         .await
         .unwrap();
     assert_eq!(r.served_model.as_deref(), Some("inkling-2-mini"));
+    // The phase names the model that serves the request, not the alias asked for (the web
+    // chat's thinking label shows it).
+    assert_eq!(reading, [Some("inkling-2-mini".to_string())]);
     assert_eq!(
         served.for_actor("b").unwrap().served.as_deref(),
         Some("inkling-2-mini")

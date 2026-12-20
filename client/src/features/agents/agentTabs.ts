@@ -51,7 +51,15 @@ export interface AgentTab {
   state: TabState;
   /** 0..100 while running with a known progress; null otherwise. */
   pct: number | null;
+  /** The model it runs on (what served it, else what it asks for); null when not known. */
+  model: string | null;
 }
+
+/** Placeholders that name no model. */
+const noModel = (m: string | null | undefined) => {
+  const t = m?.trim() ?? "";
+  return t === "" || t.toLowerCase() === "auto" ? null : t;
+};
 
 /** An agent's status word as a tab state. */
 export function tabState(status: string): TabState {
@@ -82,8 +90,11 @@ export function statusLabel(status: string): string {
   }
 }
 
-/** One tab per agent, the Lead first (running while the session is busy). */
-export function buildTabs(agents: LiveAgent[], busy: boolean): AgentTab[] {
+/**
+ * One tab per agent, the Lead first (running while the session is busy). `leadModel`: the
+ * session's model, for a Lead that names none.
+ */
+export function buildTabs(agents: LiveAgent[], busy: boolean, leadModel?: string | null): AgentTab[] {
   const lead = agents.find((a) => a.isLead);
   // Helpers by letter, so a tab stays put when its agent finishes (the bars list running ones first).
   const helpers = agents.filter((a) => !a.isLead).sort((a, b) => (a.letter || "").localeCompare(b.letter || ""));
@@ -91,7 +102,8 @@ export function buildTabs(agents: LiveAgent[], busy: boolean): AgentTab[] {
   return ordered.map((a) => {
     const state = a.isLead ? (busy ? "running" : "idle") : tabState(a.status);
     const pct = state === "running" && a.progress != null ? Math.round(Math.max(0, Math.min(1, a.progress)) * 100) : null;
-    return { id: a.id, letter: a.letter || "·", label: a.isLead ? "Lead" : a.label || `Agent ${a.letter}`, isLead: a.isLead, state, pct };
+    const model = noModel(a.servedModel) ?? noModel(a.model) ?? noModel(a.requestedModel) ?? (a.isLead ? noModel(leadModel) : null);
+    return { id: a.id, letter: a.letter || "·", label: a.isLead ? "Lead" : a.label || `Agent ${a.letter}`, isLead: a.isLead, state, pct, model };
   });
 }
 

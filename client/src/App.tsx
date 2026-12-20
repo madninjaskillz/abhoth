@@ -34,6 +34,8 @@ import { api, type Project } from "@/lib/api";
 import { unwatchProject, watchProject } from "@/lib/hub";
 import { startTab } from "@/store/tabRestore";
 import { cn } from "@/lib/utils";
+import { sessionModel, tabModel } from "@/lib/modelNames";
+import { useModelTitles } from "@/features/chat/useRouterModels";
 
 function useNarrow(query = "(max-width: 900px)") {
   const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
@@ -610,12 +612,16 @@ function ProjectTab({ project, active, onSelect, onClose }: { project: Project; 
   const store = sessionStore(project.id);
   const busy = useStore(store, (s) => s.busy);
   const permissions = useStore(store, (s) => s.permissions.length);
+  const modelId = useStore(store, (s) => sessionModel(s.status, s.model));
+  const titles = useModelTitles(project.id, !!modelId);
+  const model = tabModel(modelId, titles);
   return (
     <Tip
       label={
-        project.remote
+        (project.remote
           ? `${project.path}\nA session on ${project.remote.host}: everyone connected to it sees and drives the same conversation`
-          : `${project.path}${project.primary ? `\n${project.mode === "tui" ? "Shared with the terminal session" : `This ${brandName()}'s own session`}` : ""}`
+          : `${project.path}${project.primary ? `\n${project.mode === "tui" ? "Shared with the terminal session" : `This ${brandName()}'s own session`}` : ""}`) +
+        (model ? `\nModel: ${model.full}` : "")
       }
     >
       <div
@@ -632,6 +638,11 @@ function ProjectTab({ project, active, onSelect, onClose }: { project: Project; 
         <span className={cn("size-1.5 shrink-0 rounded-full", busy ? "animate-pulse bg-primary" : "bg-muted-foreground/40")} />
         {project.remote && <Cloud className="size-3 shrink-0 text-primary" aria-label={`On ${project.remote.host}`} data-testid="remote-tab-icon" />}
         <span className={cn("truncate", !project.exists && "line-through")}>{project.name}</span>
+        {model && (
+          <span className="max-w-24 shrink-0 truncate text-muted-foreground" data-testid="project-tab-model">
+            ({model.short})
+          </span>
+        )}
         {project.primary && project.mode === "tui" && <span className="rounded border px-1 text-[9px] uppercase text-muted-foreground">tui</span>}
         {permissions > 0 && <span className="rounded bg-warning/20 px-1 text-[10px] text-warning">!</span>}
         {!project.primary && (

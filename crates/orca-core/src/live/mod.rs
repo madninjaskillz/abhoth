@@ -224,6 +224,16 @@ impl LiveEventBus {
         self.publish_inner(kind, json!({"text": text}), true);
     }
 
+    /// A thinking delta; `model` (the model the request runs on) goes on the first chunk of a
+    /// block so the client can name it ("Qwen4 thinking…"). It survives the replay merge.
+    pub fn publish_thinking(&self, text: &str, model: Option<&str>) {
+        let mut data = json!({"text": text});
+        if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+            data["model"] = json!(m);
+        }
+        self.publish_inner(types::THINKING_DELTA, data, true);
+    }
+
     fn publish_inner(&self, kind: &str, data: Value, is_text: bool) {
         if !self.is_active() {
             return;
@@ -277,7 +287,10 @@ impl LiveEventBus {
             ev.kind.as_str(),
             types::ASSISTANT_DELTA | types::THINKING_DELTA
         ) && ev.data.get("text").is_some_and(Value::is_string)
-            && ev.data.as_object().is_some_and(|o| o.len() == 1);
+            && ev
+                .data
+                .as_object()
+                .is_some_and(|o| o.keys().all(|k| k == "text" || k == "model"));
         remember(&mut s, &shifted, is_text);
         for (_, h) in &s.handlers {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h(&shifted)));
@@ -426,7 +439,16 @@ fn remember(s: &mut BusState, ev: &LiveEvent, is_text: bool) {
             ev.data["text"].as_str().unwrap_or_default()
         );
         last.seq = ev.seq;
+        // The block's first chunk may name its model: keep it (a later one may name it too).
+        let model = ev
+            .data
+            .get("model")
+            .or_else(|| last.data.get("model"))
+            .cloned();
         last.data = json!({"text": merged});
+        if let Some(m) = model {
+            last.data["model"] = m;
+        }
         return;
     }
     if s.turn.len() >= MAX_TURN_EVENTS {
@@ -472,7 +494,7 @@ fn retract_text(s: &mut BusState, left: &mut [(&str, usize); 2]) {
         } else {
             let keep = String::from_utf16_lossy(&text[..text.len() - slot.1]);
             slot.1 = 0;
-            last.data = json!({"text": keep});
+            last.data["text"] = json!(keep);
         }
     }
 }
@@ -759,6 +781,39 @@ mod tests {
         assert_eq!(seqs, vec![1, 2]);
         drop(sub);
         assert!(!bus.is_active());
+    }
+
+    /// A thinking block's model rides on its first chunk and stays on the merged replay event,
+    /// also when it is forwarded from a worker.
+    #[test]
+    fn a_thinking_blocks_model_survives_the_merge() {
+        let bus = Arc::new(LiveEventBus::new());
+        let (_sub, seen) = collecting(&bus);
+        bus.publish_turn_start(0, "web");
+        bus.publish_thinking("hm", Some("qwen4-35b-a3b"));
+        bus.publish_thinking("mm", None);
+        let turn = bus.current_turn_events();
+        assert_eq!(turn.len(), 2);
+        assert_eq!(turn[1].data["text"], "hmmm");
+        assert_eq!(turn[1].data["model"], "qwen4-35b-a3b");
+        let live = seen.lock().unwrap().clone();
+        assert_eq!(live[1].data["model"], "qwen4-35b-a3b");
+        assert!(
+            live[2].data.get("model").is_none(),
+            "later chunks are text only"
+        );
+        bus.publish_retract(0, 1);
+        assert_eq!(bus.current_turn_events()[1].data["model"], "qwen4-35b-a3b");
+
+        let fwd = Arc::new(LiveEventBus::new());
+        let (_sub2, _) = collecting(&fwd);
+        for e in &live {
+            fwd.forward(e, 0);
+        }
+        let turn = fwd.current_turn_events();
+        assert_eq!(turn.len(), 2);
+        assert_eq!(turn[1].data["text"], "hmmm");
+        assert_eq!(turn[1].data["model"], "qwen4-35b-a3b");
     }
 
     #[test]

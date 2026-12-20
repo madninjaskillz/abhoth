@@ -77,6 +77,22 @@ impl TurnPhase {
         )
     }
 
+    /// The model this phase names (the request's, the one being loaded), when it names one.
+    pub fn model(&self) -> Option<&str> {
+        let m = match self {
+            TurnPhase::Sending { model } | TurnPhase::ReadingPrompt { model, .. } => {
+                model.as_deref()
+            }
+            TurnPhase::Loading { model, .. } | TurnPhase::WaitingForCard { model, .. } => {
+                Some(model.as_str())
+            }
+            _ => None,
+        };
+        // ("the model": a router note that did not say which.)
+        m.map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "the model")
+    }
+
     /// The words both UIs show, without time or counts.
     pub fn label(&self) -> String {
         let named = |m: &Option<String>| m.as_deref().filter(|m| !m.is_empty()).map(str::to_string);

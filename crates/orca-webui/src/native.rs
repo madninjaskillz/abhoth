@@ -331,6 +331,9 @@ struct LiveObserver {
     status: Arc<Mutex<Option<LiveStatus>>>,
     /// What the turn is doing now: a `phase` event goes out whenever it changes.
     phase: orca_core::live::phase::PhaseTracker,
+    /// The model the current request runs on, as its phases named it (the served one once the
+    /// headers or the router said): it goes on each thinking block's first chunk.
+    model: Option<String>,
 }
 
 impl LiveObserver {
@@ -366,6 +369,7 @@ mod phase_tests {
             started: HashMap::new(),
             status: Arc::new(Mutex::new(None)),
             phase: orca_core::live::phase::PhaseTracker::new(),
+            model: None,
         };
         let call = ToolCall {
             id: "c1".into(),
@@ -411,6 +415,48 @@ mod phase_tests {
             .count();
         assert!(phases <= 1, "{phases}");
     }
+
+    /// Each thinking block names the model its request runs on (the served one when the
+    /// headers or the router said), on its first chunk only.
+    #[test]
+    fn a_thinking_block_names_its_model() {
+        let bus = Arc::new(LiveEventBus::new());
+        let seen = Arc::new(Mutex::new(Vec::<orca_core::live::LiveEvent>::new()));
+        let log = seen.clone();
+        let _sub = bus.subscribe(move |ev| {
+            if ev.kind == types::THINKING_DELTA {
+                log.lock().unwrap().push(ev.clone());
+            }
+        });
+        let mut o = LiveObserver {
+            bus: bus.clone(),
+            started: HashMap::new(),
+            status: Arc::new(Mutex::new(None)),
+            phase: orca_core::live::phase::PhaseTracker::new(),
+            model: None,
+        };
+        o.on_phase(&TurnPhase::Sending {
+            model: Some("auto".into()),
+        });
+        o.on_phase(&TurnPhase::ReadingPrompt {
+            model: Some("caveling2-mini".into()),
+            prompt_tokens: None,
+        });
+        o.on_reasoning("hm");
+        o.on_reasoning("mm");
+        o.on_text("Hi");
+        // The next request, after a switch.
+        o.on_phase(&TurnPhase::Sending {
+            model: Some("claude-opus-5-5".into()),
+        });
+        o.on_reasoning("again");
+        let seen = seen.lock().unwrap().clone();
+        let models: Vec<Option<&str>> = seen.iter().map(|e| e.data["model"].as_str()).collect();
+        assert_eq!(
+            models,
+            [Some("caveling2-mini"), None, Some("claude-opus-5-5")]
+        );
+    }
 }
 
 /// Keep the status line for snapshots and send it to the browser.
@@ -427,6 +473,9 @@ fn publish_status(bus: &LiveEventBus, keep: &Mutex<Option<LiveStatus>>, status: 
 
 impl AgentObserver for LiveObserver {
     fn on_phase(&mut self, phase: &orca_core::live::phase::TurnPhase) {
+        if let Some(m) = phase.model() {
+            self.model = Some(m.to_string());
+        }
         let changed = self.phase.set(phase.clone());
         self.phase_changed(changed);
     }
@@ -443,7 +492,9 @@ impl AgentObserver for LiveObserver {
         if !text.is_empty() {
             let changed = self.phase.reasoning();
             self.phase_changed(changed);
-            self.bus.publish_text(types::THINKING_DELTA, text);
+            // A new thinking block names its model (once: the replay keeps it).
+            let model = if changed { self.model.as_deref() } else { None };
+            self.bus.publish_thinking(text, model);
         }
     }
 
@@ -1416,6 +1467,7 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
         started: HashMap::new(),
         status: shared.status.clone(),
         phase: orca_core::live::phase::PhaseTracker::new(),
+        model: None,
     };
     // The model, mode and window this turn runs with (a profile or mode change applies now).
     publish_status(&bus, &shared.status, session.live_status());

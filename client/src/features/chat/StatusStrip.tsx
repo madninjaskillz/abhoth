@@ -13,6 +13,7 @@ import { MODE_LINES, contextView, modeSwitch, modeView, modelLock, modelView, ty
 import { DEFAULT_KEY, choiceNote, defaultName, defaultPlace, defaultSave, pickerGroups, previewLines, previewText, scopeLabel, scopeNote, selectable, type PickerRow } from "./modelPicker";
 import { cardChips, cloudLine, panelRows, panelTitle, phoneSummary, type Dot } from "./cardStrip";
 import { useModelPickerRequest } from "./pickerRequest";
+import { useRouterModels } from "./useRouterModels";
 
 const barColour: Record<Level, string> = { ok: "bg-success", warn: "bg-warning", full: "bg-destructive" };
 const textColour: Record<Level, string> = { ok: "", warn: "text-warning", full: "text-destructive" };
@@ -269,19 +270,6 @@ function ModeChip({
       )}
     </span>
   );
-}
-
-/** The router's models and cards for this project's session (a cached read through this server: it loads nothing). */
-function useRouterModels(pid: string, enabled: boolean, poll = false) {
-  return useQuery({
-    queryKey: ["project-models", pid],
-    queryFn: () => api.projectModels(pid),
-    enabled,
-    staleTime: 10000,
-    retry: false,
-    // The strip follows the cards; a server that isn't a router answers an error: stop asking.
-    refetchInterval: poll ? (q) => (q.state.error ? false : 15000) : false,
-  });
 }
 
 const dotClass: Record<Dot, string> = {

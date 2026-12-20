@@ -527,12 +527,13 @@ impl OpenAiClient {
             };
             self.send_reconnecting(body, retry, &mut notify).await?
         };
-        self.note_header(actor, &response);
+        let served_header = self.note_header(actor, &response);
         // The server took the request: the engine reads the prompt before the first token
-        // (the agent fills in the prompt's size).
+        // (the agent fills in the prompt's size). The model is the one the headers say serves
+        // it (behind an alias such as `auto`), else the one asked for.
         on_event(StreamEvent::Phase(
             crate::live::phase::TurnPhase::ReadingPrompt {
-                model: requested.map(str::to_string),
+                model: served_header.or_else(|| requested.map(str::to_string)),
                 prompt_tokens: None,
             },
         ));
@@ -755,15 +756,17 @@ impl OpenAiClient {
         Ok(response)
     }
 
-    fn note_header(&self, actor: &str, response: &reqwest::Response) {
+    /// Note the served model the response headers name; it is returned too.
+    fn note_header(&self, actor: &str, response: &reqwest::Response) -> Option<String> {
         for name in served_models::HEADERS {
             if let Some(v) = response.headers().get(name).and_then(|v| v.to_str().ok())
                 && let Some(served) = served_models::clean(Some(v))
             {
                 self.served.note_header(actor, &served);
-                return;
+                return Some(served);
             }
         }
+        None
     }
 }
 

@@ -54,6 +54,25 @@ test("tabs: Lead first, one per helper, with compact states", () => {
   assert.equal(buildTabs([lead], false)[0].state, "idle");
 });
 
+test("tabs carry their agent's model: served, else asked for; the Lead falls back to the session's", () => {
+  const tabs = buildTabs(
+    [
+      lead,
+      agent("a1", "A", "running", { model: "muse-glimmer", requestedModel: "big", servedModel: "muse-glimmer-1.5-30b" }),
+      agent("b1", "B", "pending", { model: null, requestedModel: "caveling2-mini" }),
+      agent("c1", "C", "pending", { model: "auto" }),
+    ],
+    true,
+    "claude-opus",
+  );
+  assert.deepEqual(tabs.map((t) => t.model), ["claude-opus", "muse-glimmer-1.5-30b", "caveling2-mini", null]);
+  // The Lead's own model wins over the session's; no model anywhere names none.
+  assert.equal(buildTabs([{ ...lead, model: "qwen4" }], false, "claude-opus")[0].model, "qwen4");
+  assert.equal(buildTabs([lead], false)[0].model, null);
+  // A switch shows at once: the tab follows the agent list it is built from.
+  assert.equal(buildTabs([lead], false, "caveling2-mini")[0].model, "caveling2-mini");
+});
+
 test("status words map to tab states", () => {
   assert.equal(tabState("completedpartial"), "done");
   assert.equal(tabState("cancelled"), "failed");

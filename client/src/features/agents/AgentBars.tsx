@@ -12,6 +12,8 @@ import { cancelAgent } from "@/lib/hub";
 import { MascotThinking } from "@/components/Mascot";
 import { buildTabs, canStop, isBusy, openTabs, selectedTab, statusLabel, watchTabs, type AgentTab } from "./agentTabs";
 import { useAgentUi } from "./agentStore";
+import { sessionModel, tabModel, type TabModel } from "@/lib/modelNames";
+import { useModelTitles } from "@/features/chat/useRouterModels";
 
 /**
  * The footer bars of the TUI, as a strip above the chat: the Lead and each helper with slot and
@@ -107,8 +109,11 @@ function AgentTabs({ agents, busy }: { agents: LiveAgent[]; busy: boolean }) {
   const close = useAgentUi((s) => s.close);
   const autoClose = useAgentUi((s) => s.autoClose);
   const engine = useSession((s) => s.engine);
+  const status = useSession((s) => s.status);
+  const sessionModelId = useSession((s) => s.model);
+  const titles = useModelTitles(pid);
   const [confirm, setConfirm] = useState<LiveAgent | null>(null);
-  const all = buildTabs(agents, busy);
+  const all = buildTabs(agents, busy, sessionModel(status, sessionModelId));
   const tabs = openTabs(all, closed);
   const current = selectedTab(tabs, chosen);
 
@@ -153,6 +158,7 @@ function AgentTabs({ agents, busy }: { agents: LiveAgent[]; busy: boolean }) {
             onClose={t.isLead ? undefined : () => ask(t)}
             external={!t.isLead && agents.find((a) => a.id === t.id)?.type === "progress"}
             engine={engine}
+            model={tabModel(t.model, titles)}
           />
         ))}
       </div>
@@ -186,6 +192,7 @@ function TabButton({
   onClose,
   external,
   engine,
+  model,
 }: {
   tab: AgentTab;
   active: boolean;
@@ -193,6 +200,8 @@ function TabButton({
   onClose?: () => void;
   external?: boolean;
   engine: string;
+  /** Its model, shown in brackets after the label (the full name in the tooltip). */
+  model?: TabModel | null;
 }) {
   const color = agentColor(tab.letter);
   const ref = useRef<HTMLDivElement>(null);
@@ -220,7 +229,7 @@ function TabButton({
         role="tab"
         aria-selected={active}
         onClick={onClick}
-        title={`${tab.isLead ? "Lead (main chat)" : tab.label} · ${tab.state}`}
+        title={`${tab.isLead ? "Lead (main chat)" : tab.label}${model ? ` · ${model.full}` : ""} · ${tab.state}`}
         className={cn("flex items-center gap-1.5 py-1 pl-2", onClose ? "pr-1" : "pr-2")}
         data-testid="agent-tab"
         data-agent={tab.id}
@@ -232,7 +241,14 @@ function TabButton({
         >
           {tab.letter}
         </span>
-        <span className="max-w-[6.5rem] truncate sm:max-w-[9rem]">{tab.label}</span>
+        <span className="max-w-[6.5rem] truncate sm:max-w-[9rem]" data-testid="agent-tab-label">
+          {tab.label}
+        </span>
+        {model && (
+          <span className="max-w-[5.5rem] shrink-0 truncate text-muted-foreground sm:max-w-[8rem]" data-testid="agent-tab-model">
+            ({model.short})
+          </span>
+        )}
         <TabStatus tab={tab} />
       </button>
       {onClose && (

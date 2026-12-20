@@ -36,6 +36,45 @@ test("a retract takes back the tail of the streamed reply, and the retried strea
   assert.equal(last?.kind === "assistant" ? last.text : "", "Hello world");
 });
 
+test("a thinking block keeps the model its first chunk names, also after a switch", () => {
+  const s = sessionStore("thinking-model");
+  s.getState().loadSnapshot(snapshot());
+  s.getState().applyEvents([
+    { seq: 11, type: "thinkingDelta", at: "", data: { text: "Hm", model: "caveling2-mini" } },
+    { seq: 12, type: "thinkingDelta", at: "", data: { text: "m" } },
+    { seq: 13, type: "status", at: "", data: { model: "claude-opus", servedModel: "claude-opus" } },
+    { seq: 14, type: "assistantDelta", at: "", data: { text: "Hi" } },
+    { seq: 15, type: "thinkingDelta", at: "", data: { text: "again", model: "claude-opus" } },
+    { seq: 16, type: "assistantDelta", at: "", data: { text: "!" } },
+    { seq: 17, type: "thinkingDelta", at: "", data: { text: "old server" } },
+  ]);
+  const thinking = s.getState().items.filter((i) => i.kind === "thinking");
+  assert.deepEqual(
+    thinking.map((i) => (i.kind === "thinking" ? [i.text, i.model ?? null, i.streaming] : null)),
+    [
+      ["Hmm", "caveling2-mini", false],
+      ["again", "claude-opus", false],
+      ["old server", null, true],
+    ],
+  );
+});
+
+test("a tab opened mid-turn gets the thinking block's model from the replay", () => {
+  const s = sessionStore("thinking-model-replay");
+  s.getState().loadSnapshot(
+    snapshot({
+      busy: true,
+      currentTurn: [
+        { seq: 9, type: "turnStart", at: "", data: {} },
+        { seq: 10, type: "thinkingDelta", at: "", data: { text: "merged", model: "qwen4-35b-a3b" } },
+      ],
+    }),
+  );
+  const t = s.getState().items.at(-1);
+  assert.equal(t?.kind === "thinking" ? t.model : "", "qwen4-35b-a3b");
+  assert.equal(t?.kind === "thinking" ? t.streaming : false, true);
+});
+
 test("a retract stops at text from before the broken stream", () => {
   const s = sessionStore("retract-partial");
   s.getState().loadSnapshot(snapshot());
