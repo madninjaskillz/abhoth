@@ -60,8 +60,8 @@ async fn list(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// The model aliases as the router resolves them now (LAYOUTS-V2.md 9.1): `{layout, aliases:
-/// {alias: model}, sources: {alias: "layout" | "default"}}`, or `{error}` when the router can't
-/// be asked; null outside router mode.
+/// {alias: model}, sources: {alias: "layout" | "default" | "fallback" | "auto"}, autoChat}`,
+/// or `{error}` when the router can't be asked; null outside router mode.
 async fn model_aliases(config: &orca_core::config::OrcaConfig) -> serde_json::Value {
     let lm = &config.lm_studio;
     if config.demo_mode || !lm.is_router() {
@@ -78,6 +78,7 @@ async fn model_aliases(config: &orca_core::config::OrcaConfig) -> serde_json::Va
             "layout": m.layout,
             "aliases": m.layout_aliases,
             "sources": m.alias_sources,
+            "autoChat": m.auto_chat,
         }),
         Err(e) => json!({ "error": e }),
     }

@@ -1,15 +1,15 @@
-// The chat's status strip, above the prompt box: the Lead's mode (switchable where the profile
-// picker allows it), the model that answered, and how full the context is. Values come from the
-// session's `status` events (orca-core live::LiveStatus), so remote tabs show the server's.
+// The chat's status strip, above the prompt box: the Lead's mode (switchable on any local tab,
+// with or without profiles; otherwise it says why), the model that answered, and how full the
+// context is. Values come from the session's `status` events (orca-core live::LiveStatus), so remote tabs show the server's.
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronDown, Cpu, FoldVertical, Info, Loader2, Star, Users } from "lucide-react";
 import { api, overridesApi, settingsApi } from "@/lib/api";
 import { useProject, useSession } from "@/store/session";
 import { cn } from "@/lib/utils";
-import { MODE_HELP, SwitchAllCardsDialog, useProfiles } from "@/features/profiles/Profiles";
+import { SwitchAllCardsDialog, useProfiles } from "@/features/profiles/Profiles";
 import { isAdmin } from "@/lib/auth";
-import { contextView, modeView, modelLock, modelView, type Level, type ModelView } from "./statusModel";
+import { MODE_LINES, contextView, modeSwitch, modeView, modelLock, modelView, type Level, type ModelView } from "./statusModel";
 import { DEFAULT_KEY, choiceNote, defaultName, defaultPlace, defaultSave, pickerGroups, previewLines, previewText, scopeLabel, scopeNote, selectable, type PickerRow } from "./modelPicker";
 import { cardChips, cloudLine, panelRows, panelTitle, phoneSummary, type Dot } from "./cardStrip";
 import { useModelPickerRequest } from "./pickerRequest";
@@ -27,16 +27,19 @@ export function StatusStrip() {
   const d = remote ? undefined : profiles.data;
   const profileName = d?.available ? d.projects?.[pid] ?? null : null;
   const prof = profileName ? d?.profiles?.[profileName] : null;
-  const chosenMode = d?.available ? d.projectModes?.[pid] ?? prof?.defaultMode ?? null : null;
+  // The project's mode choice: its own endpoint, mapped with or without a profiles API (router mode has none).
+  const modeDoc = useQuery({ queryKey: ["project-mode", pid], queryFn: () => api.projectMode(pid), staleTime: 60000, enabled: !remote, retry: false });
+  const current = remote ? null : modeDoc.data ? modeDoc.data.mode : d?.available ? d.projectModes?.[pid] ?? null : null;
+  const chosenMode = current ?? prof?.defaultMode ?? null;
 
   const ctx = contextView(status);
   const model = modelView(status, prof ? (prof.source === "composed" ? `built: ${prof.title ?? profileName}` : profileName) : null);
   const mode = modeView(status, prof?.bridge ? null : chosenMode);
   if (!ctx && !model && !mode) return null;
 
-  // Switching: as the profile picker allows (not a remote tab, not the TUI's own session, not a bridge).
-  const primary = info.data?.primary === pid;
-  const canSwitch = !remote && !!d?.available && !!d.profiles && !primary && !prof?.bridge;
+  // Switching: any local tab but a bench run, the server's startup session or a bridge engine.
+  const primary = modeDoc.data?.primary ?? info.data?.primary === pid;
+  const sw = modeSwitch({ remote: !!remote, readOnly: !!readOnly || !!modeDoc.data?.readOnly, primary, bridge: !!prof?.bridge });
   const why = busy ? "Change this when the current turn has finished" : undefined;
   // The model picker: local and remote tabs alike (a remote tab's goes to its own server).
   const lock = modelLock({ readOnly, engine: status?.engine, started: true });
@@ -47,11 +50,12 @@ export function StatusStrip() {
         <ModeChip
           text={mode.text}
           title={mode.title}
-          current={d?.projectModes?.[pid] ?? null}
+          current={current}
           defaultMode={prof?.defaultMode ?? "auto"}
-          modes={d?.allModes ?? ["auto", "hands-on", "orchestrator", "team", "peer"]}
+          modes={modeDoc.data?.allModes ?? d?.allModes ?? ["auto", "hands-on", "orchestrator", "team", "peer"]}
           pid={pid}
-          switchable={canSwitch}
+          switchable={sw.switchable}
+          notSwitchableWhy={sw.why}
           disabledWhy={why}
         />
       )}
@@ -163,7 +167,7 @@ function Pop({ label, title, children, className, align = "left", testId }: { la
 
 /** The Lead's mode; a tap opens the project's mode choices (the profile picker's), when it can switch. */
 function ModeChip({
-  text, title, current, defaultMode, modes, pid, switchable, disabledWhy,
+  text, title, current, defaultMode, modes, pid, switchable, notSwitchableWhy, disabledWhy,
 }: {
   text: string;
   title: string;
@@ -172,6 +176,8 @@ function ModeChip({
   modes: string[];
   pid: string;
   switchable: boolean;
+  /** Why the chip can't be switched (shown on hover and on a tap, never a dead chip). */
+  notSwitchableWhy?: string | null;
   disabledWhy?: string;
 }) {
   const qc = useQueryClient();
@@ -186,7 +192,7 @@ function ModeChip({
       const r = await api.setProjectMode(pid, m);
       if (!r.ok) setError(r.message ?? "Not changed.");
       else setOpen(false);
-      await qc.invalidateQueries({ queryKey: ["profiles"] });
+      await Promise.all([qc.invalidateQueries({ queryKey: ["project-mode", pid] }), qc.invalidateQueries({ queryKey: ["profiles"] })]);
     } catch (e) {
       setError((e as { data?: { message?: string } }).data?.message ?? (e instanceof Error ? e.message : String(e)));
     } finally {
@@ -195,11 +201,24 @@ function ModeChip({
   };
   const chip = "flex shrink-0 items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-1.5 py-0.5 font-medium text-primary";
   if (!switchable) {
+    const why = notSwitchableWhy ?? "The mode can't be changed here.";
     return (
-      <span className={chip} title={title} data-testid="status-mode">
-        <Users className="size-3" aria-hidden />
-        <span data-testid="status-mode-text">{text}</span>
-      </span>
+      <Pop
+        testId="status-mode"
+        className="shrink-0"
+        label={
+          <span className={chip}>
+            <Users className="size-3" aria-hidden />
+            <span data-testid="status-mode-text">{text}</span>
+          </span>
+        }
+        title={`${title}\n${why}`}
+      >
+        <div>{title}</div>
+        <div className="mt-1 text-muted-foreground" data-testid="status-mode-why">
+          {why}
+        </div>
+      </Pop>
     );
   }
   return (
@@ -234,12 +253,16 @@ function ModeChip({
                 onClick={() => void pick(m)}
                 data-testid={`status-mode-${m ?? "default"}`}
               >
-                <Check className={cn("size-3.5 shrink-0", !selected && "invisible")} />
-                {m ?? `default: ${defaultMode}`}
+                <Check className={cn("mt-0.5 size-3.5 shrink-0 self-start", !selected && "invisible")} />
+                <span className="min-w-0">
+                  <span className="block">{m ?? `default: ${defaultMode}`}</span>
+                  <span className="block text-[10px] leading-snug text-muted-foreground" data-testid={`status-mode-line-${m ?? "default"}`}>
+                    {m ? MODE_LINES[m] ?? "" : `The profile's or config's own (${defaultMode})`}
+                  </span>
+                </span>
               </button>
             );
           })}
-          <div className="px-2 pt-1 text-[10px] leading-snug text-muted-foreground">{MODE_HELP}</div>
           {saving && <Loader2 className="m-2 size-3.5 animate-spin" />}
           {error && <div className="px-2 py-1 text-destructive">{error}</div>}
         </div>

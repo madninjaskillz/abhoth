@@ -540,6 +540,7 @@ pub fn models_for(st: &AppState, p: Option<&Principal>) -> RouterModels {
         layout: now.layout,
         layout_aliases: now.aliases,
         alias_sources: now.sources,
+        auto_chat: now.auto_chat,
     }
 }
 

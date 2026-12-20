@@ -835,6 +835,146 @@ impl ControlConfig {
         out
     }
 
+    /// Every model alias to resolve: the starter team's ([`TEAM_ALIASES`]), then any the
+    /// defaults or a layout define, in that order.
+    pub fn alias_names(&self) -> Vec<String> {
+        let mut out: Vec<String> = TEAM_ALIASES.iter().map(|a| a.to_string()).collect();
+        let keys = self
+            .model_aliases
+            .keys()
+            .chain(self.layouts.values().flat_map(|l| l.model_aliases.keys()));
+        for k in keys {
+            if !out.iter().any(|a| a == k) {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+
+    /// What an alias is for: `lead`, `big`, `fast` chat; `image`, `music`, `video` by name;
+    /// another, the kind of a model the defaults or a layout name for it (else chat).
+    pub fn alias_kind(&self, alias: &str) -> ModelKind {
+        match alias {
+            "lead" | "big" | "fast" => return ModelKind::Llm,
+            "image" => return ModelKind::Image,
+            "music" => return ModelKind::Music,
+            "video" => return ModelKind::Video,
+            _ => {}
+        }
+        self.model_aliases
+            .get(alias)
+            .into_iter()
+            .chain(
+                self.layouts
+                    .values()
+                    .filter_map(|l| l.model_aliases.get(alias)),
+            )
+            .find_map(|t| self.models.get(t).map(Model::kind))
+            .unwrap_or_default()
+    }
+
+    /// The chat models of layout `layout`, its main one first: on the most cards, then listed
+    /// first.
+    pub fn layout_chat_models(&self, layout: Option<&str>) -> Vec<String> {
+        let Some(l) = layout.and_then(|l| self.layouts.get(l)) else {
+            return Vec::new();
+        };
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for card in l.cards.keys() {
+            for r in self.card_roles(l, card) {
+                if r.role != ModelKind::Llm || r.standing || r.spec.model.is_empty() {
+                    continue;
+                }
+                match counts.iter_mut().find(|(m, _)| *m == r.spec.model) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push((r.spec.model.clone(), 1)),
+                }
+            }
+        }
+        // stable: equal counts keep the layout's order
+        counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+        counts.into_iter().map(|(m, _)| m).collect()
+    }
+
+    /// The chat model an `auto` alias names now (LAYOUTS-V2.md 9.1): of `loaded` (chat models
+    /// serving now, in the router's order), the active layout's main chat model when it is
+    /// loaded, else the one on the most cards, else the first. Never a Claude or Codex model,
+    /// so a subscription is never spent by accident. `None`: no chat model is loaded.
+    pub fn auto_chat_model(&self, layout: Option<&str>, loaded: &[LoadedChat]) -> Option<String> {
+        let ok: Vec<&LoadedChat> = loaded
+            .iter()
+            .filter(|m| {
+                m.cards > 0 && !is_subscription_model(&m.name) && !is_subscription_model(&m.model)
+            })
+            .collect();
+        for main in self.layout_chat_models(layout) {
+            if let Some(m) = ok
+                .iter()
+                .find(|m| m.model == main || self.names_model(&m.name, &main))
+            {
+                return Some(m.name.clone());
+            }
+        }
+        let most = ok.iter().map(|m| m.cards).max()?;
+        ok.iter().find(|m| m.cards == most).map(|m| m.name.clone())
+    }
+
+    /// Whether `name` is `model`'s id or one of its aliases.
+    fn names_model(&self, name: &str, model: &str) -> bool {
+        name == model
+            || self
+                .models
+                .get(model)
+                .is_some_and(|m| m.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
+    }
+
+    /// [`Self::resolved_model_aliases`], then every other alias ([`Self::alias_names`]) as
+    /// `auto` (LAYOUTS-V2.md 9.1): a chat alias names the chat model loaded now
+    /// ([`Self::auto_chat_model`]), a media alias the first loaded model of its kind in
+    /// `loaded.media`. An empty target: nothing of its kind is loaded (or, for media, not
+    /// known here: the router's unnamed-media placement picks, so a client sends no model).
+    ///
+    /// An alias set to [`AUTO`] (in a layout or the defaults, or `lead` falling back to a
+    /// `big` set so) resolves the same way, so a layout's `big = "auto"` beats a default.
+    pub fn resolved_model_aliases_now(
+        &self,
+        layout: Option<&str>,
+        loaded: &LoadedNow,
+    ) -> Vec<ResolvedAlias> {
+        let chat = self.auto_chat_model(layout, &loaded.chat);
+        let auto = |a: &str| -> ResolvedAlias {
+            let target = match self.alias_kind(a) {
+                ModelKind::Llm => chat.clone(),
+                k => loaded
+                    .media
+                    .get(k.as_str())
+                    .and_then(|m| m.first().cloned()),
+            };
+            ResolvedAlias {
+                alias: a.to_string(),
+                target: target.unwrap_or_default(),
+                source: AliasSource::Auto,
+            }
+        };
+        let mut out: Vec<ResolvedAlias> = self
+            .resolved_model_aliases(layout)
+            .into_iter()
+            .map(|r| {
+                if is_auto(&r.target) {
+                    auto(&r.alias)
+                } else {
+                    r
+                }
+            })
+            .collect();
+        for a in self.alias_names() {
+            if !out.iter().any(|r| r.alias == a) {
+                out.push(auto(&a));
+            }
+        }
+        out
+    }
+
     /// Whether `name` is something a request may name: a model's id or one of its aliases, a
     /// route, or a model an upstream lists.
     pub fn knows_model(&self, name: &str) -> bool {
@@ -855,6 +995,42 @@ impl ControlConfig {
 pub const LEAD_ALIAS: &str = "lead";
 pub const LEAD_FALLBACK: &str = "big";
 
+/// The reserved alias value (and agent model) "whatever of its kind is loaded now"
+/// (LAYOUTS-V2.md 9.1); no model may be named so.
+pub const AUTO: &str = "auto";
+
+/// Whether `name` is [`AUTO`] (any case).
+pub fn is_auto(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(AUTO)
+}
+
+/// The aliases the starter team uses (LAYOUTS-V2.md 9.1): always resolved, `auto` when nothing
+/// sets them.
+pub const TEAM_ALIASES: [&str; 5] = ["lead", "big", "fast", "image", "music"];
+
+/// A Claude or Codex model (`claude-opus`, `codex-mini`): a subscription, never picked by `auto`.
+pub fn is_subscription_model(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.starts_with("claude-") || n.starts_with("codex-") || n == "claude" || n == "codex"
+}
+
+/// What is loaded now, for `auto` aliases: chat models serving now (the router's order), and
+/// per media kind (`image`, `music`, `video`) the loaded models.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedNow {
+    pub chat: Vec<LoadedChat>,
+    pub media: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// A chat model serving now: the name a request uses (a route), the catalog model behind it
+/// (else the name) and how many cards serve it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedChat {
+    pub name: String,
+    pub model: String,
+    pub cards: usize,
+}
+
 /// Where a resolved model alias came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AliasSource {
@@ -864,6 +1040,9 @@ pub enum AliasSource {
     Default,
     /// `lead` set nowhere: what `big` names.
     Fallback,
+    /// Set to `auto`, or set nowhere (nor `big`, for `lead`): whatever of its kind is loaded
+    /// now.
+    Auto,
 }
 
 impl AliasSource {
@@ -872,6 +1051,7 @@ impl AliasSource {
             AliasSource::Layout => "layout",
             AliasSource::Default => "default",
             AliasSource::Fallback => "fallback",
+            AliasSource::Auto => "auto",
         }
     }
 }

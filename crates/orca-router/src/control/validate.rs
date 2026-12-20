@@ -110,6 +110,7 @@ pub fn validate(c: &ControlConfig) -> Vec<Issue> {
     models(c, &mut v);
     layouts(c, &mut v);
     model_aliases(c, "model_aliases", &c.model_aliases, &mut v);
+    auto_is_reserved(c, &mut v);
     for (lid, l) in &c.layouts {
         let p = format!("layouts.{}.model_aliases", key(lid));
         model_aliases(c, &p, &l.model_aliases, &mut v);
@@ -171,6 +172,10 @@ fn model_aliases(
             ));
         }
         let ap = format!("{p}.{}", key(a));
+        if is_auto(target) {
+            // reserved: whatever of the alias's kind is loaded now
+            continue;
+        }
         if target.trim().is_empty() {
             v.push(Issue::err(
                 ap,
@@ -184,6 +189,22 @@ fn model_aliases(
                 ),
             ));
         }
+    }
+}
+
+/// `auto` is the alias value "whatever is loaded now" (LAYOUTS-V2.md 9.1): no model, model
+/// alias or route may be named so.
+fn auto_is_reserved(c: &ControlConfig, v: &mut Vec<Issue>) {
+    const WHY: &str = "`auto` is reserved (an alias set to it means whatever is loaded now)";
+    for (id, m) in &c.models {
+        if is_auto(id) {
+            v.push(Issue::err(format!("models.{}", key(id)), WHY));
+        } else if m.aliases.iter().any(|a| is_auto(a)) {
+            v.push(Issue::err(format!("models.{}.aliases", key(id)), WHY));
+        }
+    }
+    for r in c.routes.keys().filter(|r| is_auto(r)) {
+        v.push(Issue::err(format!("routes.{}", key(r)), WHY));
     }
 }
 

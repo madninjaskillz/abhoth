@@ -34,8 +34,11 @@ export interface TeamDoc {
 export interface TeamAliases {
   layout?: string | null;
   aliases?: Record<string, string>;
-  /** alias -> "layout" (the active layout's) or "default" (the router-wide [model_aliases]). */
+  /** alias -> "layout" (the active layout's), "default" (the router-wide [model_aliases]), "fallback"
+   *  (lead on big) or "auto" (set to auto or nowhere: whatever is loaded now; nothing loaded: no target). */
   sources?: Record<string, string>;
+  /** The chat model `auto` names now (an agent's `model: auto`); null: none is loaded (routers from 0.17.7). */
+  autoChat?: string | null;
   /** The router could not be asked. */
   error?: string;
 }
@@ -58,14 +61,26 @@ export function aliasLine(a: TeamAliases | null | undefined, model: string | und
   const layout = a.layout ?? null;
   const find = (n: string) => Object.entries(a.aliases ?? {}).find(([k]) => k.toLowerCase() === n.toLowerCase());
   if (a.error) return isLead ? { alias, text: `${alias} → ? (the router can't be asked: ${a.error})`, hash: "#setup/aliases" } : null;
+  // `model: auto`: the chat model loaded now
+  if (alias.toLowerCase() === "auto") {
+    if (a.autoChat) return { alias, text: `auto → ${a.autoChat} (loaded now)`, hash: "#setup/aliases" };
+    return { alias, text: a.sources && Object.keys(a.sources).length ? "auto → nothing loaded now (the default model)" : "auto (the router picks)", hash: "#setup/aliases" };
+  }
   let target = find(alias);
+  // set to auto or nowhere (routers from 0.17.7): what is loaded now, or that nothing is
+  const autoKey = Object.entries(a.sources ?? {}).find(([k, v]) => k.toLowerCase() === alias.toLowerCase() && v === "auto");
+  if (autoKey) {
+    const text = target ? `${alias} → ${target[1]} (auto: loaded now)` : `${alias} → nothing loaded now (auto: the default model)`;
+    return { alias, text, hash: "#setup/aliases" };
+  }
   // `lead` set nowhere runs on `big` (a router before 0.17.5 doesn't say so itself)
   let source = target ? a.sources?.[target[0]] : undefined;
   if (!target && alias.toLowerCase() === "lead" && find("big")) {
     target = find("big");
     source = "fallback";
   }
-  if (!target) return isLead ? { alias, text: `${alias} → not set (passed on as a model name)`, hash: "#setup/aliases" } : null;
+  // a router before 0.17.7: an unset alias names nothing; the default model runs it
+  if (!target) return isLead ? { alias, text: `${alias} → not set (the default model)`, hash: "#setup/aliases" } : null;
   if (source === "fallback") return { alias, text: `${alias} → ${target[1]} (fallback: big)`, hash: "#setup/aliases" };
   if (source === "layout" && layout) return { alias, text: `${alias} → ${target[1]} (from layout ${layout})`, hash: `#setup/layouts/${encodeURIComponent(layout)}` };
   if (source === "default") return { alias, text: `${alias} → ${target[1]} (default)`, hash: "#setup/aliases" };

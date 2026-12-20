@@ -1578,26 +1578,46 @@ big   = "inkling2-mini"
 music = "sa3"
 ```
 
-- **Resolution:** the active layout's `model_aliases`, else `[model_aliases]`, else the name as
-  given (an alias nothing defines is passed on as a model name). A layout that doesn't mention
-  `lead` still resolves it from the default; with no layout active the defaults alone apply.
-  `lead` set by neither falls back to what `big` names, with the source `fallback` (0.17.6).
-- **Validation:** an alias must name a model this router knows: a `[models]` id or one of its
+- **Resolution:** the active layout's `model_aliases`, else `[model_aliases]`, else (for `lead`
+  only) what `big` names, with the source `fallback` (0.17.6), else **auto** (0.17.7). A layout
+  that doesn't mention `lead` still resolves it from the default; with no layout active the
+  defaults alone apply.
+- **auto (0.17.7):** whatever of the alias's kind is loaded now. Unset means auto, and `auto` may
+  be set explicitly at either level (`big = "auto"`); a layout's `auto` beats the default as any
+  layout value does. Chat aliases (`lead`, `big`, `fast`, and a custom alias whose models
+  elsewhere are chat models): the chat model serving on cards now, preferring the active
+  layout's main chat model (on the most cards, then listed first), else the one on the most
+  cards; never a `claude-*` or `codex-*` model, so a subscription is never spent by accident.
+  Media aliases (`image`, `music`, `video`): the first loaded model of that kind in
+  `/v1/abhoth/available`; `/v1/abhoth/models` leaves them without a model and the client sends
+  none, so the router's unnamed-media placement picks. Nothing loaded: the alias is listed in
+  `aliasSources` as `auto` with no model; a client uses its default model for chat and sends no
+  model for media. `autoChat` in both documents is the chat model `auto` names now, which an
+  agent's `model: auto` (its .md file or Settings › Team) uses. Every alias the starter team uses
+  (`lead`, `big`, `fast`, `image`, `music`) and every alias the config mentions is listed.
+- **Validation:** `auto` (any case) is reserved: an alias may be set to it, and a model, a
+  model's alias or a route named `auto` is an error. Otherwise an alias must name a model this router knows: a `[models]` id or one of its
   `aliases`, a route, a Cloud upstream's model, or a name `router.json` serves (its deployments,
   the Claude and Codex engines' routes when they are on). Anything else is an error
   (`no model `x``), as for a layout card's model; an empty value is an error too (remove the
   key to use the default). An alias that is also a model's id is a warning (the alias wins).
 - **Shown with its source:** `GET /v1/abhoth/models` (`layoutAliases`, `aliasSources`) and
-  `GET /v1/abhoth/available` (`aliases`, `aliasSources`: `layout` or `default`), the members'
-  "Available to you" block (`Aliases — lead -> claude-opus (default); big -> swift (layout
-  daily)`), `models_available`, and Settings › Team (`lead → claude-opus (default)` with a link
-  to the editor).
+  `GET /v1/abhoth/available` (`aliases`, `aliasSources`: `layout`, `default`, `fallback` or
+  `auto`), the members' "Available to you" block (`Aliases — lead -> claude-opus (default); big
+  -> muse-glimmer-1.5-30b (auto: loaded now); fast -> nothing loaded now (auto)`),
+  `models_available`, Settings › Team (`lead → claude-opus (default)` with a link to the
+  editor) and the router admin's Team models editors.
 - **Editing:** the admin's Setup › Layouts tab has **Team models: defaults** above the layouts
   list (`[model_aliases]`) and a **Team models** section in each layout's dialog: one dropdown per
   alias, filtered by its kind (chat models for lead/big/fast, image models for image, music
-  models for music; any for others), "use default (X)" first. Both save through the forms' audited
-  config edit. `#setup/aliases` and `#setup/layouts/<id>` open them directly.
-- **An older router** refuses `[model_aliases]` (unknown key) and sends no `aliasSources`.
+  models for music; any for others). In a layout: "use default (X)" (X may read `auto`), then
+  "auto (whatever is loaded)", then the models. In the defaults: "auto (whatever is loaded)"
+  first, which is also what unset means (chosen, it is written as `"auto"`), then the models.
+  Both save through the forms' audited config edit. `#setup/aliases` and `#setup/layouts/<id>` open them directly.
+- **An older router** refuses `[model_aliases]` (unknown key) and sends no `aliasSources`; one
+  before 0.17.7 passes an unset alias on as its name, and a 0.17.7 client treats an unresolved
+  team alias as "the default model" (chat) or "no model" (media), and leaves `model: auto` to the
+  router.
 
 ## 5. Engine lifecycle and layout switches
 

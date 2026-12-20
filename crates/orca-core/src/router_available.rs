@@ -114,9 +114,14 @@ pub struct AvailableModels {
     /// default (LAYOUTS-V2.md 9.1).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, String>,
-    /// Where each alias comes from: `layout` or `default` (routers from 0.17.5).
+    /// Where each alias comes from: `layout`, `default`, `fallback` or `auto` (set to `auto`
+    /// or nowhere: what is loaded now; with nothing loaded the alias is only here). Routers
+    /// from 0.17.5 (`auto` from 0.17.7).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub alias_sources: BTreeMap<String, String>,
+    /// The chat model `auto` names now (routers from 0.17.7; None: none loaded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_chat: Option<String>,
     pub models: Vec<AvailableModel>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub engines: Vec<AvailableEngine>,
@@ -124,7 +129,19 @@ pub struct AvailableModels {
 
 /// `lead -> claude-opus (default)`, `big -> swift (layout daily)`: an alias with what it names
 /// and where that comes from.
+/// An `auto` one: `big -> swift (auto: loaded now)`, or with nothing loaded
+/// `big -> nothing loaded now (auto)` (`image -> whatever is loaded (auto)` for media, which
+/// the router places itself).
 pub fn alias_text(alias: &str, target: &str, source: Option<&str>, layout: Option<&str>) -> String {
+    if source == Some("auto") {
+        return if !target.is_empty() {
+            format!("{alias} -> {target} (auto: loaded now)")
+        } else if matches!(alias, "image" | "music" | "video") {
+            format!("{alias} -> whatever is loaded (auto)")
+        } else {
+            format!("{alias} -> nothing loaded now (auto)")
+        };
+    }
     match (source, layout) {
         (Some("default"), _) => format!("{alias} -> {target} (default)"),
         (Some("fallback"), _) => format!(
@@ -140,12 +157,19 @@ pub fn alias_text(alias: &str, target: &str, source: Option<&str>, layout: Optio
 impl AvailableModels {
     /// Every alias as [`alias_text`], in name order.
     pub fn alias_lines(&self) -> Vec<String> {
-        self.aliases
-            .iter()
-            .map(|(a, t)| {
+        let mut names: Vec<&String> = self
+            .aliases
+            .keys()
+            .chain(self.alias_sources.keys())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|a| {
                 alias_text(
                     a,
-                    t,
+                    self.aliases.get(a).map(String::as_str).unwrap_or(""),
                     self.alias_sources.get(a).map(String::as_str),
                     self.layout.as_deref(),
                 )
@@ -160,6 +184,7 @@ impl AvailableModels {
             layout: self.layout.clone(),
             aliases: self.aliases.clone(),
             alias_sources: self.alias_sources.clone(),
+            auto_chat: self.auto_chat.clone(),
             models: self
                 .models
                 .iter()
@@ -209,9 +234,7 @@ pub async fn fetch(
     })?;
     let status = response.status().as_u16();
     if status == 404 {
-        return Err(
-            "this router does not list available models (it is older than 0.17.3)".into(),
-        );
+        return Err("this router does not list available models (it is older than 0.17.3)".into());
     }
     if status == 401 || status == 403 {
         return Err(format!("the router refused the API key ({status})"));
@@ -402,7 +425,7 @@ pub fn block(doc: &AvailableModels, kinds: &[String]) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
-    if !doc.aliases.is_empty() {
+    if !doc.aliases.is_empty() || !doc.alias_sources.is_empty() {
         lines.push(format!("Aliases — {}", doc.alias_lines().join("; ")));
     }
     Some(format!(
@@ -419,7 +442,7 @@ pub fn detail(doc: &AvailableModels, kinds: &[String]) -> String {
     if let Some(l) = &doc.layout {
         out.push_str(&format!("Active layout: {l}\n"));
     }
-    if !doc.aliases.is_empty() {
+    if !doc.aliases.is_empty() || !doc.alias_sources.is_empty() {
         out.push_str(&format!("Aliases: {}\n", doc.alias_lines().join(", ")));
     }
     if doc.models.is_empty() {
@@ -588,6 +611,31 @@ mod tests {
         );
         // a router before 0.17.5 sends no sources
         assert_eq!(alias_text("big", "swift", None, None), "big -> swift");
+        // set to `auto` or nowhere: what is loaded now, or that nothing is
+        assert_eq!(
+            alias_text("big", "muse-glimmer-1.5-30b", Some("auto"), Some("daily")),
+            "big -> muse-glimmer-1.5-30b (auto: loaded now)"
+        );
+        assert_eq!(
+            alias_text("fast", "", Some("auto"), None),
+            "fast -> nothing loaded now (auto)"
+        );
+        assert_eq!(
+            alias_text("image", "", Some("auto"), None),
+            "image -> whatever is loaded (auto)"
+        );
+    }
+
+    #[test]
+    fn an_auto_alias_with_nothing_loaded_is_still_listed() {
+        let mut d = doc();
+        d.alias_sources.insert("fast".into(), "auto".into());
+        let lines = d.alias_lines();
+        assert!(
+            lines.contains(&"fast -> nothing loaded now (auto)".to_string()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"big -> swift (layout daily)".to_string()));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // The chat's status strip: context meter, model and Lead mode (statusModel.ts has no imports).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { compactTokens, contextLevel, contextView, modeView, modelLock, modelView, type StatusLike } from "../src/features/chat/statusModel.ts";
+import { MODE_LINES, compactTokens, contextLevel, contextView, modeSwitch, modeView, modelLock, modelView, type StatusLike } from "../src/features/chat/statusModel.ts";
 
 const base: StatusLike = {
   contextTokens: 41_200,
@@ -86,4 +86,36 @@ test("modelLock: local and remote tabs pick; bench runs, bridges and unstarted s
   assert.match(modelLock({ engine: null, started: false }) ?? "", /once the session has started/);
   // A bench run says so even before it has a status.
   assert.match(modelLock({ readOnly: true, started: false }) ?? "", /bench run/);
+});
+
+test("the mode chip switches on a local tab without profiles or layouts (router mode)", () => {
+  // Nothing about profiles goes in: the mode is a config setting with its own endpoint.
+  const local = { remote: false, readOnly: false, primary: false, bridge: false };
+  assert.deepEqual(modeSwitch(local), { switchable: true, why: null });
+});
+
+test("a mode chip that can't switch says why", () => {
+  const local = { remote: false, readOnly: false, primary: false, bridge: false };
+  const remote = modeSwitch({ ...local, remote: true });
+  assert.equal(remote.switchable, false);
+  assert.match(remote.why!, /another server/);
+  const bench = modeSwitch({ ...local, readOnly: true });
+  assert.equal(bench.switchable, false);
+  assert.match(bench.why!, /bench run/);
+  const bridge = modeSwitch({ ...local, bridge: true });
+  assert.equal(bridge.switchable, false);
+  assert.match(bridge.why!, /Claude Code and Codex/);
+  const primary = modeSwitch({ ...local, primary: true });
+  assert.equal(primary.switchable, false);
+  assert.match(primary.why!, /startup session.*--mode/);
+  // every refusal has a reason
+  for (const k of ["remote", "readOnly", "primary", "bridge"] as const) {
+    const r = modeSwitch({ ...local, [k]: true });
+    assert.ok(!r.switchable && r.why && r.why.length > 10, k);
+  }
+});
+
+test("every mode has a one-line description; team points at Settings › Team", () => {
+  for (const m of ["auto", "hands-on", "orchestrator", "team", "peer"]) assert.ok(MODE_LINES[m], m);
+  assert.equal(MODE_LINES.team, "A Lead hands work to the agent team (Settings › Team)");
 });

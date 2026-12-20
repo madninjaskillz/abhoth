@@ -619,6 +619,8 @@ fn router(state: Arc<AppState>) -> Router {
     if state.options.profiles_url.is_some() {
         api = api.merge(crate::profiles::routes());
     }
+    // A project's agent mode needs no profiles API (router mode has none).
+    api = api.merge(crate::profiles::mode_routes());
     if state.bench.is_some() {
         api = api.merge(crate::bench::endpoints::routes());
     }

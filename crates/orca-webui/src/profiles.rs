@@ -1,6 +1,8 @@
 //! Inference profiles (`ProfileEndpoints`): the catalog for the pickers, the profile builder
 //! (compose, save, delete), the server-wide switch with its plan and job, and each project's
-//! profile and agent mode. Only mapped when a profiles API is configured.
+//! profile. Only mapped when a profiles API is configured; a project's agent mode
+//! ([`mode_routes`]) is mapped always, since it is a config setting (agent.leadMode /
+//! agent.peerMode) and needs no profiles API (router mode has none).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,7 +29,15 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/profiles/switch", post(switch))
         .route("/api/profiles/jobs/{id}", get(job))
         .route("/api/projects/{pid}/profile", post(project_profile))
-        .route("/api/projects/{pid}/mode", post(project_mode))
+}
+
+/// A project's agent mode: `GET` its choice and the modes, `POST {mode}` to change it.
+/// Independent of the profiles API, so router mode (no profiles) can switch modes too.
+pub fn mode_routes() -> Router<Arc<AppState>> {
+    Router::new().route(
+        "/api/projects/{pid}/mode",
+        get(project_mode_get).post(project_mode),
+    )
 }
 
 fn err(status: StatusCode, msg: &str) -> Response {
@@ -316,6 +326,22 @@ async fn project_profile(
         axum::Json(json!({"ok": result.ok, "profile": name, "message": result.message})),
     )
         .into_response()
+}
+
+/// The project's chosen mode (`null`: the profile's own, or the config's), every mode, and
+/// whether this is the server's startup session (its mode is set where it was started).
+async fn project_mode_get(State(s): State<Arc<AppState>>, Path(pid): Path<String>) -> Response {
+    let Some(rt) = s.projects.get(&pid) else {
+        return err(StatusCode::NOT_FOUND, "No such project.");
+    };
+    let mode = s.projects.modes.get(&pid).filter(|m| !m.is_empty());
+    axum::Json(json!({
+        "mode": mode,
+        "allModes": agent_modes::ALL,
+        "primary": rt.is_primary,
+        "readOnly": rt.read_only,
+    }))
+    .into_response()
 }
 
 async fn project_mode(

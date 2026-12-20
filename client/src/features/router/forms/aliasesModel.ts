@@ -1,7 +1,8 @@
 // Team models (LAYOUTS-V2.md 9.1): the model aliases agents name (lead, big, fast, image, music),
 // their router-wide defaults (`[model_aliases]`) and each layout's own values
 // (`[layouts.X.model_aliases]`). An alias resolves to the active layout's value, else the default,
-// else the name as given. Pure functions only (tested with plain node).
+// else (lead) big's, else "auto": whatever of its kind is loaded now. "auto" may also be set
+// explicitly at either level. Pure functions only (tested with plain node).
 import type { FormEdit, Json, Obj } from "./formModel";
 
 /** The aliases the starter team uses, always offered. */
@@ -80,32 +81,65 @@ export function modelChoices(data: Obj | null, alias: string, extra: string[] = 
   return [...out].sort((a, b) => a.localeCompare(b));
 }
 
+/** The reserved alias value: whatever of the alias's kind is loaded now (never a Claude or Codex model). */
+export const AUTO = "auto";
+export const AUTO_LABEL = "auto (whatever is loaded)";
+export const isAuto = (v: string | undefined): boolean => (v ?? "").trim().toLowerCase() === AUTO;
+
 /**
- * The dropdown's options for an alias: first "use default (X)" (or, for the defaults themselves,
- * "not set"), then the models of its kind. A value the list lacks (set by hand) is kept.
+ * The dropdown's options for an alias. In a layout: "use default (X)" (`fallback`), then
+ * "auto (whatever is loaded)", then the models of its kind. For the defaults (`fallback` null),
+ * auto is also what unset means, so it is the one first option (chosen: written as "auto").
+ * A value the list lacks (set by hand) is kept.
  */
-export function aliasOptions(choices: string[], current: string, fallback: { label: string }): [string, string][] {
-  const opts: [string, string][] = [["", fallback.label]];
-  const all = current && !choices.includes(current) ? [current, ...choices] : choices;
-  for (const m of all) opts.push([m, m]);
+export function aliasOptions(choices: string[], current: string, fallback: { label: string } | null): [string, string][] {
+  const opts: [string, string][] = fallback ? [["", fallback.label]] : [];
+  opts.push([AUTO, AUTO_LABEL]);
+  const all = current && !isAuto(current) && !choices.includes(current) ? [current, ...choices] : choices;
+  for (const m of all) if (!isAuto(m)) opts.push([m, m]);
   return opts;
 }
 
-/** The first option's words in a layout: what the alias falls back to. */
-export function defaultOptionLabel(def: string | undefined, alias?: string): string {
-  if (def) return `use default (${def})`;
-  return alias === "lead" ? "use default (none: falls back to big)" : "use default (none: the name as given)";
+/** The defaults editor's value for an alias: unset reads as auto (they are one option). */
+export const defaultsValue = (values: Record<string, string>, alias: string): string => (isAuto(values[alias]) || !values[alias] ? AUTO : values[alias]);
+
+/** The first option's words in a layout: what the alias falls back to (`defs`: the router-wide defaults). */
+export function defaultOptionLabel(def: string | undefined, alias?: string, defs: Record<string, string> = {}): string {
+  if (def) return `use default (${isAuto(def) ? "auto" : def})`;
+  if (alias === "lead" && defs.big) return `use default (falls back to big: ${isAuto(defs.big) ? "auto" : defs.big})`;
+  return "use default (auto)";
 }
 
-/** What an alias resolves to under a layout, and where from. `lead` set nowhere: `big`'s model. */
-export function resolveAlias(alias: string, own: Record<string, string>, defaults: Record<string, string>): { model: string; source: "layout" | "default" | "fallback" | "none" } {
-  if (own[alias]) return { model: own[alias], source: "layout" };
-  if (defaults[alias]) return { model: defaults[alias], source: "default" };
+/** What an alias resolves to under a layout, and where from. `lead` set nowhere: `big`'s model; set nowhere at all: auto.
+ *  `model` "auto" means whatever of its kind is loaded now. */
+export function resolveAlias(alias: string, own: Record<string, string>, defaults: Record<string, string>): { model: string; source: "layout" | "default" | "fallback" | "auto" } {
+  if (own[alias]) return { model: isAuto(own[alias]) ? AUTO : own[alias], source: "layout" };
+  if (defaults[alias]) return { model: isAuto(defaults[alias]) ? AUTO : defaults[alias], source: "default" };
   if (alias === "lead") {
     const big = resolveAlias("big", own, defaults);
-    if (big.source !== "none") return { model: big.model, source: "fallback" };
+    if (big.source !== "auto") return { model: big.model, source: "fallback" };
   }
-  return { model: alias, source: "none" };
+  return { model: AUTO, source: "auto" };
+}
+
+/** The layout dialog's line under an alias. */
+export function resolvedText(r: ReturnType<typeof resolveAlias>): string {
+  const m = r.model === AUTO ? "auto (whatever is loaded)" : r.model;
+  if (r.source === "layout") return r.model === AUTO ? `from this layout: ${m}` : "from this layout";
+  if (r.source === "default") return `from the default: ${m}`;
+  if (r.source === "fallback") return `not set: falls back to big (${m})`;
+  return "not set anywhere: auto (whatever is loaded)";
+}
+
+/** The defaults summary: `big → swift · fast → auto (whatever is loaded)`. */
+export function defaultsSummary(names: string[], defs: Record<string, string>): string {
+  return names
+    .map((a) => {
+      const r = resolveAlias(a, {}, defs);
+      const m = r.model === AUTO ? "auto (whatever is loaded)" : r.model;
+      return `${a} → ${r.source === "fallback" ? `(fallback: big, ${m})` : m}`;
+    })
+    .join(" · ");
 }
 
 /** A layout's value with its `model_aliases` set to the non-empty entries of `aliases` (none: removed). */

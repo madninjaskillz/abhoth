@@ -27,13 +27,28 @@ fn opt_str<'a>(args: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// `args` with a layout alias in `model` (`image`, `music`) resolved to the model the active
-/// layout maps it to (LAYOUTS-V2.md 4.1); unchanged when it names no alias.
+/// layout maps it to (LAYOUTS-V2.md 4.1); unchanged when it names no alias. An alias that names
+/// nothing now (`auto` or set nowhere, with no model of its kind known to be loaded) or `auto`
+/// itself: no model, so the router places the request on whatever is loaded (LAYOUTS-V2.md 9.1).
 pub fn with_model_alias(lm: Option<&LmStudioConfig>, args: &Value) -> Value {
     let mut out = args.clone();
     if let (Some(lm), Some(m)) = (lm, opt_str(args, "model")) {
-        let resolved = orca_core::router_mode::resolve_alias_cached(lm, m);
-        if resolved != m {
-            out["model"] = Value::String(resolved);
+        if m.eq_ignore_ascii_case(orca_core::router_mode::AUTO) && lm.is_router() {
+            if let Some(o) = out.as_object_mut() {
+                o.remove("model");
+            }
+            return out;
+        }
+        match orca_core::router_mode::alias_now_cached(lm, m) {
+            orca_core::router_mode::AliasNow::Model(t) if t != m => {
+                out["model"] = Value::String(t);
+            }
+            orca_core::router_mode::AliasNow::Unresolved => {
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("model");
+                }
+            }
+            _ => {}
         }
     }
     out

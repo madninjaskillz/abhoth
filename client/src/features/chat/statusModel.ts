@@ -165,3 +165,39 @@ export function modeView(s: StatusLike | null | undefined, chosen?: string | nul
       (pending ? ` (applies from the next prompt; running ${s?.mode})` : ""),
   };
 }
+
+/** One line per mode, under each choice in the mode menu. */
+export const MODE_LINES: Record<string, string> = {
+  auto: "The Lead decides when to hand work to helpers",
+  "hands-on": "The Lead does the work itself",
+  orchestrator: "The Lead plans and delegates to helpers",
+  team: "A Lead hands work to the agent team (Settings › Team)",
+  peer: "Parallel pieces go to equal helpers",
+};
+
+/** What decides whether the mode chip can be switched. Profiles and layouts are not among
+ *  them: the mode is a config setting (agent.leadMode / agent.peerMode), saved per project. */
+export interface ModeSwitchInput {
+  /** The tab is on another server. */
+  remote: boolean;
+  /** A bench run: watched, not driven. */
+  readOnly: boolean;
+  /** The server's startup session: its mode is set where it was started. */
+  primary: boolean;
+  /** Claude Code / Codex run their own loop: no modes. */
+  bridge: boolean;
+}
+
+/** Whether the mode chip opens its menu, and if not, why (shown on hover and on a tap). */
+export function modeSwitch(i: ModeSwitchInput): { switchable: boolean; why: string | null } {
+  const why = i.remote
+    ? "This tab runs on another server: change its mode there."
+    : i.readOnly
+      ? "A bench run can be watched, not driven: its mode is the bench's."
+      : i.bridge
+        ? "Claude Code and Codex run their own agent loop: the Lead modes don't apply."
+        : i.primary
+          ? "This is the server's startup session: its mode is set where the server was started (--mode). Open another project to choose a mode there."
+          : null;
+  return { switchable: why === null, why };
+}

@@ -645,6 +645,190 @@ fn lead_set_nowhere_falls_back_to_big() {
     assert_eq!(sample().resolved_model_aliases(None), []);
 }
 
+fn chat(name: &str, model: &str, cards: usize) -> LoadedChat {
+    LoadedChat {
+        name: name.into(),
+        model: model.into(),
+        cards,
+    }
+}
+
+#[test]
+fn an_alias_set_nowhere_is_auto_the_layouts_main_chat_model_loaded_now() {
+    let c = sample();
+    let loaded = LoadedNow {
+        chat: vec![
+            chat("small-model", "small", 1),
+            chat("dense-27b", "dense", 2),
+        ],
+        ..Default::default()
+    };
+    let got = |layout: Option<&str>, l: &LoadedNow| -> Vec<(String, String, &'static str)> {
+        c.resolved_model_aliases_now(layout, l)
+            .into_iter()
+            .map(|a| (a.alias, a.target, a.source.as_str()))
+            .collect()
+    };
+    // every team alias, chat ones on the layout's main model, media ones with nothing loaded
+    assert_eq!(
+        got(Some("dense-a-small-b"), &loaded),
+        [
+            ("lead".into(), "dense-27b".into(), "auto"),
+            ("big".into(), "dense-27b".into(), "auto"),
+            ("fast".into(), "dense-27b".into(), "auto"),
+            ("image".into(), String::new(), "auto"),
+            ("music".into(), String::new(), "auto"),
+        ]
+    );
+    // no layout active: the model on the most cards
+    assert_eq!(
+        c.auto_chat_model(None, &loaded.chat).as_deref(),
+        Some("dense-27b")
+    );
+    // the layout's main model isn't loaded: the most cards, then the first
+    let other = [chat("small-model", "small", 1), chat("x", "x", 1)];
+    assert_eq!(
+        c.auto_chat_model(Some("dense-x2"), &other).as_deref(),
+        Some("small-model")
+    );
+    // a loaded media model of the alias's kind
+    let mut with_media = loaded.clone();
+    with_media
+        .media
+        .insert("image".into(), vec!["pic".into(), "pic2".into()]);
+    let image = c
+        .resolved_model_aliases_now(None, &with_media)
+        .into_iter()
+        .find(|a| a.alias == "image")
+        .unwrap();
+    assert_eq!(
+        (image.target.as_str(), image.source),
+        ("pic", AliasSource::Auto)
+    );
+}
+
+#[test]
+fn auto_never_picks_claude_or_codex_and_says_when_nothing_is_loaded() {
+    let c = sample();
+    let subs = [
+        chat("claude-opus", "claude-opus", 2),
+        chat("codex-mini", "codex-mini", 2),
+        chat("Claude-Sonnet", "claude-sonnet", 1),
+    ];
+    assert_eq!(c.auto_chat_model(None, &subs), None);
+    let mixed = [
+        chat("claude-opus", "claude-opus", 2),
+        chat("dense-27b", "dense", 1),
+    ];
+    assert_eq!(
+        c.auto_chat_model(None, &mixed).as_deref(),
+        Some("dense-27b")
+    );
+    // nothing loaded: auto, with no model; a set alias and `lead` on `big` are unchanged
+    let c2: ControlConfig =
+        toml::from_str(&format!("{SAMPLE}\n[model_aliases]\nbig = \"dense\"\n")).expect("parses");
+    let r: Vec<(String, String, &'static str)> = c2
+        .resolved_model_aliases_now(None, &LoadedNow::default())
+        .into_iter()
+        .map(|a| (a.alias, a.target, a.source.as_str()))
+        .collect();
+    assert_eq!(
+        r,
+        [
+            ("big".into(), "dense".into(), "default"),
+            ("lead".into(), "dense".into(), "fallback"),
+            ("fast".into(), String::new(), "auto"),
+            ("image".into(), String::new(), "auto"),
+            ("music".into(), String::new(), "auto"),
+        ]
+    );
+    assert!(is_subscription_model("codex"));
+    assert!(!is_subscription_model("claudette-7b"));
+}
+
+#[test]
+fn a_custom_alias_takes_the_kind_of_what_it_names_elsewhere() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[layouts.flash-x2.model_aliases]\ncoder = \"flash\"\n"
+    ))
+    .expect("parses");
+    assert_eq!(c.alias_kind("coder"), ModelKind::Llm);
+    assert_eq!(c.alias_kind("video"), ModelKind::Video);
+    assert!(c.alias_names().contains(&"coder".to_string()));
+    // another layout doesn't set it: auto, on what is loaded
+    let loaded = LoadedNow {
+        chat: vec![chat("dense-27b", "dense", 2)],
+        ..Default::default()
+    };
+    let coder = c
+        .resolved_model_aliases_now(Some("dense-x2"), &loaded)
+        .into_iter()
+        .find(|a| a.alias == "coder")
+        .unwrap();
+    assert_eq!(coder.target, "dense-27b");
+    assert_eq!(coder.source, AliasSource::Auto);
+    assert_eq!(c.layout_chat_models(Some("dense-x2")), ["dense"]);
+    assert_eq!(
+        c.layout_chat_models(Some("dense-a-small-b")),
+        ["dense", "small"]
+    );
+}
+
+#[test]
+fn auto_may_be_set_at_either_level_and_a_layouts_auto_beats_the_default() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[model_aliases]\nbig = \"small\"\nfast = \"AUTO\"\nimage = \"auto\"\n\
+         [layouts.dense-x2.model_aliases]\nbig = \"auto\"\n"
+    ))
+    .expect("parses");
+    // "auto" is no unknown model
+    assert!(errors(&c).is_empty(), "{:?}", errors(&c));
+    let loaded = LoadedNow {
+        chat: vec![
+            chat("dense-27b", "dense", 2),
+            chat("small-model", "small", 1),
+        ],
+        media: [("image".to_string(), vec!["pic".to_string()])].into(),
+    };
+    let get = |layout: Option<&str>| -> Vec<(String, String, &'static str)> {
+        c.resolved_model_aliases_now(layout, &loaded)
+            .into_iter()
+            .map(|a| (a.alias, a.target, a.source.as_str()))
+            .collect()
+    };
+    // the layout's auto beats big = small; lead falls back to that big, so auto too
+    assert_eq!(
+        get(Some("dense-x2")),
+        [
+            ("big".into(), "dense-27b".into(), "auto"),
+            ("fast".into(), "dense-27b".into(), "auto"),
+            ("image".into(), "pic".into(), "auto"),
+            ("lead".into(), "dense-27b".into(), "auto"),
+            ("music".into(), String::new(), "auto"),
+        ]
+    );
+    // another layout: the default big; the defaults' auto for fast and image
+    let other = get(Some("flash-x2"));
+    assert!(other.contains(&("big".into(), "small".into(), "default")));
+    assert!(other.contains(&("lead".into(), "small".into(), "fallback")));
+    assert!(other.contains(&("fast".into(), "dense-27b".into(), "auto")));
+}
+
+#[test]
+fn a_model_or_route_named_auto_is_an_error() {
+    let c: ControlConfig = toml::from_str(&format!(
+        "{SAMPLE}\n[models.auto]\ntitle = \"x\"\n[routes.Auto]\ntargets = [{{ pool = \"live\" }}]\n"
+    ))
+    .expect("parses");
+    let e = errors(&c);
+    assert!(
+        e.iter()
+            .any(|i| i.path == "models.auto" && i.message.contains("reserved")),
+        "{e:?}"
+    );
+    assert!(e.iter().any(|i| i.path == "routes.Auto"), "{e:?}");
+}
+
 #[test]
 fn the_drafted_model_cards_fit_the_schema() {
     // docs/design/model-cards-draft.toml: each card must paste into [models.X.card] as it is

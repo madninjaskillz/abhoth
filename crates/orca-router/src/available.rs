@@ -7,8 +7,10 @@
 //! - **speed**: measured from this router's requests since it started;
 //! - **card**: the model's `[models.X.card]`;
 //! - the active layout and the model aliases (`big` -> a model) with where each comes from
-//!   (`aliasSources`: the layout's own, or the router-wide `[model_aliases]` default), each
-//!   model listing the aliases that name it now;
+//!   (`aliasSources`: the layout's own, the router-wide `[model_aliases]` default, `fallback`
+//!   for `lead` on `big`, or `auto`: set nowhere, so whatever of its kind is loaded now; an
+//!   `auto` alias with nothing loaded is in `aliasSources` only), each model listing the
+//!   aliases that name it now;
 //! - the media engines and whether each is up.
 //!
 //! Read-only and never switches; the same access as `/v1/abhoth/models`.
@@ -24,7 +26,7 @@ use orca_core::router_available::{
 };
 
 use crate::access::{AuthError, Perm, Principal};
-use crate::control::schema::{ControlConfig, MediaApi, Model, ModelKind};
+use crate::control::schema::{ControlConfig, LoadedChat, LoadedNow, MediaApi, Model, ModelKind};
 use crate::media::choices;
 use crate::proxy::json_response;
 use crate::state::AppState;
@@ -34,30 +36,75 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AliasesNow {
     pub layout: Option<String>,
-    /// alias -> the model it names: the layout's own, else the router-wide default.
+    /// alias -> the model it names: the layout's own, else the router-wide default, else (for
+    /// `lead`) `big`'s, else what is loaded now. An `auto` alias with nothing loaded is absent.
     pub aliases: BTreeMap<String, String>,
-    /// alias -> `layout` or `default`.
+    /// alias -> `layout`, `default`, `fallback` or `auto` (every alias, resolved or not).
     pub sources: BTreeMap<String, String>,
+    /// The chat model `auto` names now (an agent's `model: auto`); None: none is loaded.
+    pub auto_chat: Option<String>,
 }
 
 impl AliasesNow {
-    /// The aliases of config `c` while `layout` is active (no layout: the defaults alone).
-    pub fn of(c: &ControlConfig, layout: Option<String>) -> Self {
+    /// The aliases of config `c` while `layout` is active (no layout: the defaults alone), with
+    /// `loaded` for the ones set nowhere.
+    pub fn of(c: &ControlConfig, layout: Option<String>, loaded: &LoadedNow) -> Self {
         let mut out = AliasesNow {
             layout,
             ..Default::default()
         };
-        for r in c.resolved_model_aliases(out.layout.as_deref()) {
+        out.auto_chat = c.auto_chat_model(out.layout.as_deref(), &loaded.chat);
+        for r in c.resolved_model_aliases_now(out.layout.as_deref(), loaded) {
             out.sources
                 .insert(r.alias.clone(), r.source.as_str().into());
-            out.aliases.insert(r.alias, r.target);
+            if !r.target.is_empty() {
+                out.aliases.insert(r.alias, r.target);
+            }
         }
         out
     }
 }
 
-/// The active layout and the model aliases now; empty without a control plane.
+/// The chat models serving on cards now, each with how many cards serve it, in route order
+/// (Cloud providers are never cards, so never here).
+pub fn loaded_chat(st: &AppState, c: &ControlConfig) -> Vec<LoadedChat> {
+    let Some(cp) = st.control.get() else {
+        return Vec::new();
+    };
+    let snap = st.snapshot();
+    let mut out: Vec<LoadedChat> = Vec::new();
+    for r in cp.backend.routes() {
+        let catalog = r.model.clone().unwrap_or_else(|| r.name.clone());
+        if kind_of(Some(c), &catalog) != ModelKind::Llm {
+            continue;
+        }
+        let mut cards = crate::discovery::serving_cards(&snap, &r).len();
+        if cards == 0 {
+            cards = r
+                .serving_now
+                .iter()
+                .filter(|x| x.starts_with("card "))
+                .count();
+        }
+        if cards > 0 && !out.iter().any(|m| m.name == r.name) {
+            out.push(LoadedChat {
+                name: r.name.clone(),
+                model: catalog,
+                cards,
+            });
+        }
+    }
+    out
+}
+
+/// The active layout and the model aliases now; empty without a control plane. Media aliases
+/// set nowhere have no target here (the router's unnamed-media placement picks).
 pub fn aliases_now(st: &AppState) -> AliasesNow {
+    aliases_now_with(st, BTreeMap::new())
+}
+
+/// [`aliases_now`] with the loaded media models per kind.
+fn aliases_now_with(st: &AppState, media: BTreeMap<String, Vec<String>>) -> AliasesNow {
     let layout = st.control.get().and_then(|cp| {
         cp.backend
             .state()
@@ -66,7 +113,14 @@ pub fn aliases_now(st: &AppState) -> AliasesNow {
             .find_map(|s| s.active_layout.clone())
     });
     match st.bridges.get() {
-        Some(h) => AliasesNow::of(&h.config(), layout),
+        Some(h) => {
+            let c = h.config();
+            let loaded = LoadedNow {
+                chat: loaded_chat(st, &c),
+                media,
+            };
+            AliasesNow::of(&c, layout, &loaded)
+        }
         None => AliasesNow {
             layout,
             ..Default::default()
@@ -271,11 +325,8 @@ async fn media(
 pub async fn document(st: &AppState, p: Option<&Principal>, kind: Option<&str>) -> AvailableModels {
     let want = |k: &str| kind.is_none_or(|w| w == k);
     let c = st.bridges.get().map(|h| h.config());
-    let AliasesNow {
-        layout,
-        aliases,
-        sources,
-    } = aliases_now(st);
+    let first = aliases_now(st);
+    let aliases = first.aliases.clone();
     let mut models: Vec<AvailableModel> = Vec::new();
     if want("llm") || want("embedding") {
         models.extend(
@@ -297,10 +348,30 @@ pub async fn document(st: &AppState, p: Option<&Principal>, kind: Option<&str>) 
             engines = e;
         }
     }
+    // Media aliases set nowhere: the first loaded model of their kind.
+    let mut media_loaded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in &models {
+        if m.state == "loaded" && !matches!(m.kind.as_str(), "llm" | "embedding") {
+            media_loaded
+                .entry(m.kind.clone())
+                .or_default()
+                .push(m.id.clone());
+        }
+    }
+    let now = if media_loaded.is_empty() {
+        first
+    } else {
+        let now = aliases_now_with(st, media_loaded);
+        for m in &mut models {
+            m.aliases = aliases_of(&now.aliases, &m.id);
+        }
+        now
+    };
     AvailableModels {
-        layout,
-        aliases,
-        alias_sources: sources,
+        layout: now.layout,
+        aliases: now.aliases,
+        alias_sources: now.sources,
+        auto_chat: now.auto_chat,
         models,
         engines,
     }
@@ -371,7 +442,8 @@ mod tests {
             crate::control::validate::tests::SAMPLE
         ))
         .unwrap();
-        let now = AliasesNow::of(&c, Some("dense-x2".into()));
+        let none = LoadedNow::default();
+        let now = AliasesNow::of(&c, Some("dense-x2".into()), &none);
         assert_eq!(now.layout.as_deref(), Some("dense-x2"));
         assert_eq!(now.aliases["lead"], "dense");
         assert_eq!(now.sources["lead"], "default");
@@ -379,10 +451,14 @@ mod tests {
         assert_eq!(now.sources["big"], "layout");
         assert_eq!(now.sources["image"], "layout");
         // another layout, without aliases of its own: the defaults
-        let other = AliasesNow::of(&c, Some("flash-x2".into()));
+        let other = AliasesNow::of(&c, Some("flash-x2".into()), &none);
         assert_eq!(other.aliases["big"], "small");
         assert_eq!(other.sources["big"], "default");
+        // set nowhere and nothing loaded: `auto`, with no model
         assert!(!other.aliases.contains_key("image"));
+        assert_eq!(other.sources["image"], "auto");
+        assert_eq!(other.sources["fast"], "auto");
+        assert!(!other.aliases.contains_key("fast"));
         // the models a resolved alias names list it
         assert_eq!(aliases_of(&now.aliases, "dense"), ["big", "lead"]);
     }

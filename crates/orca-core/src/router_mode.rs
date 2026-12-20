@@ -292,11 +292,36 @@ pub struct RouterModels {
     /// tools' alias model names mean now.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub layout_aliases: std::collections::BTreeMap<String, String>,
-    /// Where each of `layout_aliases` comes from: `layout` (the active layout's) or `default`
-    /// (the router-wide `[model_aliases]`); routers from 0.17.5.
+    /// Where each alias comes from: `layout` (the active layout's), `default` (the router-wide
+    /// `[model_aliases]`), `fallback` (`lead` on `big`) or `auto` (set to `auto` or nowhere:
+    /// what is loaded now; with nothing loaded the alias is here and not in `layout_aliases`);
+    /// routers from 0.17.5 (`auto` from 0.17.7).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub alias_sources: std::collections::BTreeMap<String, String>,
+    /// The chat model `auto` names now (an agent's `model: auto`); routers from 0.17.7, None
+    /// when no chat model is loaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_chat: Option<String>,
 }
+
+/// What an alias-like name means now ([`RouterModels::alias_now`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AliasNow {
+    /// The model it names.
+    Model(String),
+    /// An alias (or `auto`) that names nothing now: nothing of its kind is loaded, or an older
+    /// router doesn't resolve it. Chat: use the default model; media: send no model.
+    Unresolved,
+    /// Not an alias: the name as given.
+    NotAlias,
+}
+
+/// The aliases the starter team uses (LAYOUTS-V2.md 9.1): an alias even when the router doesn't
+/// say so (an older router passes one set nowhere on as a name).
+pub const TEAM_ALIASES: [&str; 6] = ["lead", "big", "fast", "image", "music", "video"];
+
+/// "auto": whatever of its kind is loaded now (an alias value, or an agent's model).
+pub const AUTO: &str = "auto";
 
 impl RouterModels {
     pub fn find(&self, id: &str) -> Option<&RouterModel> {
@@ -327,6 +352,36 @@ impl RouterModels {
                 .map(|t| (t.to_string(), Some("fallback".to_string())));
         }
         None
+    }
+}
+
+impl RouterModels {
+    /// What `name` means now (LAYOUTS-V2.md 9.1): an alias's model (with `lead` on `big`), the
+    /// router's `auto` chat model for `auto`; [`AliasNow::Unresolved`] for an alias the router
+    /// marks `auto` with nothing loaded, a team alias it doesn't resolve, or `auto` with nothing
+    /// loaded; else [`AliasNow::NotAlias`].
+    pub fn alias_now(&self, name: &str) -> AliasNow {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(AUTO) {
+            return match &self.auto_chat {
+                Some(m) => AliasNow::Model(m.clone()),
+                // a router before 0.17.7 picks for `auto` itself
+                None if self.alias_sources.is_empty() => AliasNow::NotAlias,
+                None => AliasNow::Unresolved,
+            };
+        }
+        if let Some(t) = self.alias_target(name) {
+            return AliasNow::Model(t.to_string());
+        }
+        let marked = self
+            .alias_sources
+            .iter()
+            .any(|(a, s)| a.eq_ignore_ascii_case(name) && s == "auto");
+        if marked || TEAM_ALIASES.iter().any(|a| a.eq_ignore_ascii_case(name)) {
+            AliasNow::Unresolved
+        } else {
+            AliasNow::NotAlias
+        }
     }
 }
 
@@ -372,17 +427,44 @@ pub fn cached_layout_aliases(
         .unwrap_or_default()
 }
 
-/// `name` with a layout alias resolved (`big` -> the model the active layout maps it to), from
-/// the cached model list of the router `config` talks to; as given when it is no alias, the
-/// router is not known, or this is not router mode.
-pub fn resolve_alias_cached(lm: &crate::config::LmStudioConfig, name: &str) -> String {
+/// What `name` means now from the cached model list of the router `lm` talks to (any age;
+/// never asks the router). Not router mode: [`AliasNow::NotAlias`]. No list yet: a team alias
+/// or `auto` is unresolved, anything else as given.
+pub fn alias_now_cached(lm: &crate::config::LmStudioConfig, name: &str) -> AliasNow {
     if !lm.is_router() {
-        return name.to_string();
+        return AliasNow::NotAlias;
     }
-    let aliases = cached_layout_aliases(&lm.base_url, &lm.resolve_api_key());
-    alias_in(&aliases, name)
-        .map(str::to_string)
-        .unwrap_or_else(|| name.to_string())
+    let key = (
+        root_of(&lm.base_url),
+        crate::router_link::key_digest(lm.resolve_api_key().trim()),
+    );
+    let models = CACHE
+        .lock()
+        .unwrap()
+        .get(&key)
+        .map(|(_, m)| m.clone())
+        .unwrap_or_default();
+    models.alias_now(name)
+}
+
+/// `name` with a layout alias resolved (`big` -> the model the active layout maps it to, `auto`
+/// or an alias set to it -> the chat model loaded now), from the cached model list of the
+/// router `lm` talks to. An alias that names nothing now (no chat model loaded): the default
+/// model. As given when it is no alias or this is not router mode.
+pub fn resolve_alias_cached(lm: &crate::config::LmStudioConfig, name: &str) -> String {
+    match alias_now_cached(lm, name) {
+        AliasNow::Model(m) => m,
+        AliasNow::NotAlias => name.to_string(),
+        AliasNow::Unresolved => match lm.primary_model() {
+            Some(d) => {
+                tracing::info!(
+                    "model alias '{name}': nothing is loaded for it now; using the default model {d}"
+                );
+                d.to_string()
+            }
+            None => name.to_string(),
+        },
+    }
 }
 
 /// The model Team mode moves a session to (LAYOUTS-V2.md 9.1): the Lead's model with its alias
@@ -390,7 +472,8 @@ pub fn resolve_alias_cached(lm: &crate::config::LmStudioConfig, name: &str) -> S
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeadModel {
     pub model: String,
-    /// `layout`, `default` or `fallback` when the Lead's model is an alias; None otherwise.
+    /// `layout`, `default`, `fallback` or `auto` when the Lead's model is an alias; None
+    /// otherwise.
     pub source: Option<String>,
     /// The active layout, for `(from layout X)`.
     pub layout: Option<String>,
@@ -410,8 +493,21 @@ impl LeadModel {
                 source,
                 layout: models.layout.clone(),
             }),
-            // `lead` with neither `lead` nor `big` set: nothing to run on
-            None if name.eq_ignore_ascii_case(LEAD_ALIAS) => None,
+            // `auto`: the chat model loaded now
+            None if name.eq_ignore_ascii_case(AUTO) => match models.alias_now(name) {
+                AliasNow::Model(model) => Some(LeadModel {
+                    model,
+                    source: Some("auto".into()),
+                    layout: models.layout.clone(),
+                }),
+                _ => None,
+            },
+            // an alias that names nothing now (`lead` set nowhere and nothing loaded)
+            None if name.eq_ignore_ascii_case(LEAD_ALIAS)
+                || models.alias_now(name) == AliasNow::Unresolved =>
+            {
+                None
+            }
             None => Some(LeadModel {
                 model: name.to_string(),
                 source: None,
@@ -426,6 +522,7 @@ impl LeadModel {
             (Some("layout"), Some(l)) => format!(" (from layout {l})"),
             (Some("default"), _) => " (default)".to_string(),
             (Some("fallback"), _) => format!(" (fallback: {LEAD_FALLBACK})"),
+            (Some("auto"), _) => " (auto: loaded now)".to_string(),
             _ => String::new(),
         };
         format!("Team mode: Lead runs on {}{why}", self.model)

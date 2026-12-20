@@ -146,8 +146,21 @@ pub fn check_against_router(
     requested: &str,
 ) -> Result<String, String> {
     let requested = requested.trim();
-    let requested = models.alias_target(requested).unwrap_or(requested);
+    let resolved;
+    let requested = match models.alias_now(requested) {
+        crate::router_mode::AliasNow::Model(m) => {
+            resolved = m;
+            resolved.as_str()
+        }
+        crate::router_mode::AliasNow::Unresolved => {
+            return Err(format!(
+                "'{requested}' names no model now: no chat model is loaded. Leave model out to use the Lead's."
+            ));
+        }
+        crate::router_mode::AliasNow::NotAlias => requested,
+    };
     if requested.eq_ignore_ascii_case("auto") {
+        // a router before 0.17.7 picks for `auto` itself
         return Ok(requested.to_string());
     }
     let found = models.find(requested).or_else(|| {

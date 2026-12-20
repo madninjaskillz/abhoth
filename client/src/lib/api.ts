@@ -1001,6 +1001,9 @@ export const api = {
   profileSave: (p: { name: string; cards: Record<string, CardPick>; mode?: string | null; title?: string | null; description?: string | null; overwrite?: boolean }) =>
     request<{ profile: string }>("POST", "/api/profiles/save", p),
   profileDelete: (profile: string) => request<{ deleted: string }>("POST", "/api/profiles/delete", { profile }),
+  /** The project's chosen mode (null: the profile's or config's own); mapped with or without profiles. */
+  projectMode: (pid: string) =>
+    request<{ mode: string | null; allModes: string[]; primary: boolean; readOnly: boolean }>("GET", `/api/projects/${encodeURIComponent(pid)}/mode`),
   setProjectMode: (pid: string, mode: string | null) =>
     request<{ ok: boolean; mode: string | null; message?: string | null }>("POST", `/api/projects/${encodeURIComponent(pid)}/mode`, { mode }),
   /** What asking for `model` would do now: the card, what unloads, replies there, the estimate (read-only). */

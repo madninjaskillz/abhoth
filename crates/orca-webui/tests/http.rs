@@ -828,6 +828,72 @@ async fn profiles_are_not_mapped_without_an_api() {
     assert_ne!(r.status(), StatusCode::OK);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_project_mode_is_mapped_without_a_profiles_api() {
+    // Router mode has no profiles API; the mode is a config setting and still switches.
+    let work = tempfile::tempdir().unwrap();
+    let host = Host::start(FakeSession::new(work.path())).await;
+    let pid = host.primary();
+    let path = format!("/api/projects/{pid}/mode");
+    let doc: Value = host
+        .api(Method::GET, &path)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(doc["mode"], Value::Null, "{doc}");
+    assert_eq!(doc["primary"], true);
+    assert_eq!(doc["readOnly"], false);
+    let modes: Vec<&str> = doc["allModes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m.as_str().unwrap())
+        .collect();
+    assert!(modes.contains(&"team"), "{doc}");
+
+    let bad = host
+        .api(Method::POST, &path)
+        .json(&json!({"mode": "wizard"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    // A known mode reaches the session (this one, like the startup session, says no) and is
+    // not kept when refused.
+    let r = host
+        .api(Method::POST, &path)
+        .json(&json!({"mode": "Team"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(
+        body["message"].as_str().unwrap().contains("--mode"),
+        "{body}"
+    );
+    let after: Value = host
+        .api(Method::GET, &path)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["mode"], Value::Null);
+
+    let missing = host
+        .api(Method::GET, "/api/projects/nope/mode")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
 /// A settings page with one setting, `temperature`, kept in memory.
 struct FakeSchema(std::sync::Mutex<f64>);
 

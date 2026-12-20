@@ -605,3 +605,52 @@ fn lead_set_nowhere_falls_back_to_big_with_an_older_router() {
     assert_eq!(LeadModel::of(&none, "lead"), None);
     assert_eq!(none.alias_target("fast"), None);
 }
+
+// ── LAYOUTS-V2.md 9.1: `auto` aliases (0.17.7) ─────────────────────────────────────────────
+
+#[test]
+fn an_auto_alias_names_the_loaded_model_or_nothing() {
+    let mut m = with_aliases(
+        &[
+            ("lead", "muse-glimmer", "auto"),
+            ("big", "muse-glimmer", "auto"),
+            ("image", "pic", "layout"),
+        ],
+        Some("daily"),
+    );
+    // nothing loaded for `fast`: listed as auto, with no model
+    m.alias_sources.insert("fast".into(), "auto".into());
+    m.auto_chat = Some("muse-glimmer".into());
+    assert_eq!(m.alias_now("big"), AliasNow::Model("muse-glimmer".into()));
+    assert_eq!(m.alias_now("FAST"), AliasNow::Unresolved);
+    // `model: auto` (an agent's): the chat model loaded now
+    assert_eq!(m.alias_now("auto"), AliasNow::Model("muse-glimmer".into()));
+    assert_eq!(m.alias_now("qwen4-35b"), AliasNow::NotAlias);
+    assert_eq!(
+        LeadModel::of(&m, "lead").unwrap().notice(),
+        "Team mode: Lead runs on muse-glimmer (auto: loaded now)"
+    );
+    assert_eq!(
+        LeadModel::of(&m, "auto").unwrap().notice(),
+        "Team mode: Lead runs on muse-glimmer (auto: loaded now)"
+    );
+    // no chat model loaded: `auto` and the auto aliases name nothing; the Lead stays put
+    m.auto_chat = None;
+    m.layout_aliases.retain(|a, _| a == "image");
+    assert_eq!(m.alias_now("auto"), AliasNow::Unresolved);
+    assert_eq!(m.alias_now("big"), AliasNow::Unresolved);
+    assert_eq!(LeadModel::of(&m, "lead"), None);
+    assert_eq!(LeadModel::of(&m, "big"), None);
+    assert_eq!(LeadModel::of(&m, "auto"), None);
+}
+
+#[test]
+fn an_older_router_leaves_auto_to_itself_and_unset_team_aliases_unresolved() {
+    // before 0.17.7: no sources for an unset alias, no autoChat
+    let m = with_aliases(&[("big", "swift", "")], None);
+    assert_eq!(m.alias_now("auto"), AliasNow::NotAlias);
+    assert_eq!(m.alias_now("fast"), AliasNow::Unresolved);
+    assert_eq!(m.alias_now("music"), AliasNow::Unresolved);
+    assert_eq!(m.alias_now("big"), AliasNow::Model("swift".into()));
+    assert_eq!(m.alias_now("coder"), AliasNow::NotAlias);
+}

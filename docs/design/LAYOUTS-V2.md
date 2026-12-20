@@ -266,14 +266,24 @@ add §4–5.
   differ from the members' `big`. The other members are unchanged.
 - **Defaults.** `[model_aliases]` in router.toml holds the router-wide default of each alias
   (`lead = "claude-opus"`); a layout's `model_aliases` overrides it alias by alias. Resolution:
-  the active layout's value, then the default, then the name as given. A layout that doesn't
-  mention `lead` still resolves it, and with no active layout the defaults apply.
+  the active layout's value, then the default, then (for `lead` only) `big`, then auto (0.17.7).
+  A layout that doesn't mention `lead` still resolves it, and with no active layout the defaults
+  apply.
+- **auto (0.17.7, decided).** An alias set nowhere means "whatever is loaded now", and `auto`
+  may be assigned explicitly in the defaults or a layout (a layout's `big = "auto"` beats a
+  default `big = "glimmer"`). Chat aliases: the chat model serving now, the active layout's main
+  one first (most cards, then listed first), never `claude-*` / `codex-*`. Media aliases: a
+  loaded model of the kind; the router's unnamed-media placement when sent without a model.
+  Nothing loaded: said so (`fast -> nothing loaded now (auto)`); chat falls back to the default
+  model. An agent's `model: auto` means the loaded chat model too. Resolved in the router, once,
+  so every client agrees; sources show `auto`. `auto` is reserved: no model or route may be
+  named so. ROUTER-CONFIG.md 4.16.
 - **Validation.** An alias (default or a layout's) naming a model the router doesn't know is a
   config error, as a layout card's model is. Known: `[models]` ids and their aliases, routes, the
   Cloud upstreams' models, and what router.json serves (deployments, the Claude and Codex
   engines' routes when on).
 - **Source shown.** `/v1/abhoth/models` and `/v1/abhoth/available` add `aliasSources`
-  (`layout` | `default`); the "Available to you" block and `models_available` list
+  (`layout` | `default` | `fallback` | `auto`) and `autoChat`; the "Available to you" block and `models_available` list
   `lead -> claude-opus (default)`, `big -> swift (layout daily)`; Settings › Team shows
   `lead → <model> (from layout <name> | default)` under the Lead (and under each member whose
   model is an alias), with "Change in the router", which opens the router admin at
@@ -281,7 +291,8 @@ add §4–5.
 - **Editor.** Router admin › Setup › Layouts: **Team models: defaults** above the layout list,
   and a **Team models** section in each layout's dialog, one dropdown per alias (lead, big, fast,
   image, music, and any other the config uses), filtered by kind (chat for lead/big/fast, image,
-  music), first option "use default (X)". Both go through the forms' audited config edit and
+  music): in a layout "use default (X)", "auto (whatever is loaded)", the models; in the
+  defaults "auto (whatever is loaded)" (also unset), the models. Both go through the forms' audited config edit and
   review. ROUTER-CONFIG.md 4.16.
 - **Fallback (0.17.6, decided).** `lead` set neither by the layout nor the defaults resolves as
   `big`, shown as `lead -> swift (fallback: big)`; the client does the same with an older router.

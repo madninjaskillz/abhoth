@@ -15,7 +15,7 @@ import {
 import { Check2, Field, FormDialog, Grid, ReviewDialog, RowActions, SectionHead, Select, Text, area, errText, hasErrors, type Review } from "./formKit";
 import { BridgedMachinesPane } from "./BridgedMachines";
 import {
-  aliasNames, aliasOptions, defaultAliases, defaultsEdit, layoutAliases, modelChoices, resolveAlias, servedNames, defaultOptionLabel, withLayoutAliases, type SetupFocus,
+  aliasNames, aliasOptions, defaultAliases, defaultsEdit, defaultsSummary, defaultsValue, layoutAliases, modelChoices, resolveAlias, resolvedText, servedNames, defaultOptionLabel, withLayoutAliases, type SetupFocus,
 } from "./aliasesModel";
 
 const KEY = ["router-config-json"];
@@ -453,9 +453,9 @@ function LayoutsSection({ d, submit, busy, error, focus }: SectionProps & { focu
       <div className="flex items-start gap-2 rounded-md border border-dashed px-3 py-2" data-testid="alias-defaults">
         <div className="min-w-0 flex-1 text-xs">
           <div className="text-sm font-medium">Team models: defaults</div>
-          <div className="text-muted-foreground">The model each alias the agent team names (lead, big, fast, image, music) gets when the active layout doesn't set it.</div>
+          <div className="text-muted-foreground">The model each alias the agent team names (lead, big, fast, image, music) gets when the active layout doesn't set it. auto: whatever of its kind is loaded now.</div>
           <div className="mt-1 font-mono" data-testid="alias-defaults-summary">
-            {aliasNames(data).map((a) => `${a} → ${defs[a] ?? (a === "lead" && defs.big ? `(fallback: big, ${defs.big})` : "(not set)")}`).join(" · ")}
+            {defaultsSummary(aliasNames(data), defs)}
           </div>
         </div>
         <button className="rounded px-2 py-1 text-xs text-primary hover:bg-accent/50" onClick={() => setDefaults(true)} data-testid="alias-defaults-edit">Edit</button>
@@ -501,11 +501,12 @@ function LayoutsSection({ d, submit, busy, error, focus }: SectionProps & { focu
 
 /**
  * One dropdown per alias, its models filtered by the alias's kind. `fallback(alias)` is the first
- * option's words ("use default (X)" in a layout, "not set" for the defaults).
+ * option's words in a layout ("use default (X)"); none for the defaults, where unset and
+ * "auto (whatever is loaded)" are one option.
  */
 export function AliasFields({ data, served, values, onChange, fallback, resolved }: {
   data: Obj; served: string[]; values: Record<string, string>; onChange: (v: Record<string, string>) => void;
-  fallback: (alias: string) => string; resolved?: (alias: string) => string;
+  fallback: ((alias: string) => string) | null; resolved?: (alias: string) => string;
 }) {
   return (
     <div className="grid grid-cols-[5rem_1fr] items-center gap-x-2 gap-y-1" data-testid="alias-fields">
@@ -513,7 +514,7 @@ export function AliasFields({ data, served, values, onChange, fallback, resolved
         <div key={a} className="contents" data-testid="alias-field" data-alias={a}>
           <span className="font-mono text-xs font-medium">{a}</span>
           <div className="min-w-0">
-            <Select value={values[a] ?? ""} onChange={(v) => onChange({ ...values, [a]: v })} options={aliasOptions(modelChoices(data, a, served), values[a] ?? "", { label: fallback(a) })} testid={`alias-${a}`} />
+            <Select value={fallback ? values[a] ?? "" : defaultsValue(values, a)} onChange={(v) => onChange({ ...values, [a]: v })} options={aliasOptions(modelChoices(data, a, served), values[a] ?? "", fallback ? { label: fallback(a) } : null)} testid={`alias-${a}`} />
             {resolved && <span className="block text-[11px] text-muted-foreground">{resolved(a)}</span>}
           </div>
         </div>
@@ -527,14 +528,14 @@ function AliasDefaultsDialog({ data, served, busy, error, onClose, onSubmit }: {
   return (
     <FormDialog
       title="Team models: defaults"
-      description="[model_aliases]: what each alias names when the active layout doesn't set it. A layout's Team models override these one by one. Not set: the alias is passed on as a model name."
+      description="[model_aliases]: what each alias names when the active layout doesn't set it. A layout's Team models override these one by one. auto (also what unset means): whatever of the alias's kind is loaded now, never a Claude or Codex model."
       onClose={onClose}
       busy={busy}
       error={error}
       testid="alias-defaults-dialog"
       onSubmit={() => onSubmit(values)}
     >
-      <AliasFields data={data} served={served} values={values} onChange={setValues} fallback={() => "not set"} />
+      <AliasFields data={data} served={served} values={values} onChange={setValues} fallback={null} />
     </FormDialog>
   );
 }
@@ -602,11 +603,8 @@ function LayoutDialog({ state, existing, data, served, busy, error, onClose, onS
           served={served}
           values={aliases}
           onChange={setAliases}
-          fallback={(a) => defaultOptionLabel(defs[a], a)}
-          resolved={(a) => {
-            const r = resolveAlias(a, aliases, defs);
-            return r.source === "layout" ? "from this layout" : r.source === "default" ? `from the default: ${r.model}` : r.source === "fallback" ? `not set: falls back to big (${r.model})` : "not set anywhere: passed on as the name";
-          }}
+          fallback={(a) => defaultOptionLabel(defs[a], a, defs)}
+          resolved={(a) => resolvedText(resolveAlias(a, aliases, defs))}
         />
       </div>
     </FormDialog>

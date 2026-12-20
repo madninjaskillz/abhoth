@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  aliasKind, aliasNames, aliasOptions, aliasEditorHash, defaultAliases, defaultOptionLabel, defaultsEdit, layoutAliases, modelChoices, parseSetupHash, resolveAlias,
+  aliasKind, aliasNames, aliasOptions, aliasEditorHash, defaultAliases, defaultOptionLabel, defaultsEdit, defaultsSummary, defaultsValue, layoutAliases, modelChoices, parseSetupHash, resolveAlias, resolvedText,
   servedNames, withLayoutAliases,
 } from "../src/features/router/forms/aliasesModel.ts";
 import { aliasLine, routerAdminLink } from "../src/features/settings/teamModel.ts";
@@ -56,25 +56,47 @@ test("the dropdowns are filtered by the alias's kind", () => {
   assert.ok(modelChoices(data, "custom", served).includes("claude-opus"));
 });
 
-test("the first option uses the default; a value set by hand is kept", () => {
+test("a layout's options: use default (X), then auto, then the models; a value set by hand is kept", () => {
   const defs = defaultAliases(data);
   const opts = aliasOptions(modelChoices(data, "image"), "", { label: defaultOptionLabel(defs.image) });
-  assert.deepEqual(opts[0], ["", "use default (none: the name as given)"]);
+  assert.deepEqual(opts[0], ["", "use default (auto)"]);
+  assert.deepEqual(opts[1], ["auto", "auto (whatever is loaded)"]);
   assert.deepEqual(aliasOptions(["a", "b"], "", { label: defaultOptionLabel(defs.lead) })[0], ["", "use default (claude-opus)"]);
-  assert.deepEqual(aliasOptions(["a", "b"], "typed", { label: "not set" }).map(([v]) => v), ["", "typed", "a", "b"]);
+  assert.deepEqual(aliasOptions(["a", "b"], "typed", { label: "x" }).map(([v]) => v), ["", "auto", "typed", "a", "b"]);
+  // a default set to auto reads so
+  assert.equal(defaultOptionLabel("auto", "big"), "use default (auto)");
+  assert.equal(defaultOptionLabel(undefined, "lead", { big: "swift" }), "use default (falls back to big: swift)");
 });
 
-test("an alias resolves to the layout's, then the default, then the name", () => {
+test("the defaults' options: auto (also what unset means) first, then the models; chosen, it is written as auto", () => {
+  const opts = aliasOptions(["a", "b"], "", null);
+  assert.deepEqual(opts, [["auto", "auto (whatever is loaded)"], ["a", "a"], ["b", "b"]]);
+  // an explicit "auto" is not listed twice
+  assert.deepEqual(aliasOptions(["a"], "AUTO", null).map(([v]) => v), ["auto", "a"]);
+  assert.equal(defaultsValue({}, "fast"), "auto");
+  assert.equal(defaultsValue({ fast: "auto" }, "fast"), "auto");
+  assert.equal(defaultsValue({ fast: "x" }, "fast"), "x");
+  assert.deepEqual(defaultsEdit({ big: "auto", fast: "" }), { path: ["model_aliases"], value: { big: "auto" } });
+});
+
+test("an alias resolves to the layout's, then the default, then (lead) big's, then auto", () => {
   const defs = defaultAliases(data);
   const own = layoutAliases(data, "daily");
   assert.deepEqual(resolveAlias("big", own, defs), { model: "dense", source: "layout" });
   assert.deepEqual(resolveAlias("lead", own, defs), { model: "claude-opus", source: "default" });
-  assert.deepEqual(resolveAlias("fast", own, defs), { model: "fast", source: "none" });
+  assert.deepEqual(resolveAlias("fast", own, defs), { model: "auto", source: "auto" });
   // `lead` set nowhere: big's model, the layout's big first
   assert.deepEqual(resolveAlias("lead", own, {}), { model: "dense", source: "fallback" });
   assert.deepEqual(resolveAlias("lead", {}, { big: "swift" }), { model: "swift", source: "fallback" });
-  assert.deepEqual(resolveAlias("lead", {}, {}), { model: "lead", source: "none" });
-  assert.equal(defaultOptionLabel(undefined, "lead"), "use default (none: falls back to big)");
+  assert.deepEqual(resolveAlias("lead", {}, {}), { model: "auto", source: "auto" });
+  assert.equal(defaultOptionLabel(undefined, "lead"), "use default (auto)");
+  // explicit auto: a layout's beats the default, a default's applies where the layout is silent
+  assert.deepEqual(resolveAlias("big", { big: "auto" }, { big: "glimmer" }), { model: "auto", source: "layout" });
+  assert.deepEqual(resolveAlias("big", {}, { big: "Auto" }), { model: "auto", source: "default" });
+  assert.deepEqual(resolveAlias("lead", { big: "auto" }, {}), { model: "auto", source: "fallback" });
+  assert.equal(resolvedText(resolveAlias("big", { big: "auto" }, {})), "from this layout: auto (whatever is loaded)");
+  assert.equal(resolvedText(resolveAlias("fast", {}, {})), "not set anywhere: auto (whatever is loaded)");
+  assert.equal(defaultsSummary(["lead", "big", "fast"], { big: "swift", fast: "auto" }), "lead → (fallback: big, swift) · big → swift · fast → auto (whatever is loaded)");
   assert.deepEqual(layoutAliases(data, "music"), {});
 });
 
@@ -102,7 +124,13 @@ test("Settings › Team shows where the Lead's model comes from", () => {
   assert.deepEqual(aliasLine(a, "big"), { alias: "big", text: "big → dense (from layout daily)", hash: "#setup/layouts/daily" });
   // a model that is no alias: nothing; the Lead's alias unset: say so, with the defaults' link
   assert.equal(aliasLine(a, "claude-sonnet"), null);
-  assert.deepEqual(aliasLine({ layout: null, aliases: {}, sources: {} }, "lead", true), { alias: "lead", text: "lead → not set (passed on as a model name)", hash: "#setup/aliases" });
+  assert.deepEqual(aliasLine({ layout: null, aliases: {}, sources: {} }, "lead", true), { alias: "lead", text: "lead → not set (the default model)", hash: "#setup/aliases" });
+  // auto (0.17.7): set to auto or nowhere, what is loaded now or that nothing is; `model: auto` itself
+  const auto = { layout: "daily", aliases: { big: "muse-glimmer-1.5-30b" }, sources: { big: "auto", fast: "auto" }, autoChat: "muse-glimmer-1.5-30b" };
+  assert.equal(aliasLine(auto, "big")!.text, "big → muse-glimmer-1.5-30b (auto: loaded now)");
+  assert.equal(aliasLine(auto, "fast")!.text, "fast → nothing loaded now (auto: the default model)");
+  assert.equal(aliasLine(auto, "auto")!.text, "auto → muse-glimmer-1.5-30b (loaded now)");
+  assert.equal(aliasLine({ ...auto, autoChat: null }, "auto")!.text, "auto → nothing loaded now (the default model)");
   assert.equal(aliasLine(null, "lead", true), null);
   // `lead` falls back to `big`: the router says so, or (an older router) the line works it out
   assert.deepEqual(aliasLine({ layout: "daily", aliases: { lead: "dense", big: "dense" }, sources: { lead: "fallback", big: "layout" } }, "lead", true), { alias: "lead", text: "lead → dense (fallback: big)", hash: "#setup/aliases" });
