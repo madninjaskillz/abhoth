@@ -8,7 +8,7 @@ import { Cable, Cpu, Layers, Loader2, Server } from "lucide-react";
 import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
 import { RouterApiError, routerApi } from "../routerApi";
 import {
-  AGENT_MODES, DRIVERS, EXEC_KINDS, cardForm, cardRuns, cardValue, engineForm, engineValue, ids, layoutForm, layoutValue, obj, removeEdits,
+  AGENT_MODES, DRIVERS, EXEC_KINDS, cardForm, cardRuns, cardSummary, cardValue, engineForm, engineValue, ids, layoutForm, layoutValue, obj, removeEdits,
   sectionEdits, serverForm, serverValue, str, usedBy, validateCard, validateEngine, validateLayout, validateServer,
   type CardForm, type ConfigData, type EngineForm, type Errors, type FormEdit, type LayoutForm, type Obj, type ServerForm,
 } from "./formModel";
@@ -441,7 +441,7 @@ function LayoutsSection({ d, submit, busy, error }: SectionProps) {
             <div className="min-w-0 flex-1 text-xs">
               <div className="text-sm font-medium">{str(lo.title) || lid} <span className="font-mono text-xs text-muted-foreground">{lid}</span>{lo.hidden === true && <Badge variant="outline" className="ml-1">hidden</Badge>}</div>
               <div className="text-muted-foreground">
-                {Object.entries(obj(lo.cards)).map(([c, s]) => `${c}: ${typeof s === "string" ? s : `${str(obj(s).engine)}/${str(obj(s).profile)} ${str(obj(s).model)}`}`).join(" · ")}
+                {Object.entries(obj(lo.cards)).map(([c, s]) => `${c}: ${cardSummary(s)}`).join(" · ")}
               </div>
             </div>
             <RowActions testid="layout" onEdit={() => setEditing({ form: layoutForm(lid, l, cardIds), original: lid })} onRemove={() => submit(removeEdits("layouts", lid))} />
@@ -498,13 +498,17 @@ function LayoutDialog({ state, existing, data, busy, error, onClose, onSubmit }:
             <div key={c} className="space-y-0.5" data-testid="layout-card" data-card={c}>
               <div className="grid grid-cols-[2.5rem_1fr_1fr_1fr_1fr] items-center gap-1">
                 <span className="font-mono text-xs font-medium">{c}</span>
-                <Select value={s.kind} onChange={(v) => setSlot(c, { kind: v as LayoutForm["cards"][string]["kind"] })} options={[["unset", "not in layout"], ["off", "off"], ["same", "same as before"], ["spec", "runs…"]]} />
+                <Select value={s.kind} onChange={(v) => setSlot(c, { kind: v as LayoutForm["cards"][string]["kind"] })} options={[["unset", "not in layout"], ["off", "off"], ["same", "same as before"], ["spec", "runs…"], ...(s.raw !== undefined ? [["kept", "as written"] as [string, string]] : [])]} />
                 {s.kind === "spec" ? (
                   <>
                     <Select value={s.engine} onChange={(v) => setSlot(c, { engine: v, profile: "" })} options={[["", ""], ...Object.keys(engines).map((id) => [id, str(obj(engines[id]).title) || id] as [string, string])]} />
                     <Select value={s.profile} onChange={(v) => setSlot(c, { profile: v })} options={["", ...profiles]} />
                     {models.length ? <Select value={s.model} onChange={(v) => setSlot(c, { model: v })} options={["", ...models]} /> : <Text value={s.model} onChange={(v) => setSlot(c, { model: v })} mono placeholder="model" />}
                   </>
+                ) : s.kind === "kept" ? (
+                  <span className="col-span-3 truncate text-xs text-muted-foreground" data-testid="layout-card-kept" title={cardSummary(s.raw)}>
+                    {cardSummary(s.raw)}{Array.isArray(s.raw) ? " · several roles: edit in the config text" : ""}
+                  </span>
                 ) : <span className="col-span-3" />}
               </div>
               {errs[`cards.${c}`] && <div className="pl-11 text-[11px] text-destructive">{errs[`cards.${c}`]}</div>}

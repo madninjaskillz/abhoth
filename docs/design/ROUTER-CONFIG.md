@@ -605,7 +605,7 @@ vision = true
 artifacts.ninfer = { file = "qwen3_8_27b_piadapted_abl_v3.ninfer", vram_gib = 22.5 }
 # … flash-next, dense-pi, dense-pi-abl, dense-stock, qwenpi
 
-# ── layouts: what runs on which card (profiles.json profiles) ─────────────────────────────
+# ── layouts: what runs on which card (profiles.json profiles; a list of roles: 4.15) ───────
 [layouts.merged-inkling-x2]
 title  = "Inkling 2 Mini on both cards, 'merged' build"
 mode   = "auto"                          # OpenOrca agent mode; carried for the profiles shim
@@ -825,6 +825,12 @@ words); `{{` and `}}` are literal braces. Unknown variables fail validation, not
 | `{secret_file:id}` | the path of a mounted secret file on that server; never the value |
 | `{var:name}` | server vars |
 | `{job_id}`, `{state_dir}` | for logs |
+| `{vram_cap_mib}`, `{vram_cap_gib}` | the role's `vram_gib` (else its model + profile VRAM), a share per card when it spans several (0.17.0, 4.15) |
+| `{vram_fraction}` | that cap over the card's size, 3 decimals (a PyTorch memory fraction such as `JEV_MEM_FRACTION`) |
+| `{vram_leave_mib}`, `{card_vram_mib}` | card - reserve - cap (for "headroom" flags); the card's size |
+
+The `{vram_*}` variables render in `run` argv and in option values; profile `env` values are
+passed as written (not templated) in 0.17.0.
 
 ### 4.6 Drivers
 
@@ -1481,6 +1487,76 @@ that failed. Those refusals are 503 `ondemand_unavailable`, as before.
 
 **An older router refuses these keys** (`strict_models`, `[on_demand] enabled`, `when_busy`):
 remove them before going back to 0.16.84.
+
+### 4.15 Cards with several roles (0.17.0, LAYOUTS-V2.md phase 1)
+
+A layout card may hold a **list of roles**: one model per kind, each on its own engine.
+
+```toml
+[layouts.daily]
+cards.A = [{ role = "llm", engine = "ninfer", model = "swift-qwen4-35b-a3b" }]
+cards.B = [{ role = "llm",   engine = "ninfer",  model = "qwen3-9b", vram_gib = 12 },
+           { role = "image", engine = "comfyui", model = "qwen-image-2.1", vram_gib = 18, start_last = true }]
+cards.C = [{ role = "image", engine = "jeveration", model = "jeveration", keep = true },
+           { role = "stt",   engine = "whisper", keep = true }]
+cards.D = "same"
+```
+
+| Key | Meaning |
+|---|---|
+| `role` | `llm`, `image`, `tts`, `stt`, `music`, `embedding` or `video`; the model must be of that kind |
+| `engine`, `model` | as in a one-role spec; `model` may be left out only on a kept role of a standing engine |
+| `profile` | optional: the artifact's `default_profile`, else its first fitting profile, else the engine's only profile |
+| `devices` | tensor parallel, as before: a property of one role, alone on its card |
+| `vram_gib` | what the role may use on the card; unset: its model + profile VRAM |
+| `keep` | never switched: it stays up across layouts |
+| `start_last` | started after the card's other roles: the one role whose engine can't be capped |
+
+**Compatibility.** Today's `{ engine, profile, model }` stays as written and reads as a list of
+one (its role is its model's kind); `"same"`, `"off"` and `"held"` keep their meaning for the
+whole card (`"same"` copies every role). Files and `router.db` need no change.
+
+**Standing engines** (`lifecycle = "standing"`) are read as kept roles on each card they have a
+port for, unless the card's list already names the engine. This is a read-time view: the engine
+definition stays the source and the standing supervisor keeps running them, so a config that
+works today works unchanged and going back to 0.16 needs no edit. Nothing is migrated.
+
+**`cards.X.allowed`** is another name for `cards.X.engines` (the allowlist per model kind), so
+it is not mistaken for a layout's roles. Either is read; the router writes `engines`; both at once
+is an error.
+
+**Engines say how they keep to a cap** (`engines.X.vram_cap`, LAYOUTS-V2-VRAM-SURVEY.md):
+`flag` (ninfer `--expert-cache-mib`/`--kv-capacity`, strata), `env-fraction` (Jeveration),
+`fixed-at-start` (sFNX, vxd), `fills-free` (grows into free VRAM unless a role's `vram_gib` caps
+it) or `none` (ComfyUI); unset counts as `none`. `engines.X.start_first = true` starts it before
+the card's other roles (vxd: short of room it streams weights from RAM instead of failing).
+
+**Validation** of a list, role by role and then per card:
+
+- errors: an unknown engine or model, a model of another kind, no artifact for the engine, no
+  port on the card, no profile to start a switchable role with, an empty list, `devices` on a kept
+  role or on a card with other roles, and the same engine twice on one card unless one instance
+  serves several models (ComfyUI);
+- warnings (a shared card): the roles' sum over the card (each role's cap + 0.5 GiB for its CUDA
+  context, standing engines at their `memory_gib`, the card's `reserve_gib` once), two roles
+  without `vram_gib`, more than one role whose engine can't be capped, such a role not marked
+  `start_last`, a kept role on an engine that is not standing (nothing starts it yet), an engine
+  not known to run the role's kind or not in the card's `allowed` list. **Over budget only warns**
+  (decided): the switch tries, and a role that fails to start rolls back.
+- a one-role list is checked like a one-role spec (over budget is an error unless `force = true`).
+
+**Plans** list every role (`roles` beside `cards` in `GET /admin/api/plan`): `keep`, `start`,
+`stop` or `restart`, before and after, its `vram_gib`, and `order`, its place in the card's start
+order (`start_first` engines, then capped roles largest first, then the role that can't be
+capped). The switch itself still runs card by card.
+
+**Switching** a layout with more than one switchable role on one card is refused until phase 2:
+the plan carries a `layout` blocker, and a switch, an on-demand return or a reconcile to it
+answers "card B has 2 switchable roles (llm, image); multi-role switching arrives in phase 2".
+Saving and checking such a layout works. A card with one switchable role and kept roles beside
+it switches as before (the kept roles are left alone).
+
+**An older router refuses** a list of roles, `vram_cap`, `start_first` and `allowed`.
 
 ## 5. Engine lifecycle and layout switches
 
@@ -2502,7 +2578,8 @@ Run against the fake host and fake engines, each asserting the invariants below:
 - disk full for backups and the job log (the switch must still finish or refuse cleanly);
 - the web server (introspection) down; the database locked.
 
-**Invariants:** never two engines on one card; a refused job changed nothing; a failed job
+**Invariants:** never two engines switched on one card (0.17.0: a layout with several switchable
+roles on a card is refused, 4.15); a refused job changed nothing; a failed job
 leaves no card routable that is not Ready; no switch while a blocking guard was active at step
 2; no restart of an adopted engine on router restart; no secret value in any log, job step,
 audit row or response; leases never granted on a card that is draining or frozen.

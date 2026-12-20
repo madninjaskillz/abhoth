@@ -200,6 +200,10 @@ pub struct Plan {
     pub from: Option<String>,
     pub to: String,
     pub cards: Vec<PlanCard>,
+    /// What happens to each role on each card (0.17.0, LAYOUTS-V2.md 3.1). The switch still
+    /// runs card by card; this is the role-level view of the same plan.
+    #[serde(default)]
+    pub roles: Vec<PlanRole>,
     pub steps: Vec<PlanStep>,
     pub preconditions: Vec<Check>,
     pub blockers: Vec<Blocker>,
@@ -225,6 +229,33 @@ pub struct PlanCard {
     /// keep | stop | start | restart
     pub action: String,
     pub reason: String,
+}
+
+/// One role of one card in a plan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanRole {
+    pub card: String,
+    /// llm | image | tts | stt | music | embedding | video
+    pub role: String,
+    pub engine: String,
+    /// `engine/profile/model` before and after, or `off`.
+    pub before: String,
+    pub after: String,
+    /// keep | stop | start | restart
+    pub action: String,
+    /// Never switched (a kept role, or a standing engine on the card).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// Its place in the card's start order (1 first) when it starts or restarts: engines that
+    /// must see their room first, then capped roles largest first, then the one that can't
+    /// be capped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

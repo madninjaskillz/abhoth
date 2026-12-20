@@ -971,7 +971,7 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                     }
                 }
                 LayoutCard::Word(w) if w == "held" => {
-                    let holder = resolve_cards(l).into_iter().find(|(k, s)| {
+                    let holder = c.resolve_cards(l).into_iter().find(|(k, s)| {
                         k != card_id
                             && s.as_ref()
                                 .is_some_and(|s| s.devices.iter().any(|d| d == card_id))
@@ -989,13 +989,16 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                         "{w:?}: use \"off\", \"same\", \"held\" or {{ engine, profile, model }}"
                     ),
                 )),
-                LayoutCard::Spec(_) => {}
+                LayoutCard::Roles(r) if r.is_empty() => {
+                    v.push(Issue::err(&cp, "no roles: use \"off\" for an empty card"))
+                }
+                LayoutCard::Spec(_) | LayoutCard::Roles(_) => {}
             }
             first = false;
         }
         // One instance over several cards: its own card first, then cards of the same server
         // that are "held" in this layout (and nothing else's).
-        for (card_id, spec) in resolve_cards(l) {
+        for (card_id, spec) in c.resolve_cards(l) {
             let Some(s) = spec.filter(|s| !s.devices.is_empty()) else {
                 continue;
             };
@@ -1036,12 +1039,17 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                 }
             }
         }
-        for (card_id, spec) in resolve_cards(l) {
-            let Some(s) = spec else { continue };
+        for (card_id, spec) in c.resolve_cards(l) {
             let Some(card) = c.cards.get(&card_id) else {
                 continue;
             };
             let cp = format!("{p}.cards.{}", key(&card_id));
+            // A list of roles is checked role by role (LAYOUTS-V2.md 3).
+            if matches!(written_card(l, &card_id), Some(LayoutCard::Roles(_))) {
+                check_roles(c, l, &card_id, card, &cp, &mut ports, v);
+                continue;
+            }
+            let Some(s) = spec else { continue };
             let Some(e) = c.engines.get(&s.engine) else {
                 v.push(Issue::err(
                     format!("{cp}.engine"),
@@ -1106,35 +1114,7 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                     }
                 }
             }
-            // Capacity: artifact + profile <= card VRAM - reserve; an instance over several
-            // cards puts an even share on each of them.
-            let over: Vec<String> = s.cards_on(&card_id);
-            let n = over.len().max(1) as f64;
-            for d in &over {
-                let Some(dcard) = c.cards.get(d) else {
-                    continue;
-                };
-                if let (Some(vram), Some(prof), Some(a)) = (dcard.vram_gib, prof, art) {
-                    let need = (a.vram_gib + prof.vram_gib) / n;
-                    let have = vram - dcard.reserve_gib - c.standing_gib(d, None);
-                    if need > have + 1e-9 {
-                        let share = if n > 1.0 {
-                            format!(" over {} cards", over.len())
-                        } else {
-                            String::new()
-                        };
-                        let msg = format!(
-                            "needs {need:.1} GiB (model {:.1} + profile {:.1}{share}) but card `{d}` has {have:.1} GiB ({vram:.1} - {:.1} reserve)",
-                            a.vram_gib, prof.vram_gib, dcard.reserve_gib
-                        );
-                        v.push(if l.force {
-                            Issue::warn(&cp, format!("{msg}; allowed by force = true"))
-                        } else {
-                            Issue::err(&cp, msg)
-                        });
-                    }
-                }
-            }
+            fit_one(c, l, &card_id, &s, prof, art, &cp, v);
         }
         for a in &l.aliases {
             if let Some(o) = alias_owner.insert(a, lid) {
@@ -1162,6 +1142,336 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                 format!("engines.{}.container", key(eid)),
                 "the container name must include {card} or {card_lc} (one container per card)",
             ));
+        }
+    }
+}
+
+/// Does one instance of `engine` serve several models side by side (ComfyUI loads what each
+/// workflow asks for)? Only such an engine may appear twice on one card: any other runs once
+/// per card, on the card's one port.
+fn one_instance_serves_many(c: &ControlConfig, engine: &str) -> bool {
+    super::caps::caps(c, engine).base.as_deref() == Some("comfyui")
+}
+
+/// What a process holds outside its cap (CUDA context, cuBLAS), counted once per role on a
+/// shared card; the card's `reserve_gib` is counted once per card (LAYOUTS-V2-VRAM-SURVEY.md
+/// 4.3). A standing engine's `memory_gib` is measured, so it already includes it.
+pub const CUDA_CONTEXT_GIB: f64 = 0.5;
+
+/// A card written as a list of roles (LAYOUTS-V2.md 3): each role on its own, then the card.
+/// Over budget only warns (decided): the switch tries, and a role that fails to start rolls
+/// back like any failed switch.
+fn check_roles(
+    c: &ControlConfig,
+    l: &Layout,
+    card_id: &str,
+    card: &Card,
+    cp: &str,
+    ports: &mut BTreeMap<(String, u16), String>,
+    v: &mut Vec<Issue>,
+) {
+    let roles = c.card_roles(l, card_id);
+    let listed: Vec<&CardRole> = roles.iter().filter(|r| r.index.is_some()).collect();
+    let several = listed.len() > 1;
+    let switchable = listed.iter().filter(|r| !r.keep).count();
+    // (role, need in GiB when it can be told)
+    let mut needs: Vec<(String, Option<f64>)> = Vec::new();
+    let mut engines_seen: Vec<(&str, usize)> = Vec::new();
+    for r in &listed {
+        let i = r.index.unwrap_or_default();
+        let rp = format!("{cp}.{i}");
+        let s = &r.spec;
+        let what = format!("{} ({})", r.role.as_str(), s.engine);
+        let Some(e) = c.engines.get(&s.engine) else {
+            v.push(Issue::err(
+                format!("{rp}.engine"),
+                format!("no engine `{}`", s.engine),
+            ));
+            needs.push((what, r.vram_gib));
+            continue;
+        };
+        if let Some((_, j)) = engines_seen.iter().find(|(x, _)| *x == s.engine)
+            && !one_instance_serves_many(c, &s.engine)
+        {
+            v.push(Issue::err(
+                format!("{rp}.engine"),
+                format!(
+                    "engine `{}` is already role {j} of this card: an engine runs once per card \
+                     (only one that serves several models from one instance, such as ComfyUI, \
+                     may take two roles)",
+                    s.engine
+                ),
+            ));
+        }
+        engines_seen.push((&s.engine, i));
+        if r.keep && !s.devices.is_empty() {
+            v.push(Issue::err(
+                format!("{rp}.devices"),
+                "a kept role runs on its own card",
+            ));
+        }
+        if several && !s.devices.is_empty() {
+            v.push(Issue::err(
+                format!("{rp}.devices"),
+                "an instance over several cards is the only role on its card",
+            ));
+        }
+        if r.keep && !e.is_standing() {
+            v.push(Issue::warn(
+                &rp,
+                format!(
+                    "engine `{}` is not standing, so nothing starts this kept role yet: a switch \
+                     leaves it alone (role-by-role switching arrives in phase 2)",
+                    s.engine
+                ),
+            ));
+        }
+        // the profile: needed by a role a switch starts
+        let prof = e.profiles.get(&s.profile);
+        // (an engine with no profiles at all, such as ComfyUI, gets its settings elsewhere;
+        // on a card a switch refuses until phase 2 it needs none here)
+        let profileless_ok = e.profiles.is_empty() && switchable > 1;
+        if !r.keep && !profileless_ok {
+            if s.profile.is_empty() {
+                v.push(Issue::err(
+                    format!("{rp}.profile"),
+                    format!(
+                        "no profile named, and none to default to (the model names no \
+                         default_profile and engine `{}` has {} profiles)",
+                        s.engine,
+                        e.profiles.len()
+                    ),
+                ));
+            } else if prof.is_none() {
+                v.push(Issue::err(
+                    format!("{rp}.profile"),
+                    format!("engine `{}` has no profile `{}`", s.engine, s.profile),
+                ));
+            }
+        }
+        // the model
+        let mut art = None;
+        if s.model.is_empty() {
+            if !(r.keep && e.is_standing()) {
+                v.push(Issue::err(
+                    format!("{rp}.model"),
+                    "a role names its model (only a kept role on a standing engine may leave it out)",
+                ));
+            }
+        } else {
+            match c.models.get(&s.model) {
+                None => v.push(Issue::err(
+                    format!("{rp}.model"),
+                    format!("no model `{}`", s.model),
+                )),
+                Some(m) => {
+                    if m.kind() != r.role {
+                        v.push(Issue::err(
+                            format!("{rp}.role"),
+                            format!(
+                                "model `{}` is {}, not {}",
+                                s.model,
+                                m.kind().as_str(),
+                                r.role.as_str()
+                            ),
+                        ));
+                    }
+                    art = super::caps::artifact_for(c, m, &s.engine);
+                    if art.is_none() {
+                        v.push(Issue::err(
+                            format!("{rp}.model"),
+                            format!(
+                                "model `{}` has no artifact for engine `{}`",
+                                s.model, s.engine
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        if !super::caps::runs_kind(c, &s.engine, r.role) {
+            v.push(Issue::warn(
+                format!("{rp}.role"),
+                format!(
+                    "engine `{}` is not known to run {} models",
+                    s.engine,
+                    r.role.as_str()
+                ),
+            ));
+        }
+        if card.engines.is_some() && !super::inventory::card_allows(c, card_id, r.role, &s.engine) {
+            v.push(Issue::warn(
+                format!("{rp}.engine"),
+                format!(
+                    "card `{card_id}` does not allow engine `{}` for {} (cards.{card_id}.allowed)",
+                    s.engine,
+                    r.role.as_str()
+                ),
+            ));
+        }
+        match e.port.get(card_id) {
+            None => v.push(Issue::err(
+                format!("{rp}.engine"),
+                format!("engine `{}` has no port for card `{card_id}`", s.engine),
+            )),
+            Some(port) if !r.keep => {
+                let first_on_card =
+                    engines_seen.iter().filter(|(x, _)| *x == s.engine).count() == 1;
+                if first_on_card
+                    && let Some(other) =
+                        ports.insert((card.server.clone(), *port), card_id.to_string())
+                {
+                    v.push(Issue::err(
+                        &rp,
+                        format!(
+                            "port {port} on server `{}` is also used by card `{other}`",
+                            card.server
+                        ),
+                    ));
+                }
+            }
+            Some(_) => {}
+        }
+        // what it needs: its cap, else model + profile
+        let need = r
+            .vram_gib
+            .or_else(|| art.map(|a| a.vram_gib + prof.map(|p| p.vram_gib).unwrap_or(0.0)));
+        if !several && !r.keep {
+            // one role: as a one-role spec (an error unless the layout says force)
+            fit_one(c, l, card_id, s, prof, art, cp, v);
+        }
+        // + the CUDA context and libraries each process carries beside its cap
+        needs.push((what, need.map(|n| n + CUDA_CONTEXT_GIB)));
+    }
+    if !several {
+        return;
+    }
+    let open: Vec<&str> = listed
+        .iter()
+        .filter(|r| r.vram_gib.is_none())
+        .map(|r| r.role.as_str())
+        .collect();
+    if open.len() > 1 {
+        v.push(Issue::warn(
+            cp,
+            format!(
+                "roles {} set no vram_gib: the card's memory can't be split between them",
+                open.join(", ")
+            ),
+        ));
+    }
+    // Engines that can't be held to a cap (LAYOUTS-V2-VRAM-SURVEY.md 4.3): one such role per
+    // card at most, and it starts last.
+    let uncapped: Vec<&CardRole> = roles
+        .iter()
+        .filter(|r| {
+            c.engines
+                .get(&r.spec.engine)
+                .is_some_and(|e| !e.capped_by(r.vram_gib))
+        })
+        .collect();
+    let name = |r: &CardRole| format!("{} ({})", r.role.as_str(), r.spec.engine);
+    if uncapped.len() > 1 {
+        v.push(Issue::warn(
+            cp,
+            format!(
+                "{} can't be capped (engine vram_cap none or unset, or fills-free with no \
+                 vram_gib): on one card they take each other's room",
+                uncapped
+                    .iter()
+                    .map(|r| name(r))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    for r in &uncapped {
+        if !r.start_last {
+            let p = match r.index {
+                Some(i) => format!("{cp}.{i}"),
+                None => cp.to_string(),
+            };
+            v.push(Issue::warn(
+                p,
+                format!(
+                    "{} can't be capped and shares the card: mark it start_last = true so it \
+                     takes what the others leave",
+                    name(r)
+                ),
+            ));
+        }
+    }
+    if listed.iter().filter(|r| r.start_last).count() > 1 {
+        v.push(Issue::warn(cp, "more than one role is marked start_last"));
+    }
+    for r in roles.iter().filter(|r| r.standing) {
+        needs.push((
+            format!("{} (standing {})", r.role.as_str(), r.spec.engine),
+            r.vram_gib,
+        ));
+    }
+    let Some(have) = card.memory_gib().map(|m| m - card.reserve_gib) else {
+        return;
+    };
+    let total: f64 = needs.iter().filter_map(|(_, n)| *n).sum();
+    if total > have + 1e-9 {
+        let parts: Vec<String> = needs
+            .iter()
+            .filter_map(|(w, n)| n.map(|n| format!("{w} {n:.1}")))
+            .collect();
+        v.push(Issue::warn(
+            cp,
+            format!(
+                "the roles need {total:.1} GiB together ({}) but card `{card_id}` has {have:.1} GiB \
+                 ({:.1} - {:.1} reserve); allowed: a switch tries, and a role that fails to start \
+                 rolls back",
+                parts.join(" + "),
+                card.memory_gib().unwrap_or_default(),
+                card.reserve_gib
+            ),
+        ));
+    }
+}
+
+/// One instance's fit: artifact + profile <= card memory - reserve - standing engines; an
+/// instance over several cards puts an even share on each of them. Over is an error unless
+/// the layout says `force = true`.
+#[allow(clippy::too_many_arguments)]
+fn fit_one(
+    c: &ControlConfig,
+    l: &Layout,
+    card_id: &str,
+    s: &CardSpec,
+    prof: Option<&EngineProfile>,
+    art: Option<&Artifact>,
+    cp: &str,
+    v: &mut Vec<Issue>,
+) {
+    let over: Vec<String> = s.cards_on(card_id);
+    let n = over.len().max(1) as f64;
+    for d in &over {
+        let Some(dcard) = c.cards.get(d) else {
+            continue;
+        };
+        if let (Some(vram), Some(prof), Some(a)) = (dcard.vram_gib, prof, art) {
+            let need = (a.vram_gib + prof.vram_gib) / n;
+            let have = vram - dcard.reserve_gib - c.standing_gib(d, None);
+            if need > have + 1e-9 {
+                let share = if n > 1.0 {
+                    format!(" over {} cards", over.len())
+                } else {
+                    String::new()
+                };
+                let msg = format!(
+                    "needs {need:.1} GiB (model {:.1} + profile {:.1}{share}) but card `{d}` has {have:.1} GiB ({vram:.1} - {:.1} reserve)",
+                    a.vram_gib, prof.vram_gib, dcard.reserve_gib
+                );
+                v.push(if l.force {
+                    Issue::warn(cp, format!("{msg}; allowed by force = true"))
+                } else {
+                    Issue::err(cp, msg)
+                });
+            }
         }
     }
 }
@@ -1667,11 +1977,23 @@ fn templates(c: &ControlConfig, v: &mut Vec<Issue>) {
         return; // references are broken; rendering would only repeat them
     }
     for (lid, l) in &c.layouts {
-        for (card, spec) in resolve_cards(l) {
-            let Some(spec) = spec else { continue };
-            let p = format!("layouts.{}.cards.{}", key(lid), key(&card));
-            if let Err(e) = super::resolve::start_commands(c, &card, &spec) {
-                v.push(Issue::err(&p, format!("does not render: {e}")));
+        for card in l.cards.keys() {
+            for r in c.card_roles(l, card).into_iter().filter(|r| {
+                // a profile-less engine's role has no start command of its own to render
+                !r.keep
+                    && !(r.spec.profile.is_empty()
+                        && c.engines
+                            .get(&r.spec.engine)
+                            .is_some_and(|e| e.profiles.is_empty()))
+            }) {
+                let mut p = format!("layouts.{}.cards.{}", key(lid), key(card));
+                if let Some(i) = r.index {
+                    p.push_str(&format!(".{i}"));
+                }
+                if let Err(e) = super::resolve::start_commands_capped(c, card, &r.spec, r.vram_gib)
+                {
+                    v.push(Issue::err(&p, format!("does not render: {e}")));
+                }
             }
         }
     }

@@ -252,6 +252,13 @@ export function JobStateBadge({ state }: { state: string }) {
 
 const actionStyle: Record<string, string> = { keep: "text-muted-foreground", restart: "text-warning", start: "text-success", stop: "text-destructive" };
 
+/** Roles are shown when a card holds more than one (a kept role or a standing engine beside its model). */
+function planHasSharedCards(plan: Plan): boolean {
+  const n = new Map<string, number>();
+  for (const r of plan.roles ?? []) n.set(r.card, (n.get(r.card) ?? 0) + 1);
+  return [...n.values()].some((x) => x > 1);
+}
+
 /** The dry run of a switch (5.3, 11.4): cards before/after, blockers, checks, steps, estimate. */
 export function PlanView({ plan }: { plan: Plan }) {
   return (
@@ -278,6 +285,23 @@ export function PlanView({ plan }: { plan: Plan }) {
           ))}
         </tbody>
       </table>
+      {planHasSharedCards(plan) && (
+        <Section title="Roles">
+          <table className="w-full text-xs" data-testid="plan-roles">
+            <tbody>
+              {(plan.roles ?? []).map((r, i) => (
+                <tr key={`${r.card}/${r.role}/${r.engine}/${i}`} className="border-b last:border-0 align-top">
+                  <td className="py-1 pr-2 font-semibold">{r.card}</td>
+                  <td className="pr-2">{r.role}{r.vramGib !== undefined ? ` · ${r.vramGib} GiB` : ""}</td>
+                  <td className="pr-2 text-muted-foreground">{r.before}</td>
+                  <td className="pr-2">{r.after}</td>
+                  <td><span className={cn("font-medium", actionStyle[r.action])}>{r.action}</span>{r.order !== undefined ? <span className="text-muted-foreground"> · {r.order}.</span> : null}<div className="text-[11px] text-muted-foreground">{r.reason}</div></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </Section>
+      )}
       {plan.blockers.length > 0 && (
         <Section title="Blocked by">
           {plan.blockers.map((b) => (

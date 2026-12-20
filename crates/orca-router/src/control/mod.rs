@@ -122,3 +122,6 @@ mod satellite_tests {
         assert_eq!(super::with_host("http://h", "x"), "http://x");
     }
 }
+
+#[cfg(test)]
+mod layouts_v2_tests;

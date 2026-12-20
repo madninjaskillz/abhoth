@@ -41,6 +41,16 @@ fn pick(c: &LayoutCard) -> Value {
         LayoutCard::Spec(s) => {
             json!({"engine": s.engine, "engineProfile": s.profile, "model": s.model})
         }
+        // The client's one-engine-per-card shape: the role a switch runs, all roles beside it.
+        LayoutCard::Roles(r) => {
+            let mut v = match r.iter().find(|r| !r.keep) {
+                Some(s) => json!({"engine": s.engine,
+                    "engineProfile": s.profile.clone().unwrap_or_default(), "model": s.model}),
+                None => json!({"engine": "off"}),
+            };
+            v["roles"] = serde_json::to_value(r).unwrap_or_default();
+            v
+        }
     }
 }
 

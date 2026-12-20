@@ -577,8 +577,9 @@ pub struct Card {
     pub on_demand: bool,
     /// Which engines may run here, per model type (D152): `llm = ["strata", "ninfer"]`,
     /// `tts = ["maya", "ninfer"]`. Unset: any engine with a port for this card may run LLMs
-    /// (the behaviour before the inventory model).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// (the behaviour before the inventory model). Also read as `allowed` (0.17.0, the
+    /// LAYOUTS-V2 name, so it is not mistaken for a layout's roles); written as `engines`.
+    #[serde(default, alias = "allowed", skip_serializing_if = "Option::is_none")]
     pub engines: Option<IndexMap<String, Vec<String>>>,
     /// A VM on the same machine the card can be passed through to (VM engine hosts, phase
     /// 1b). The card stays on `server` for layouts and switches; while it is **observed** in
@@ -746,7 +747,35 @@ pub enum Lifecycle {
     Standing,
 }
 
+/// How an engine keeps to a role's `vram_gib` on a shared card (LAYOUTS-V2-VRAM-SURVEY.md 4).
+/// The cap reaches the engine through the per-role template variables (`{vram_cap_mib}`,
+/// `{vram_fraction}`, `{vram_leave_mib}`, `{card_vram_mib}`).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VramCap {
+    /// A flag fixes its size (ninfer `--expert-cache-mib` / `--kv-capacity`, strata).
+    Flag,
+    /// An env fraction of the whole card (Jeveration `JEV_MEM_FRACTION`).
+    EnvFraction,
+    /// It sizes itself once at start from its settings (sFNX env, vxd by ctx).
+    FixedAtStart,
+    /// It grows into free VRAM unless capped (ninfer Swift without `--expert-cache-mib`).
+    FillsFree,
+    /// Nothing caps it (ComfyUI).
+    None,
+}
+
 impl Engine {
+    /// Can it be held to a role's cap? `fills-free` only when the role sets `vram_gib` (the
+    /// cap then goes to its flag); unset counts as `none`.
+    pub fn capped_by(&self, role_vram_gib: Option<f64>) -> bool {
+        match self.vram_cap {
+            Some(VramCap::Flag | VramCap::EnvFraction | VramCap::FixedAtStart) => true,
+            Some(VramCap::FillsFree) => role_vram_gib.is_some(),
+            Some(VramCap::None) | None => false,
+        }
+    }
+
     pub fn is_standing(&self) -> bool {
         self.lifecycle == Some(Lifecycle::Standing)
     }
@@ -807,6 +836,14 @@ pub struct Engine {
     /// off the card's room for everything else placed there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_gib: Option<f64>,
+    /// How it keeps to a role's `vram_gib` (0.17.0; older routers refuse the field). Unset:
+    /// as `none` (nothing caps it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_cap: Option<VramCap>,
+    /// Start it before the other roles on its card (vxd: short of room it quietly streams
+    /// weights from RAM instead of failing, so it must see the room it planned for).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_first: bool,
     #[serde(default)]
     pub driver: DriverKind,
     /// Docker image (may use `{build_image}`).
@@ -1719,12 +1756,101 @@ pub struct Layout {
 }
 
 /// `"same"` (as the previous card), `"off"`, `"held"` (used by an earlier card's instance that
-/// spans it: that card's spec lists it in `devices`), or a spec.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+/// spans it: that card's spec lists it in `devices`), a spec, or a list of roles (0.17.0,
+/// LAYOUTS-V2.md 3): `[{ role = "llm", engine, model }, { role = "image", … }]`.
+///
+/// A spec is the one-role form and stays as written (it reads as a list of one: see
+/// [`ControlConfig::card_roles`]); the words keep their meaning for the whole card.
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum LayoutCard {
     Word(String),
     Spec(CardSpec),
+    Roles(Vec<RoleSpec>),
+}
+
+impl<'de> Deserialize<'de> for LayoutCard {
+    /// By shape, so a mistake in a spec or a role says what is wrong (an untagged enum would
+    /// only say that nothing matched).
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        match Value::deserialize(d)? {
+            Value::String(w) => Ok(LayoutCard::Word(w)),
+            v @ Value::Object(_) => serde_json::from_value(v)
+                .map(LayoutCard::Spec)
+                .map_err(|e| D::Error::custom(format!("card spec: {e}"))),
+            Value::Array(a) => a
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    serde_json::from_value::<RoleSpec>(v)
+                        .map_err(|e| D::Error::custom(format!("role {i}: {e}")))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(LayoutCard::Roles),
+            _ => Err(D::Error::custom(
+                "a card is \"off\", \"same\", \"held\", { engine, profile, model } or a list of roles",
+            )),
+        }
+    }
+}
+
+impl LayoutCard {
+    /// The explicit list form (`None` for a word or a one-role spec).
+    pub fn role_list(&self) -> Option<&[RoleSpec]> {
+        match self {
+            LayoutCard::Roles(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// One role of a card in the list form (LAYOUTS-V2.md 3).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleSpec {
+    /// What the role serves: llm, image, tts, stt, music, embedding, video.
+    pub role: ModelKind,
+    pub engine: String,
+    /// A catalog model. May be left out only for a kept role on a standing engine (it runs
+    /// what its package runs).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// The engine profile; unset: the artifact's `default_profile`, else its first fitting
+    /// profile, else the engine's only profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// As [`CardSpec::devices`] (tensor parallel is a property of one role).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<String>,
+    /// The memory this role may use on the card. Unset: the model's and profile's VRAM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_gib: Option<f64>,
+    /// Never switched: it stays up across layouts (a standing engine is such a role).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
+    /// Started after the card's other roles: the one role on a shared card whose engine can't
+    /// be capped (it takes what the others leave).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_last: bool,
+}
+
+/// A card's role after reading (a one-role spec, a role of the list, or a standing engine
+/// on the card), with its profile resolved. See [`ControlConfig::card_roles`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CardRole {
+    pub role: ModelKind,
+    /// Engine, profile (resolved; may be empty for a kept role), model (may be empty for a
+    /// standing engine) and devices.
+    pub spec: CardSpec,
+    pub vram_gib: Option<f64>,
+    pub keep: bool,
+    /// Read from `engines.X.lifecycle = "standing"` rather than written in the layout.
+    pub standing: bool,
+    /// Its index in the card's list (`None`: a one-role spec or a standing engine).
+    pub index: Option<usize>,
+    /// See [`RoleSpec::start_last`].
+    pub start_last: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -2186,7 +2312,7 @@ impl ControlConfig {
     /// `"held"` as `None` (a held card runs nothing of its own), in card order.
     pub fn resolve_layout(&self, layout: &str) -> Option<Vec<(String, Option<CardSpec>)>> {
         let l = self.layouts.get(layout)?;
-        Some(resolve_cards(l))
+        Some(self.resolve_cards(l))
     }
 
     /// Managed cards of a server, in config order.
@@ -2204,16 +2330,195 @@ impl ControlConfig {
     }
 }
 
-/// See [`ControlConfig::resolve_layout`].
+/// See [`ControlConfig::resolve_layout`]. A card with a list of roles gives its first role
+/// that is not kept, with the profile as written (empty when left out: use
+/// [`ControlConfig::resolve_cards`] to have it filled).
 pub fn resolve_cards(l: &Layout) -> Vec<(String, Option<CardSpec>)> {
+    resolve_cards_with(l, |_| String::new())
+}
+
+fn resolve_cards_with(
+    l: &Layout,
+    profile: impl Fn(&RoleSpec) -> String,
+) -> Vec<(String, Option<CardSpec>)> {
     let mut out: Vec<(String, Option<CardSpec>)> = Vec::new();
     for (card, lc) in &l.cards {
         let spec = match lc {
             LayoutCard::Spec(s) => Some(s.clone()),
+            LayoutCard::Roles(r) => r.iter().find(|r| !r.keep).map(|r| CardSpec {
+                engine: r.engine.clone(),
+                profile: r.profile.clone().unwrap_or_else(|| profile(r)),
+                model: r.model.clone(),
+                devices: r.devices.clone(),
+            }),
             LayoutCard::Word(w) if w == "same" => out.last().and_then(|(_, s)| s.clone()),
             LayoutCard::Word(_) => None,
         };
         out.push((card.clone(), spec));
     }
     out
+}
+
+/// The card's own entry as written, `"same"` followed back to the card it copies (`None`
+/// for `"off"`, `"held"`, a card the layout leaves out, or an unknown word).
+pub fn written_card<'a>(l: &'a Layout, card: &str) -> Option<&'a LayoutCard> {
+    let mut last: Option<&LayoutCard> = None;
+    for (k, lc) in &l.cards {
+        let this = match lc {
+            LayoutCard::Word(w) if w == "same" => last,
+            LayoutCard::Word(_) => None,
+            other => Some(other),
+        };
+        if k == card {
+            return this;
+        }
+        last = this;
+    }
+    None
+}
+
+impl ControlConfig {
+    /// As [`resolve_cards`], with a role's left-out profile filled (see [`RoleSpec::profile`]).
+    pub fn resolve_cards(&self, l: &Layout) -> Vec<(String, Option<CardSpec>)> {
+        resolve_cards_with(l, |r| self.default_profile(&r.engine, &r.model))
+    }
+
+    /// The profile a role that names none runs with: the artifact's `default_profile`, its
+    /// first fitting profile, else the engine's only profile; empty when none can be told.
+    pub fn default_profile(&self, engine: &str, model: &str) -> String {
+        let art = self
+            .models
+            .get(model)
+            .and_then(|m| super::caps::artifact_for(self, m, engine));
+        art.and_then(|a| {
+            a.default_profile
+                .clone()
+                .or_else(|| a.profiles.first().cloned())
+        })
+        .or_else(|| {
+            self.engines
+                .get(engine)
+                .filter(|e| e.profiles.len() == 1)
+                .and_then(|e| e.profiles.keys().next().cloned())
+        })
+        .unwrap_or_default()
+    }
+
+    /// Every role on `card` in layout `l` (LAYOUTS-V2.md 3): the card's spec as a list of one
+    /// (its role is its model's kind), or its list of roles, then each standing engine with a
+    /// port on the card that the list does not already name, as a kept role. This is the
+    /// read-time view of standing engines: `engines.X.lifecycle = "standing"` stays the
+    /// source, and the standing supervisor keeps running them.
+    pub fn card_roles(&self, l: &Layout, card: &str) -> Vec<CardRole> {
+        let mut out: Vec<CardRole> = match written_card(l, card) {
+            Some(LayoutCard::Spec(s)) => vec![CardRole {
+                role: self
+                    .models
+                    .get(&s.model)
+                    .map(|m| m.kind())
+                    .unwrap_or_default(),
+                spec: s.clone(),
+                vram_gib: None,
+                keep: false,
+                standing: false,
+                index: None,
+                start_last: false,
+            }],
+            Some(LayoutCard::Roles(r)) => r
+                .iter()
+                .enumerate()
+                .map(|(i, r)| CardRole {
+                    role: r.role,
+                    spec: CardSpec {
+                        engine: r.engine.clone(),
+                        profile: r.profile.clone().unwrap_or_else(|| {
+                            if r.keep {
+                                String::new()
+                            } else {
+                                self.default_profile(&r.engine, &r.model)
+                            }
+                        }),
+                        model: r.model.clone(),
+                        devices: r.devices.clone(),
+                    },
+                    vram_gib: r.vram_gib,
+                    keep: r.keep,
+                    standing: false,
+                    index: Some(i),
+                    start_last: r.start_last,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        out.extend(self.standing_roles(card, &out));
+        out
+    }
+
+    /// The standing engines on `card` not already among `listed`, as kept roles.
+    pub fn standing_roles(&self, card: &str, listed: &[CardRole]) -> Vec<CardRole> {
+        self.engines
+            .iter()
+            .filter(|(id, e)| {
+                e.is_standing()
+                    && e.port.get(card).is_some()
+                    && !listed.iter().any(|r| r.spec.engine == **id)
+            })
+            .map(|(id, e)| CardRole {
+                role: super::caps::caps(self, id)
+                    .kinds
+                    .first()
+                    .copied()
+                    .unwrap_or_default(),
+                spec: CardSpec {
+                    engine: id.clone(),
+                    ..CardSpec::default()
+                },
+                vram_gib: e.memory_gib,
+                keep: true,
+                standing: true,
+                index: None,
+                start_last: false,
+            })
+            .collect()
+    }
+
+    /// Cards of layout `l` with more than one role a switch would have to start or stop, and
+    /// those roles' kinds. Saving and checking such a layout works; switching to it waits for
+    /// role-by-role switching (LAYOUTS-V2.md 7, phase 2).
+    pub fn multi_role_cards(&self, l: &Layout) -> Vec<(String, Vec<ModelKind>)> {
+        l.cards
+            .keys()
+            .filter_map(|card| {
+                let Some(LayoutCard::Roles(r)) = written_card(l, card) else {
+                    return None;
+                };
+                let kinds: Vec<ModelKind> = r.iter().filter(|r| !r.keep).map(|r| r.role).collect();
+                (kinds.len() > 1).then(|| (card.clone(), kinds))
+            })
+            .collect()
+    }
+
+    /// Why a switch to `layout` is refused before anything is planned (`None`: it may be).
+    pub fn switch_refusal(&self, layout: &str) -> Option<String> {
+        let l = self.layouts.get(layout)?;
+        let multi = self.multi_role_cards(l);
+        if multi.is_empty() {
+            return None;
+        }
+        let what: Vec<String> = multi
+            .iter()
+            .map(|(c, k)| {
+                let k: Vec<&str> = k.iter().map(|k| k.as_str()).collect();
+                format!(
+                    "card {c} has {} switchable roles ({})",
+                    k.len(),
+                    k.join(", ")
+                )
+            })
+            .collect();
+        Some(format!(
+            "layout {layout}: {}; multi-role switching arrives in phase 2",
+            what.join("; ")
+        ))
+    }
 }

@@ -1532,6 +1532,33 @@ fn inline_layout_cards(text: &str, c: &ControlConfig) -> Result<String, String> 
                         }
                         toml_edit::Value::InlineTable(t)
                     }
+                    LayoutCard::Roles(roles) => {
+                        let mut a = toml_edit::Array::new();
+                        for r in roles {
+                            let mut t = toml_edit::InlineTable::new();
+                            t.insert("role", r.role.as_str().into());
+                            t.insert("engine", r.engine.as_str().into());
+                            if !r.model.is_empty() {
+                                t.insert("model", r.model.as_str().into());
+                            }
+                            if let Some(p) = &r.profile {
+                                t.insert("profile", p.as_str().into());
+                            }
+                            if !r.devices.is_empty() {
+                                let d: toml_edit::Array =
+                                    r.devices.iter().map(|d| d.as_str()).collect();
+                                t.insert("devices", toml_edit::Value::Array(d));
+                            }
+                            if let Some(g) = r.vram_gib {
+                                t.insert("vram_gib", g.into());
+                            }
+                            if r.keep {
+                                t.insert("keep", true.into());
+                            }
+                            a.push(toml_edit::Value::InlineTable(t));
+                        }
+                        toml_edit::Value::Array(a)
+                    }
                 };
                 it.insert(card, v);
             }

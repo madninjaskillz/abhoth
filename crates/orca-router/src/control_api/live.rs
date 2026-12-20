@@ -178,6 +178,26 @@ fn spec_text(c: &LayoutCard) -> String {
             s.devices.join("+")
         ),
         LayoutCard::Spec(s) => format!("{} / {} / {}", s.engine, s.profile, s.model),
+        LayoutCard::Roles(r) => r
+            .iter()
+            .map(|r| {
+                let mut t = format!("{}: {}", r.role.as_str(), r.engine);
+                if let Some(p) = &r.profile {
+                    t.push_str(&format!(" / {p}"));
+                }
+                if !r.model.is_empty() {
+                    t.push_str(&format!(" / {}", r.model));
+                }
+                if let Some(g) = r.vram_gib {
+                    t.push_str(&format!(" ({g} GiB)"));
+                }
+                if r.keep {
+                    t.push_str(" (kept)");
+                }
+                t
+            })
+            .collect::<Vec<_>>()
+            .join(" + "),
     }
 }
 

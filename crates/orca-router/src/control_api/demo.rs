@@ -967,6 +967,7 @@ impl ControlBackend for DemoControl {
             runnable: blockers.is_empty() && !moving.is_empty(),
             note: moving.is_empty().then(|| "already live".into()),
             cards,
+            roles: Vec::new(),
             steps,
             preconditions,
             restores,

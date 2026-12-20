@@ -274,6 +274,29 @@ export function cardValue(f: CardForm, original: Json | undefined): Obj {
 /** What each layout runs on a card ("same" resolved to the card before it in the layout). */
 export interface CardRun { layout: string; title: string; engine: string; /** The engine's title, else its id. */ engineTitle: string; profile: string; model: string; lanes: number | null }
 
+/** The roles a layout card names (0.17.0): a one-role spec as a list of one, a list as written. */
+export function cardRoles(v: Json | undefined): Obj[] {
+  if (Array.isArray(v)) return v.map((r) => obj(r));
+  if (v && typeof v === "object") return [obj(v)];
+  return [];
+}
+
+/** The role a switch runs on the card (the first that is not kept), or null. */
+export function switchedRole(v: Json | undefined): Obj | null {
+  return cardRoles(v).find((r) => r.keep !== true) ?? null;
+}
+
+/** A layout card in one line: a word, `engine/profile model`, or its roles joined with " + ". */
+export function cardSummary(v: Json | undefined): string {
+  if (typeof v === "string") return v;
+  const one = (r: Obj) => `${str(r.engine)}${str(r.profile) ? `/${str(r.profile)}` : ""}${str(r.model) ? ` ${str(r.model)}` : ""}`;
+  if (!Array.isArray(v)) return one(obj(v));
+  return v.map((x) => {
+    const r = obj(x);
+    return `${str(r.role)}: ${one(r)}${typeof r.vram_gib === "number" ? ` (${r.vram_gib} GiB)` : ""}${r.keep === true ? " (kept)" : ""}`;
+  }).join(" + ");
+}
+
 export function cardRuns(data: Obj | null, card: string): CardRun[] {
   const layouts = obj(data?.layouts);
   const engines = obj(data?.engines);
@@ -282,8 +305,8 @@ export function cardRuns(data: Obj | null, card: string): CardRun[] {
     const cards = obj(obj(l).cards);
     let prev: Obj | null = null;
     for (const [cid, spec] of Object.entries(cards)) {
-      let s: Obj | null = typeof spec === "object" ? obj(spec) : spec === "same" ? prev : null;
-      if (typeof spec === "object") prev = obj(spec);
+      let s: Obj | null = typeof spec === "object" ? switchedRole(spec) : spec === "same" ? prev : null;
+      if (typeof spec === "object") prev = switchedRole(spec);
       if (cid !== card || !s) continue;
       const lanes = obj(obj(obj(engines[str(s.engine)]).profiles)[str(s.profile)]).lanes;
       out.push({ layout: lid, title: str(obj(l).title), engine: str(s.engine), engineTitle: str(obj(engines[str(s.engine)]).title).trim() || str(s.engine), profile: str(s.profile), model: str(s.model), lanes: typeof lanes === "number" ? lanes : null });
@@ -399,8 +422,19 @@ export function engineValue(f: EngineForm, original: Json | undefined): Obj {
 
 // ── layouts ──────────────────────────────────────────────────────────────────────────────────
 
-export type SlotKind = "unset" | "off" | "same" | "spec";
-export interface LayoutSlot { kind: SlotKind; engine: string; profile: string; model: string }
+/** `kept`: a card this form shows but does not edit ("held", or several roles: multi-role
+ * editing arrives with the layouts v2 editor); it is saved as it was. */
+export type SlotKind = "unset" | "off" | "same" | "spec" | "kept";
+export interface LayoutSlot {
+  kind: SlotKind;
+  engine: string;
+  profile: string;
+  model: string;
+  /** `kept`: the value as written. */
+  raw?: Json;
+  /** A one-role list (`[{ role, engine, … }]`): the role, whose other keys are saved back. */
+  role?: Obj;
+}
 export interface LayoutForm { id: string; title: string; description: string; mode: string; hidden: boolean; cards: Record<string, LayoutSlot> }
 
 export const AGENT_MODES = ["", "auto", "hands-on", "orchestrator", "peer"];
@@ -411,12 +445,16 @@ export function layoutForm(id: string, l: Json | undefined, cardIds: string[]): 
   const given = obj(o.cards);
   for (const c of [...cardIds, ...Object.keys(given).filter((k) => !cardIds.includes(k))]) {
     const v = given[c];
+    const roles = cardRoles(v);
     if (v === undefined) cards[c] = { kind: "unset", engine: "", profile: "", model: "" };
-    else if (typeof v === "string") cards[c] = { kind: v === "same" ? "same" : "off", engine: "", profile: "", model: "" };
-    else {
+    else if (typeof v === "string" && v !== "held") cards[c] = { kind: v === "same" ? "same" : "off", engine: "", profile: "", model: "" };
+    else if (Array.isArray(v) && roles.length === 1 && roles[0].keep !== true) {
+      const s = roles[0];
+      cards[c] = { kind: "spec", engine: str(s.engine), profile: str(s.profile), model: str(s.model), role: s };
+    } else if (typeof v === "object" && v !== null && !Array.isArray(v)) {
       const s = obj(v);
       cards[c] = { kind: "spec", engine: str(s.engine), profile: str(s.profile), model: str(s.model) };
-    }
+    } else cards[c] = { kind: "kept", engine: "", profile: "", model: "", raw: v };
   }
   return { id, title: str(o.title), description: str(o.description), mode: str(o.mode), hidden: o.hidden === true, cards };
 }
@@ -450,6 +488,8 @@ export function layoutValue(f: LayoutForm, original: Json | undefined): Obj {
   const cards: Obj = {};
   for (const [c, s] of Object.entries(f.cards)) {
     if (s.kind === "off" || s.kind === "same") cards[c] = s.kind;
+    else if (s.kind === "kept" && s.raw !== undefined) cards[c] = s.raw;
+    else if (s.kind === "spec" && s.role) cards[c] = [{ ...s.role, engine: s.engine, profile: s.profile, model: s.model.trim() }];
     else if (s.kind === "spec") cards[c] = { engine: s.engine, profile: s.profile, model: s.model.trim() };
   }
   o.cards = cards;
@@ -468,7 +508,7 @@ export function usedBy(data: Obj | null, section: "servers" | "cards" | "engines
   if (section === "cards" || section === "engines")
     for (const [l, v] of Object.entries(obj(data?.layouts))) {
       const cards = obj(obj(v).cards);
-      const hit = section === "cards" ? id in cards : Object.values(cards).some((s) => typeof s === "object" && str(obj(s).engine) === id);
+      const hit = section === "cards" ? id in cards : Object.values(cards).some((s) => cardRoles(s).some((r) => str(r.engine) === id));
       if (hit) out.push(`layout ${l}`);
     }
   return out;

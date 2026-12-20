@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  cardForm, cardRuns, cardValue, claudeForm, claudeValue, engineForm, engineValue, layoutForm, layoutValue, linesToMap, modelBadges, modelForm, modelValue,
+  cardForm, cardRuns, cardSummary, cardValue, claudeForm, claudeValue, engineForm, engineValue, layoutForm, layoutValue, linesToMap, modelBadges, modelForm, modelValue,
   sectionEdits, serverForm, serverValue, upstreamForm, upstreamValue, usedBy, validateCard, validateClaude, validateEngine, validateLayout, validateModel,
   validateServer, validateUpstream, withDeployment, type Obj,
 } from "../src/features/router/forms/formModel.ts";
@@ -97,6 +97,29 @@ test("layouts: off / same / runs, checked against engines, profiles and models",
     B: "same",
     C: "off",
   });
+});
+
+test("layouts with roles (0.17.0): a one-role list edits like a spec, several roles and held are kept as written", () => {
+  const roles = [
+    { role: "llm", engine: "ninfer", profile: "2lane", model: "small", vram_gib: 12 },
+    { role: "image", engine: "comfyui", model: "qimg", vram_gib: 14, start_last: true },
+  ];
+  const l = { cards: { A: [{ role: "llm", engine: "ninfer", profile: "4lane", model: "dense", vram_gib: 20 }], B: roles, C: "held" } };
+  const f = layoutForm("v2", l, ["A", "B", "C"]);
+  assert.equal(f.cards.A.kind, "spec");
+  assert.equal(f.cards.A.profile, "4lane");
+  assert.equal(f.cards.B.kind, "kept");
+  assert.equal(f.cards.C.kind, "kept");
+  assert.deepEqual(validateLayout(f, [], null, data), {});
+  const v = layoutValue({ ...f, cards: { ...f.cards, A: { ...f.cards.A, profile: "2lane" } } }, l).cards as Obj;
+  assert.deepEqual(v.A, [{ role: "llm", engine: "ninfer", profile: "2lane", model: "dense", vram_gib: 20 }], "the role's other keys are kept");
+  assert.deepEqual(v.B, roles);
+  assert.equal(v.C, "held");
+  const withRoles = { ...data, layouts: { v2: l } };
+  assert.deepEqual(cardRuns(withRoles, "B").map((r) => r.model), ["small"], "the role a switch runs");
+  assert.deepEqual(usedBy(withRoles, "engines", "comfyui"), ["layout v2"]);
+  assert.equal(cardSummary(roles), "llm: ninfer/2lane small (12 GiB) + image: comfyui qimg (14 GiB)");
+  assert.equal(cardSummary({ engine: "ninfer", profile: "4lane", model: "dense" }), "ninfer/4lane dense");
 });
 
 test("a rename is a removal and a set", () => {

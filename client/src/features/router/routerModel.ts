@@ -169,6 +169,19 @@ export interface StateView {
 }
 
 export interface PlanCard { card: string; before: string; after: string; action: string; reason: string }
+/** One role of one card in a plan (0.17.0): what happens to it; `order` is its place in the card's start order. */
+export interface PlanRole {
+  card: string;
+  role: string;
+  engine: string;
+  before: string;
+  after: string;
+  action: string;
+  keep?: boolean;
+  vramGib?: number;
+  reason?: string;
+  order?: number;
+}
 export interface PlanStep { n: number; title: string; detail: string; estimateSeconds: number }
 export interface Check { name: string; status: string; reason?: string }
 export interface Blocker { kind: string; id: string; reason: string; holder?: string; retrySeconds: number }
@@ -178,6 +191,8 @@ export interface Plan {
   from: string | null;
   to: string;
   cards: PlanCard[];
+  /** Per role (routers from 0.17.0; absent before). */
+  roles?: PlanRole[];
   steps: PlanStep[];
   preconditions: Check[];
   blockers: Blocker[];

@@ -22,7 +22,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::schema::{ColdPolicy, ControlConfig, LayoutCard, ModelKind, PerCard, RouteOnDemand};
+use super::schema::{ColdPolicy, ControlConfig, ModelKind, PerCard, RouteOnDemand};
 
 /// The inventory version a migrated file carries (`[inventory] version`).
 pub const INVENTORY_VERSION: u32 = 1;
@@ -101,25 +101,13 @@ fn has_port(c: &ControlConfig, engine: &str, card: &str) -> bool {
 
 /// The engine profile a saved (visible) layout uses for `model` with `engine` on `card`.
 fn preset_profile(c: &ControlConfig, card: &str, engine: &str, model: &str) -> Option<String> {
-    for l in c.layouts.values().filter(|l| !l.hidden) {
-        let mut prev: Option<&super::schema::CardSpec> = None;
-        for (cid, lc) in &l.cards {
-            let spec = match lc {
-                LayoutCard::Spec(s) => Some(s),
-                LayoutCard::Word(w) if w == "same" => prev,
-                LayoutCard::Word(_) => None,
-            };
-            if cid == card
-                && let Some(s) = spec
-                && s.engine == engine
-                && s.model == model
-            {
-                return Some(s.profile.clone());
-            }
-            prev = spec;
-        }
-    }
-    None
+    c.layouts
+        .values()
+        .filter(|l| !l.hidden)
+        .flat_map(|l| c.card_roles(l, card))
+        .find(|r| !r.keep && r.spec.engine == engine && r.spec.model == model)
+        .map(|r| r.spec.profile)
+        .filter(|p| !p.is_empty())
 }
 
 /// Profiles to try, in order: the pin's, a preset's, the artifact's default, the artifact's

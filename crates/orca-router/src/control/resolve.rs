@@ -436,6 +436,41 @@ fn is_option_key(k: &str) -> bool {
 
 /// Everything about one (card, spec): the variables and the rendered pieces.
 pub fn resolve(c: &ControlConfig, card_id: &str, spec: &CardSpec) -> Result<Resolved, String> {
+    resolve_capped(c, card_id, spec, None)
+}
+
+/// The per-role VRAM variables (LAYOUTS-V2-VRAM-SURVEY.md 4.1), for an instance capped at
+/// `cap_gib` on `card` (a share of it on each card when it spans several): `{vram_cap_mib}`,
+/// `{vram_cap_gib}`, `{vram_fraction}` (the cap over the card's size, for a PyTorch memory
+/// fraction), `{vram_leave_mib}` (what the engine must leave free: card - reserve - cap) and
+/// `{card_vram_mib}`. 0.17.0 defines them; nothing in the shipped templates uses them yet.
+pub fn vram_vars(v: &mut Vars, card: &Card, cap_gib: f64) {
+    let w = |s: String| TplValue::Word(s);
+    let size = card.memory_gib().unwrap_or(0.0);
+    let mib = |g: f64| ((g.max(0.0)) * 1024.0).round() as u64;
+    v.insert("vram_cap_mib".into(), w(mib(cap_gib).to_string()));
+    v.insert("vram_cap_gib".into(), w(format!("{:.1}", cap_gib.max(0.0))));
+    let frac = if size > 0.0 {
+        (cap_gib / size).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    v.insert("vram_fraction".into(), w(format!("{frac:.3}")));
+    v.insert(
+        "vram_leave_mib".into(),
+        w(mib(size - card.reserve_gib - cap_gib).to_string()),
+    );
+    v.insert("card_vram_mib".into(), w(mib(size).to_string()));
+}
+
+/// As [`resolve`], the instance capped at `cap_gib` (a role's `vram_gib`); `None`: its model
+/// and profile's VRAM.
+pub fn resolve_capped(
+    c: &ControlConfig,
+    card_id: &str,
+    spec: &CardSpec,
+    cap_gib: Option<f64>,
+) -> Result<Resolved, String> {
     let (e, prof, _model, art) = parts(c, spec)?;
     let card = c
         .cards
@@ -461,6 +496,12 @@ pub fn resolve(c: &ControlConfig, card_id: &str, spec: &CardSpec) -> Result<Reso
     );
     v.insert("served_id".into(), w(&served_id));
     v.insert("mems".into(), w(prof.mems.as_deref().unwrap_or("")));
+    let share = spec.devices.len().max(1) as f64;
+    vram_vars(
+        &mut v,
+        card,
+        cap_gib.unwrap_or(art.vram_gib + prof.vram_gib) / share,
+    );
     // One instance over several cards: every card's GPU and CPUs (its own first).
     if !spec.devices.is_empty() {
         let mut uuids = Vec::new();
@@ -727,7 +768,17 @@ fn key_words(e: &Engine, build: Option<&str>) -> (Vec<String>, Vec<String>) {
 
 /// The start commands of `spec` on `card` (validation renders these for every layout card).
 pub fn start_commands(c: &ControlConfig, card: &str, spec: &CardSpec) -> Result<Vec<Cmd>, String> {
-    let r = resolve(c, card, spec)?;
+    start_commands_capped(c, card, spec, None)
+}
+
+/// As [`start_commands`], for a role capped at `cap_gib` (see [`resolve_capped`]).
+pub fn start_commands_capped(
+    c: &ControlConfig,
+    card: &str,
+    spec: &CardSpec,
+    cap_gib: Option<f64>,
+) -> Result<Vec<Cmd>, String> {
+    let r = resolve_capped(c, card, spec, cap_gib)?;
     let e = &c.engines[&spec.engine];
     drivers::for_engine(e).start(&r).map_err(|x| x.to_string())
 }
@@ -738,12 +789,9 @@ pub fn start_commands(c: &ControlConfig, card: &str, spec: &CardSpec) -> Result<
 pub fn known_specs(c: &ControlConfig, card: &str) -> Vec<CardSpec> {
     let mut out: Vec<CardSpec> = Vec::new();
     for l in c.layouts.values() {
-        for (cid, s) in resolve_cards(l) {
-            if cid == card
-                && let Some(s) = s
-                && !out.contains(&s)
-            {
-                out.push(s);
+        for r in c.card_roles(l, card) {
+            if !r.keep && !out.contains(&r.spec) {
+                out.push(r.spec);
             }
         }
     }

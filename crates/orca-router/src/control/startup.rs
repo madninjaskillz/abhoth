@@ -30,7 +30,9 @@ use super::schema::{self, ColdPolicy, ControlConfig, ControlMode};
 use super::store::{ActiveLayout, Store};
 use crate::access::Access;
 use crate::config::{Deployment, OnDemandModel, Relay, RouterConfig};
-use crate::control_api::model::{Blocker, Check, Job, LeasesView, Plan, PlanCard, PlanStep};
+use crate::control_api::model::{
+    Blocker, Check, Job, LeasesView, Plan, PlanCard, PlanRole, PlanStep,
+};
 use crate::control_api::{ApiError, ApiResult, ControlPlane, live};
 use crate::guards::{Action, Caller};
 use crate::state::AppState;
@@ -735,6 +737,158 @@ fn show(s: Option<&CardSpec>) -> String {
     }
 }
 
+fn show_role(r: &schema::CardRole) -> String {
+    match (r.spec.profile.is_empty(), r.spec.model.is_empty()) {
+        (_, true) => r.spec.engine.clone(),
+        (true, false) => format!("{}/{}", r.spec.engine, r.spec.model),
+        (false, false) => format!("{}/{}/{}", r.spec.engine, r.spec.profile, r.spec.model),
+    }
+}
+
+/// Where a role starts on its card: 0 an engine that starts first (`start_first`), 1 a
+/// capped role, 2 one that can't be capped or is marked `start_last`; with its size (the
+/// cap, else model + profile) to start the larger first.
+fn start_rank(c: &ControlConfig, r: &schema::CardRole) -> (u8, f64) {
+    let e = c.engines.get(&r.spec.engine);
+    let size = r.vram_gib.unwrap_or_else(|| {
+        let art = c
+            .models
+            .get(&r.spec.model)
+            .and_then(|m| super::caps::artifact_for(c, m, &r.spec.engine))
+            .map(|a| a.vram_gib)
+            .unwrap_or(0.0);
+        let prof = e
+            .and_then(|e| e.profiles.get(&r.spec.profile))
+            .map(|p| p.vram_gib)
+            .unwrap_or(0.0);
+        art + prof
+    });
+    let rank = match e {
+        _ if r.start_last => 2,
+        Some(e) if e.start_first => 0,
+        Some(e) if e.capped_by(r.vram_gib) => 1,
+        _ => 2,
+    };
+    (rank, size)
+}
+
+/// The plan role by role (LAYOUTS-V2.md 3.1): kept roles and standing engines stay; the
+/// running instance on a card is kept, restarted (same engine and role, other settings, or the
+/// card restarts), or stopped; a role it does not cover is started. The orchestrator still
+/// switches card by card (`restart` is its card list), so this is a view of the same plan.
+pub fn plan_roles(
+    c: &ControlConfig,
+    layout: &str,
+    before: &Spec,
+    target: &Spec,
+    restart: &[String],
+    drift: &[Drift],
+) -> Vec<PlanRole> {
+    let Some(l) = c.layouts.get(layout) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (card, t) in target {
+        let roles = c.card_roles(l, card);
+        let restarts = restart.contains(card);
+        let reason = drift
+            .iter()
+            .find(|d| &d.card == card)
+            .map(|d| format!("definition changed: {}", d.reason))
+            .unwrap_or_default();
+        let mut running = before
+            .get(card)
+            .filter(|b| !b.is_off())
+            .map(|b| b.to_schema());
+        let row = |r: &schema::CardRole, before: String, after: String, action: &str| PlanRole {
+            card: card.clone(),
+            role: r.role.as_str().into(),
+            engine: r.spec.engine.clone(),
+            before,
+            after,
+            action: action.into(),
+            keep: r.keep,
+            vram_gib: r.vram_gib,
+            reason: String::new(),
+            order: None,
+        };
+        let mut starting: Vec<(PlanRole, (u8, f64))> = Vec::new();
+        for r in &roles {
+            if r.keep {
+                let mut p = row(r, show_role(r), show_role(r), "keep");
+                p.reason = if r.standing {
+                    "standing engine: kept up by the standing supervisor".into()
+                } else {
+                    "kept role: a switch leaves it alone".into()
+                };
+                out.push(p);
+                continue;
+            }
+            // an offline card (or an instance over one) runs none of its switchable roles
+            if t.is_off() {
+                continue;
+            }
+            let mut p = match running.take() {
+                Some(b) if b == r.spec => {
+                    let a = if restarts { "restart" } else { "keep" };
+                    row(r, show_role(r), show_role(r), a)
+                }
+                Some(b) if b.engine == r.spec.engine => {
+                    let was = schema::CardRole {
+                        spec: b,
+                        ..r.clone()
+                    };
+                    row(r, show_role(&was), show_role(r), "restart")
+                }
+                other => {
+                    running = other;
+                    row(r, "off".into(), show_role(r), "start")
+                }
+            };
+            if p.action == "restart" {
+                p.reason = reason.clone();
+            }
+            if !r.spec.devices.is_empty() {
+                let span = format!("spans {}: one unit", r.spec.devices.join("+"));
+                p.reason = if p.reason.is_empty() {
+                    span
+                } else {
+                    format!("{}; {span}", p.reason)
+                };
+            }
+            starting.push((p, start_rank(c, r)));
+        }
+        // Start order on the card (LAYOUTS-V2-VRAM-SURVEY.md 4.3): engines that must see the
+        // room they planned for first, then capped roles largest first, then the one that
+        // can't be capped.
+        let mut order: Vec<usize> = (0..starting.len())
+            .filter(|i| starting[*i].0.action != "keep")
+            .collect();
+        order.sort_by(|a, b| {
+            let (ra, rb) = (&starting[*a].1, &starting[*b].1);
+            ra.0.cmp(&rb.0).then(rb.1.total_cmp(&ra.1))
+        });
+        for (n, i) in order.into_iter().enumerate() {
+            starting[i].0.order = Some(n as u32 + 1);
+        }
+        out.extend(starting.into_iter().map(|(p, _)| p));
+        if let Some(b) = running {
+            let kind = c.models.get(&b.model).map(|m| m.kind()).unwrap_or_default();
+            let was = schema::CardRole {
+                role: kind,
+                spec: b,
+                vram_gib: None,
+                keep: false,
+                standing: false,
+                index: None,
+                start_last: false,
+            };
+            out.push(row(&was, show_role(&was), "off".into(), "stop"));
+        }
+    }
+    out
+}
+
 #[async_trait::async_trait]
 impl live::Actions for OrchActions {
     fn leases(&self) -> LeasesView {
@@ -873,6 +1027,15 @@ impl live::Actions for OrchActions {
                 retry_seconds: b.retry_seconds,
             })
             .collect();
+        if let Some(why) = self.c().switch_refusal(layout) {
+            blockers.push(Blocker {
+                kind: "layout".into(),
+                id: layout.into(),
+                reason: why,
+                holder: None,
+                retry_seconds: 0,
+            });
+        }
         for (k, why) in self.orch.plane.held_on(&restart) {
             blockers.push(Blocker {
                 kind: "lease".into(),
@@ -969,11 +1132,13 @@ impl live::Actions for OrchActions {
             })
             .collect();
         let runnable = blockers.is_empty() && pre.is_ok();
+        let roles = plan_roles(&self.c(), layout, &now.spec, &target, &restart, &drift);
         Ok(Plan {
             server: server.into(),
             from: now.layout.clone(),
             to: layout.into(),
             cards,
+            roles,
             steps,
             preconditions,
             blockers,
@@ -988,6 +1153,9 @@ impl live::Actions for OrchActions {
 
     async fn switch(&self, server: &str, layout: &str, who: &str) -> ApiResult<Job> {
         let target = self.target(server, layout)?;
+        if let Some(why) = self.c().switch_refusal(layout) {
+            return Err(ApiError::new(409, why));
+        }
         if self.orch.busy() {
             return Err(ApiError::new(409, "a switch is already running"));
         }
@@ -1083,6 +1251,9 @@ impl live::Actions for OrchActions {
         };
         if self.orch.busy() {
             return Err(ApiError::new(409, "a switch is already running"));
+        }
+        if let Some(why) = self.c().switch_refusal(&layout) {
+            return Err(ApiError::new(409, why));
         }
         // What the active layout becomes with this card's new state.
         let mut off = self.store.offline_cards().unwrap_or_default();
@@ -1269,6 +1440,11 @@ fn spawn_return(
             ) else {
                 continue;
             };
+            if let Some(why) = c.switch_refusal(&home) {
+                tracing::warn!("on-demand return: {why}");
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                continue;
+            }
             let offline = store.offline_cards().unwrap_or_default();
             let Some(target) = wiring::target_spec(&c, &server, &home, &offline) else {
                 tracing::warn!("on-demand return: no layout {home}");
@@ -1325,6 +1501,9 @@ impl super::reconcile::Ensure for OrchEnsure {
                 "skipped: the active layout is {} now (switched meanwhile)",
                 now.layout
             ));
+        }
+        if let Some(why) = self.cell.get().switch_refusal(layout) {
+            return Err(format!("skipped: {why}"));
         }
         let offline = self.store.offline_cards().unwrap_or_default();
         let target = wiring::target_spec(&self.cell.get(), server, layout, &offline)
