@@ -58,6 +58,12 @@ export interface LiveAgent {
   /** Why a helper runs on its model: spawn (set for it), role, schedule, lead, parent, default. */
   modelSource?: string | null;
   isLead: boolean;
+  /** A background agent's question while it waits for an answer (BACKGROUND-AGENTS.md). */
+  question?: string | null;
+  /** Whom it waits on for that answer: "Lead", or the agent that started it ("Agent A"). */
+  waitingOn?: string | null;
+  /** Started with start_agent: runs on while its caller talks to the user. */
+  background?: boolean;
 }
 
 export interface LiveSlotLease {
@@ -81,7 +87,8 @@ export interface LivePermission {
 
 export interface LiveTranscriptItem {
   /** "notice": where a resumed conversation ends (isError: it could not be resumed). */
-  kind: "user" | "assistant" | "tool" | "system" | "notice";
+  /** "wake": a turn the Lead took by itself (text: "Lead (woken by Agent B's question)"). */
+  kind: "user" | "assistant" | "tool" | "system" | "notice" | "wake";
   text?: string | null;
   toolId?: string | null;
   toolName?: string | null;
@@ -414,6 +421,9 @@ function fromHistory(h: LiveTranscriptItem): ChatItem | null {
   switch (h.kind) {
     case "user":
       return { kind: "user", key: nextKey++, text: h.text ?? "", source: "" };
+    case "wake":
+      // A turn the Lead took by itself ("Lead (woken by Agent B's question)").
+      return { kind: "user", key: nextKey++, text: h.text ?? "", source: "wake" };
     case "assistant":
       return { kind: "assistant", key: nextKey++, text: h.text ?? "", streaming: false };
     case "system":

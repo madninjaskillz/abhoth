@@ -174,7 +174,10 @@ impl Command for AgentsCommand {
             "msg" | "message" | "send" if args.len() >= 3 => {
                 let text = args[2..].join(" ");
                 let id = escape(&args[1]);
-                ctx.console.markup_line(&match o.send_message(&args[1], &text) {
+                ctx.console.markup_line(&match o.user_message_to_agent(&args[1], &text) {
+                    AgentMessageResult::Answered => {
+                        format!("[green]Agent {id} was waiting on its question; your message answered it.[/]")
+                    }
                     AgentMessageResult::Queued => {
                         format!("[green]Queued for agent {id} \u{2014} delivered at its next turn.[/]")
                     }

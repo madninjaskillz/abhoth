@@ -133,7 +133,23 @@ fn tools_come_in_csharp_registration_order() {
         .iter()
         .map(|t| t.name().to_string())
         .collect();
-    assert_eq!(names, ["report_progress", "spawn_agents", "spawn_agent"]);
+    // then the background-agent tools (BACKGROUND-AGENTS.md), which C# never had
+    assert_eq!(
+        names,
+        [
+            "report_progress",
+            "spawn_agents",
+            "spawn_agent",
+            "start_agent",
+            "message_agent",
+            "answer_agent",
+            "check_agents",
+            "wait_for_agents",
+            "stop_agent",
+            "tell_lead",
+            "ask_lead"
+        ]
+    );
 }
 
 #[test]

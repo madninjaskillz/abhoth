@@ -41,6 +41,9 @@ use crate::client::{
 use crate::config::OrcaConfig;
 use crate::config::dotnet_json::NEWLINE;
 
+#[path = "background.rs"]
+pub mod background;
+
 /// Results longer than this are cut before they reach the parent's context.
 pub const MAX_RESULT_CHARS: usize = 16_000;
 const MAX_RETAINED_AGENTS: usize = 32;
@@ -183,6 +186,8 @@ pub enum AgentMessageResult {
     Queued,
     Resumed,
     NotAccepting,
+    /// The agent was waiting on its question (ask_lead): the message answered it.
+    Answered,
 }
 
 /// Builds the sub-agent system prompt (type, the tools it will see, task); None = the type's own.
@@ -266,6 +271,10 @@ pub struct AgentOrchestrator {
     pub resume_compaction_idle: Mutex<Duration>,
     /// How long the report after a timeout may take.
     pub timeout_report_grace: Mutex<Duration>,
+    /// Background agents: inboxes, open questions, the Lead's wake hook (background.rs).
+    bg: Mutex<background::BgState>,
+    /// Bumped whenever an inbox or a background agent's state changes (waiters re-check).
+    bg_changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl AgentOrchestrator {
@@ -302,6 +311,8 @@ impl AgentOrchestrator {
             model_alias_hook: RwLock::new(None),
             resume_compaction_idle: Mutex::new(Duration::from_secs(120)),
             timeout_report_grace: Mutex::new(Duration::from_secs(180)),
+            bg: Mutex::new(background::BgState::default()),
+            bg_changed: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -691,8 +702,12 @@ impl AgentOrchestrator {
             self.raise(AgentEvent::ProgressReported {
                 agent_id: agent.id.clone(),
                 fraction,
-                note,
+                note: note.clone(),
             });
+            // A background agent's caller hears of it too (at its next step; it never wakes it).
+            if agent.is_background() {
+                self.post_progress(&agent, percent, note.as_deref());
+            }
             return format!("Progress recorded for {}: {percent}%.", agent.tag());
         }
         {
@@ -727,8 +742,8 @@ impl AgentOrchestrator {
     /// Take over from the orchestrator of the session this one replaces (a profile or mode
     /// change makes the session, and its orchestrator, again): agent numbers, letters and the
     /// agent.maxAgents count carry on, so the new agents' tabs never reuse an earlier letter.
-    pub fn continue_from(&self, earlier: &AgentOrchestrator) {
-        if std::ptr::eq(self, earlier) {
+    pub fn continue_from(self: &Arc<Self>, earlier: &Arc<AgentOrchestrator>) {
+        if Arc::ptr_eq(self, earlier) {
             return;
         }
         let e = earlier.create.lock().unwrap_or_else(|e| e.into_inner());
@@ -738,6 +753,10 @@ impl AgentOrchestrator {
         if c.letters_used.len() < e.letters_used.len() {
             c.letters_used = e.letters_used.clone();
         }
+        drop(c);
+        drop(e);
+        // Background agents of the earlier session report here from now on.
+        self.adopt_background(earlier);
     }
 
     // ── caps ─────────────────────────────────────────────────────────────────
@@ -966,7 +985,10 @@ impl AgentOrchestrator {
         self.get_all_agents()
             .into_iter()
             .filter(|c| {
-                c.is_active() && c.origin != AgentOrigin::User && !c.state().resumed_by_user
+                c.is_active()
+                    && c.origin != AgentOrigin::User
+                    && !c.state().resumed_by_user
+                    && !background::in_background_tree(c)
             })
             .filter(|c| c.cancel())
             .count()
@@ -1184,6 +1206,7 @@ impl AgentOrchestrator {
         }));
         {
             let mut s = ctx.state();
+            s.caller = Self::current_agent().as_ref().map(Arc::downgrade);
             s.provider = scheduled_provider;
             s.model_tag = model_tag;
             s.model_choice = model_choice;
@@ -1524,6 +1547,8 @@ impl AgentOrchestrator {
             s.status = AgentStatus::Running;
             s.completed_at = None;
             s.time_limit_seconds = None;
+            s.wait_credit = Duration::ZERO;
+            s.stopped_by_caller = false;
         }
         // Dropped before it finishes (the Lead's turn stopped while this agent ran inside one of
         // its tool calls, or its task aborted): end it as cancelled rather than leave it running.
@@ -1690,7 +1715,7 @@ impl AgentOrchestrator {
                 Err(e) => RunEnd::Failed(e),
             },
             _ = agent_ct.cancelled() => RunEnd::Cancelled(ct.is_cancelled()),
-            _ = tokio::time::sleep(Duration::from_secs(timeout_seconds.max(0) as u64)) => RunEnd::TimedOut(timeout_seconds),
+            _ = background::time_limit(context, Duration::from_secs(timeout_seconds.max(0) as u64)) => RunEnd::TimedOut(timeout_seconds),
         };
         guard.disarm();
         self.finish_run(context, type_def, end, &client, &agent_ct)
@@ -1817,10 +1842,13 @@ impl AgentOrchestrator {
                     state_word(context),
                     truncate3(&reply, 3000)
                 );
-                self.user_agent_notes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(note.clone());
+                // A background agent's caller hears of it through its inbox instead.
+                if !context.is_background() {
+                    self.user_agent_notes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(note.clone());
+                }
                 lead_note = Some(note);
             }
         }
@@ -1847,6 +1875,11 @@ impl AgentOrchestrator {
             &line,
             status == AgentStatus::Failed,
         );
+        // A background agent's report is in its caller's inbox before anyone waiting on it
+        // hears it finished.
+        if context.is_background() {
+            self.on_background_finished(context, lead_note.as_deref());
+        }
         context.notify_finished();
         self.raise(AgentEvent::Completed {
             agent_id: context.id.clone(),
@@ -1961,6 +1994,9 @@ impl AgentOrchestrator {
         if next_depth >= self.config().agent.max_spawn_depth {
             filtered.retain(|t| !activity::is_agent_tool(&t.name));
         }
+        // Background tools: the starting side only where the Lead has them, tell_lead and
+        // ask_lead only for an agent that runs in the background.
+        background::filter_tools(&mut filtered, context, &self.config(), next_depth);
         let native = self.config().lm_studio.native_tool_calling;
         // Every request (the final summary included) sends the same tools.
         let request_tools: Vec<ToolDefinition> = if native { filtered.clone() } else { Vec::new() };
@@ -2075,6 +2111,7 @@ impl AgentOrchestrator {
         let peer_guard_on =
             self.config().agent.peer_mode && self.config().agent.peer_repetition_guard;
 
+        let mut idle_wakes = 0;
         let mut iteration: i32 = 0;
         while iteration < budget.max() {
             {
@@ -2095,6 +2132,7 @@ impl AgentOrchestrator {
                 max_iterations: budget.max(),
             });
             self.deliver_queued_messages(context);
+            self.deliver_inbox(context);
             if budget_notice.is_none()
                 && step > 1
                 && let Some(warning) = budget.warning_before(step)
@@ -2306,6 +2344,12 @@ impl AgentOrchestrator {
                     iteration += 1;
                     continue;
                 }
+                // A sub-lead with background agents still running (or news from them not
+                // read yet) waits for them before it reports: idle, at its own level.
+                if iteration < budget.max() - 1 && self.idle_wait(context, &mut idle_wakes).await {
+                    iteration += 1;
+                    continue;
+                }
                 let final_text = activity::strip_progress_markers(Some(&response_text));
                 context.state().result = Some(if final_text.is_empty() {
                     activity::strip_progress_markers(Some(&narration))
@@ -2487,17 +2531,28 @@ impl AgentOrchestrator {
             prompt.push_str("\n\n");
             prompt.push_str(SWARM_WORKER_HINT);
         }
+        if let Some(hint) = background::prompt_hint(context, tools) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&hint);
+        }
         prompt
     }
 
     /// Hand queued user messages to the agent as user turns.
     fn deliver_queued_messages(&self, context: &AgentContext) {
-        while let Some(message) = context.try_dequeue_message() {
+        while let Some((from, message)) = context.try_dequeue_message() {
+            let who = if from == "user" {
+                "the user"
+            } else {
+                from.as_str()
+            };
             context
                 .state()
                 .conversation
-                .add_user_message(format!("[Message from the user while you work]\n{message}"));
-            context.transcript.add_message(&message, "user");
+                .add_user_message(format!("[Message from {who} while you work]\n{message}"));
+            context
+                .transcript
+                .add_message(&message, if from == "user" { "user" } else { "lead" });
             self.raise(AgentEvent::MessageDelivered {
                 agent_id: context.id.clone(),
                 message,
@@ -2679,8 +2734,9 @@ impl AgentOrchestrator {
             )
         } else if let Some(executor) = self.executor() {
             let exec = executor.execute(tool_name, args);
-            if activity::is_agent_tool(tool_name) {
-                // Spawn tools manage their own (per-agent) time budget.
+            if activity::is_agent_tool(tool_name) || background::waits_by_itself(tool_name) {
+                // Spawn tools manage their own (per-agent) time budget; ask_lead and
+                // wait_for_agents their own timeout.
                 let r = exec.await;
                 self.keep_tool_images(&call.id, &r);
                 (r.content, r.is_error)

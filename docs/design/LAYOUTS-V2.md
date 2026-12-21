@@ -255,6 +255,10 @@ add §4–5.
   returns the full detail (router mode only).
 - **Cards.** `[models.X.card]` (summary, strengths, weaknesses, prompt_tips, sizes, edits,
   licence). Drafts for the current models: `docs/design/model-cards-draft.toml`, to review.
+- **Background agents (0.17.12).** The Lead starts members with `start_agent` and goes on
+  talking to the user; members ask (`ask_lead`), tell (`tell_lead`) and report through the Lead's
+  inbox, the idle Lead is woken to answer, and questions bubble up through sub-leads. See
+  BACKGROUND-AGENTS.md.
 - **Settings › Team** lists the team, edits members (saved as `<config>/agents/<name>.md`), makes
   new ones, and resets an edited starter member.
 

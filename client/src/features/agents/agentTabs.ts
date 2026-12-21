@@ -53,6 +53,17 @@ export interface AgentTab {
   pct: number | null;
   /** The model it runs on (what served it, else what it asks for); null when not known. */
   model: string | null;
+  /** "? waiting for Lead" while it waits on an answer to its question; null otherwise. */
+  waiting: string | null;
+}
+
+/**
+ * What a background agent waiting on an answer shows in its tab and bar ("? waiting for Lead",
+ * "? waiting for Agent A"); null when it has no open question (BACKGROUND-AGENTS.md).
+ */
+export function waitingLabel(a: Pick<LiveAgent, "question" | "waitingOn">): string | null {
+  if (!a.question) return null;
+  return `? waiting for ${a.waitingOn?.trim() || "Lead"}`;
 }
 
 /** Placeholders that name no model. */
@@ -103,7 +114,8 @@ export function buildTabs(agents: LiveAgent[], busy: boolean, leadModel?: string
     const state = a.isLead ? (busy ? "running" : "idle") : tabState(a.status);
     const pct = state === "running" && a.progress != null ? Math.round(Math.max(0, Math.min(1, a.progress)) * 100) : null;
     const model = noModel(a.servedModel) ?? noModel(a.model) ?? noModel(a.requestedModel) ?? (a.isLead ? noModel(leadModel) : null);
-    return { id: a.id, letter: a.letter || "·", label: a.isLead ? "Lead" : a.label || `Agent ${a.letter}`, isLead: a.isLead, state, pct, model };
+    const waiting = a.isLead ? null : waitingLabel(a);
+    return { id: a.id, letter: a.letter || "·", label: a.isLead ? "Lead" : a.label || `Agent ${a.letter}`, isLead: a.isLead, state, pct, model, waiting };
   });
 }
 
@@ -232,6 +244,8 @@ export interface AgentTranscriptWire {
   canMessage: boolean;
   canCancel: boolean;
   result?: string | null;
+  /** Its open question while it waits on an answer (the tab's input box answers it). */
+  question?: string | null;
 }
 
 export interface AgentTranscriptState {

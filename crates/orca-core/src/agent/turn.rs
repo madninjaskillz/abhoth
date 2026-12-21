@@ -219,6 +219,8 @@ impl AgentSession {
             self.inject_task_reminder(&mut s, iteration, compacted);
             self.inject_budget_advisory(&mut s, iteration);
             let closed = self.close_dangling_tool_calls();
+            // News from background agents (BACKGROUND-AGENTS.md) at each step boundary.
+            self.inject_agent_inbox(iteration);
             if closed > 0 {
                 tracing::warn!(
                     target: log_lines::LOOP,
@@ -727,6 +729,34 @@ impl AgentSession {
             return;
         }
         self.messages.push(ChatMessage::user(note));
+    }
+
+    /// The Lead's agent inbox (background agents' questions, notes and reports, and notes about
+    /// agents the user messaged) at a step boundary: before the user's message on the first
+    /// step, as a message of its own after a step's tool results. Nothing when it is empty.
+    pub fn inject_agent_inbox(&mut self, iteration: i32) {
+        use crate::orchestration::background::{USER_MESSAGE_MARK, WAKE_PREFIX};
+        let Some(block) = self
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.take_lead_inbox_block())
+        else {
+            return;
+        };
+        if iteration == 0
+            && let Some(last) = self.messages.last_mut()
+            && last.role == Role::User
+            && let Some(text) = last.content.as_deref()
+        {
+            let mark = if text.starts_with(WAKE_PREFIX) {
+                String::new()
+            } else {
+                format!("{USER_MESSAGE_MARK}\n")
+            };
+            last.content = Some(format!("{block}\n\n{mark}{text}"));
+            return;
+        }
+        self.messages.push(ChatMessage::user(block));
     }
 
     /// `CloseDanglingToolCalls`: the conversation must not end on an assistant message with

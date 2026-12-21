@@ -31,7 +31,14 @@ fn tool_exposure_default_diet_trims_to_core() {
 
     config.tools.extended_tools = true;
     let registry = orca_cli::build_registry(&config);
-    assert_eq!(registry.definitions().len(), registry.all().len());
+    // all but tell_lead and ask_lead, which only background agents get
+    assert_eq!(registry.definitions().len(), registry.all().len() - 2);
+    assert!(
+        registry
+            .definitions()
+            .iter()
+            .all(|d| !orca_core::orchestration::background::is_agent_side_tool(&d.name))
+    );
 }
 
 #[test]

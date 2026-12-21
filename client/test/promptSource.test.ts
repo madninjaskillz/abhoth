@@ -17,3 +17,8 @@ test("prompts from elsewhere in a shared session say where from", () => {
   assert.equal(promptSourceLabel("phone", true), "from the phone");
   assert.equal(promptSourceLabel("tui", false), "from the tui");
 });
+
+test("a turn the Lead took by itself says no message came from you", () => {
+  assert.match(promptSourceLabel("wake", false) ?? "", /woke it/);
+  assert.match(promptSourceLabel("wake", true) ?? "", /woke it/);
+});

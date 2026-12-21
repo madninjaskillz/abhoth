@@ -33,6 +33,7 @@ webpki-root-certs.workspace = true
 windows-version.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 indexmap.workspace = true
 tempfile.workspace = true

@@ -333,14 +333,22 @@ pub fn wire_agents(
     pi_agents::wire_pi_agent_tools(&mut session.registry, &manager, &config, slots);
     pi_agents::register_auto_lead_mode(&mut session.registry, &manager, &config, slots);
     // Sub-agents never choose a Lead mode.
-    orchestrator.set_tools(
+    // Plus tell_lead and ask_lead, never the Lead's own: the orchestrator offers them to
+    // background agents only (BACKGROUND-AGENTS.md).
+    let mut agent_tools: Vec<_> = session
+        .registry
+        .definitions()
+        .into_iter()
+        .filter(|d| d.name != orca_core::agent::policies::LEAD_MODE_TOOL_NAME)
+        .collect();
+    agent_tools.extend(
         session
             .registry
-            .definitions()
+            .all_definitions()
             .into_iter()
-            .filter(|d| d.name != orca_core::agent::policies::LEAD_MODE_TOOL_NAME)
-            .collect(),
+            .filter(|d| orca_core::orchestration::background::is_agent_side_tool(&d.name)),
     );
+    orchestrator.set_tools(agent_tools);
     orchestrator.set_use_streaming(true);
     // Sub-agents' context compaction uses the session's LLM summariser.
     orchestrator.set_compactor(Some(Arc::new(orca_core::agent::SessionCompactor::shared(

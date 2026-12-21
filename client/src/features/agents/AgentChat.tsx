@@ -7,7 +7,7 @@ import { QuestionPrompts } from "@/features/chat/QuestionPrompts";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/misc";
 import { agentColor, cn } from "@/lib/utils";
-import { statusLabel, tabState, transcriptItems } from "./agentTabs";
+import { statusLabel, tabState, transcriptItems, waitingLabel } from "./agentTabs";
 import { modelLabel, placeText } from "./modelLabel";
 import { agentTranscriptKey, useAgentTranscripts, useAgentUi } from "./agentStore";
 
@@ -137,14 +137,23 @@ function AgentComposer({ agent, active, canMessage }: { agent: LiveAgent; active
     }
   };
 
+  const asking = active ? agent.question : null;
   const placeholder = !canMessage
     ? `Agent ${agent.letter} finished without keeping its conversation, so it can't be continued; ask the Lead instead.`
-    : active
+    : asking
+      ? `Answer Agent ${agent.letter}'s question…  (Enter to send)`
+      : active
       ? `Message Agent ${agent.letter} — it reads this at its next step…`
       : `Continue Agent ${agent.letter} with a follow-up…  (Enter to send)`;
 
   return (
     <div className="border-t bg-panel/60 px-4 py-3 sm:px-6">
+      {asking && (
+        <div className="mb-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs" data-testid="agent-question">
+          <div className="font-medium text-warning">{waitingLabel(agent)}</div>
+          <div className="mt-0.5 whitespace-pre-wrap break-words">{asking}</div>
+        </div>
+      )}
       <div className="flex items-end gap-2 rounded-lg border bg-background px-2 py-1.5 focus-within:ring-1 focus-within:ring-ring">
         <Textarea
           ref={ref}
@@ -176,7 +185,11 @@ function AgentComposer({ agent, active, canMessage }: { agent: LiveAgent; active
         {note ? (
           <span className={note.ok ? "" : "text-destructive"}>{note.text}</span>
         ) : (
-          <span>Messages go to Agent {agent.letter} only; the Lead hears about them with the agent's result.</span>
+          <span>
+            {agent.background
+              ? `Messages and answers go to Agent ${agent.letter}; ${agent.waitingOn && agent.waitingOn !== "Lead" ? agent.waitingOn : "the Lead"} gets a note.`
+              : `Messages go to Agent ${agent.letter} only; the Lead hears about them with the agent's result.`}
+          </span>
         )}
       </div>
     </div>

@@ -10,7 +10,7 @@ import { Tip, menuRow } from "@/components/ui/misc";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { cancelAgent } from "@/lib/hub";
 import { MascotThinking } from "@/components/Mascot";
-import { buildTabs, canStop, isBusy, openTabs, selectedTab, statusLabel, watchTabs, type AgentTab } from "./agentTabs";
+import { buildTabs, canStop, isBusy, openTabs, selectedTab, statusLabel, waitingLabel, watchTabs, type AgentTab } from "./agentTabs";
 import { useAgentUi } from "./agentStore";
 import { sessionModel, tabModel, type TabModel } from "@/lib/modelNames";
 import { useModelTitles } from "@/features/chat/useRouterModels";
@@ -229,7 +229,7 @@ function TabButton({
         role="tab"
         aria-selected={active}
         onClick={onClick}
-        title={`${tab.isLead ? "Lead (main chat)" : tab.label}${model ? ` · ${model.full}` : ""} · ${tab.state}`}
+        title={`${tab.isLead ? "Lead (main chat)" : tab.label}${model ? ` · ${model.full}` : ""} · ${tab.waiting ?? tab.state}`}
         className={cn("flex items-center gap-1.5 py-1 pl-2", onClose ? "pr-1" : "pr-2")}
         data-testid="agent-tab"
         data-agent={tab.id}
@@ -363,6 +363,12 @@ function ClosedTabsMenu({ agents }: { agents: LiveAgent[] }) {
 }
 
 function TabStatus({ tab }: { tab: AgentTab }) {
+  if (tab.waiting)
+    return (
+      <span className="font-bold text-[10px] text-warning" aria-label={tab.waiting} data-testid="agent-tab-question">
+        ?
+      </span>
+    );
   switch (tab.state) {
     case "running":
       return tab.pct != null ? (
@@ -385,7 +391,8 @@ function Bar({ agent, live, localModel }: { agent: LiveAgent; live: LiveLayout |
   const color = agentColor(agent.letter);
   const running = agent.status === "running" || agent.status === "pending";
   const pct = Math.max(0, Math.min(1, agent.progress ?? (running ? 0 : agent.status === "idle" ? 0 : 1)));
-  const detail = agent.activity || agent.note;
+  const waiting = agent.isLead ? null : waitingLabel(agent);
+  const detail = waiting ? `${waiting}: ${agent.question}` : agent.activity || agent.note;
   const model = modelLabel(agent, live, localModel);
   return (
     <div className="flex items-center gap-2 text-xs min-w-0" data-testid="agent-bar">
@@ -403,9 +410,15 @@ function Bar({ agent, live, localModel }: { agent: LiveAgent; live: LiveLayout |
         />
       </div>
       {agent.isLead && running && <MascotThinking />}
-      <span className={cn("w-14 text-right tabular-nums", running ? "text-foreground" : "text-muted-foreground")}>
-        {running && agent.progress != null ? `${Math.round(pct * 100)}%` : statusLabel(agent.status)}
-      </span>
+      {waiting ? (
+        <span className="shrink-0 text-right text-warning" data-testid="agent-bar-question" title={agent.question ?? undefined}>
+          {waiting}
+        </span>
+      ) : (
+        <span className={cn("w-14 text-right tabular-nums", running ? "text-foreground" : "text-muted-foreground")}>
+          {running && agent.progress != null ? `${Math.round(pct * 100)}%` : statusLabel(agent.status)}
+        </span>
+      )}
       <Tip label={<span>slot {agent.slot ?? "—"} · {model.tip}{detail ? <><br />{detail}</> : null}</span>}>
         <span className="hidden sm:inline-flex items-center gap-1 text-muted-foreground max-w-[14rem] truncate">
           <Cpu className="size-3 shrink-0" />

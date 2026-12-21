@@ -118,6 +118,60 @@ impl AgentManager {
         tool_result_text(&context)
     }
 
+    /// start_agent: start one agent in the background and say so at once (`to`: a finished
+    /// agent takes `task` as a follow-up, in the background).
+    pub async fn run_start_tool(
+        &self,
+        task: &str,
+        agent_type: &str,
+        label: Option<&str>,
+        model: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<String, String> {
+        let depth = AgentOrchestrator::current_depth();
+        if let Some(to) = to.map(str::trim).filter(|t| !t.is_empty()) {
+            self.print_line(
+                &format!("    follow-up to {to} (background): {}", preview(task, 80)),
+                depth,
+            );
+            let c = self.orchestrator.follow_up_background(to, task)?;
+            return Ok(format!(
+                "{} ({}) resumed in the background with your follow-up. Its questions and report come to your agent inbox.",
+                c.tag(),
+                c.label()
+            ));
+        }
+        let model = self
+            .checked_model(model)
+            .await
+            .map_err(|e| format!("Agent not started: {e}"))?;
+        self.print_line(
+            &format!("    {agent_type} (background): {}", preview(task, 80)),
+            depth,
+        );
+        let c = self
+            .orchestrator
+            .start_background(task, agent_type, label, model);
+        if c.status() == AgentStatus::Failed {
+            return Err(format!(
+                "Agent not started: {}",
+                c.error().unwrap_or_default()
+            ));
+        }
+        let model = {
+            let s = c.state();
+            s.model_choice.model.clone().or_else(|| s.model_tag.clone())
+        };
+        Ok(format!(
+            "Started {} ({} \u{b7} {}{}) in the background; it works while you go on. Its progress, notes, questions and final report reach you in an [Agent inbox] block at your next step; when you have ended your turn, a question or its report wakes you. Address it as \"{}\" with message_agent, answer_agent, check_agents, wait_for_agents or stop_agent.",
+            c.tag(),
+            c.label(),
+            c.agent_type,
+            model.map(|m| format!(" \u{b7} {m}")).unwrap_or_default(),
+            c.letter()
+        ))
+    }
+
     /// A spawn's model checked against what the server offers (see
     /// [`AgentOrchestrator::validate_agent_model`]); None stays None (inherit).
     pub async fn checked_model(&self, model: Option<&str>) -> Result<Option<String>, String> {

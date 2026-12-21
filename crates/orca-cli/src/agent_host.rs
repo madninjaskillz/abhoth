@@ -72,6 +72,8 @@ pub struct WebAgentHost {
     in_turn: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Where [`Self::attach`] publishes (an adopted orchestrator is attached there too).
     attached: std::sync::Mutex<Option<Attached>>,
+    /// The Lead's wake hook (BACKGROUND-AGENTS.md), set on every orchestrator it follows.
+    lead_wake: std::sync::Mutex<Option<orca_core::orchestration::background::LeadWakeHook>>,
 }
 
 #[derive(Clone)]
@@ -93,6 +95,7 @@ impl WebAgentHost {
             config: std::sync::RwLock::new(config),
             in_turn,
             attached: std::sync::Mutex::new(None),
+            lead_wake: std::sync::Mutex::new(None),
         }
     }
 
@@ -144,9 +147,19 @@ impl WebAgentHost {
                 cur.1 = Some(manager);
                 return;
             }
+            // Numbering, letters, and the background agents' inboxes carry on.
             next.continue_from(&cur.0);
             std::mem::replace(&mut *cur, (next.clone(), Some(manager))).0
         };
+        let hook = self
+            .lead_wake
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            next.set_lead_wake(Some(hook));
+            next.set_background_interactive(true);
+        }
         self.earlier
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -336,6 +349,9 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             requested_model: model.clone(),
             served_model: None,
             model_source: None,
+            question: None,
+            waiting_on: None,
+            background: false,
         }];
         let all = self.all_agents();
         let mut finished: Vec<_> = all.iter().filter(|a| !a.is_active()).cloned().collect();
@@ -347,6 +363,11 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             .chain(finished.into_iter().take(6))
             .take(16);
         for a in shown {
+            let question = a.pending_question();
+            let waiting_on = question.as_ref().map(|_| match a.caller() {
+                Some(c) => c.tag(),
+                None => "Lead".to_string(),
+            });
             let (slot, configured, source) = {
                 let s = a.state();
                 (
@@ -380,6 +401,9 @@ impl orca_webui::live::AgentHost for WebAgentHost {
                 requested_model: configured,
                 served_model: None,
                 model_source: Some(source),
+                question,
+                waiting_on,
+                background: a.is_background(),
             });
         }
         list
@@ -407,6 +431,7 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             } else {
                 a.result().or_else(|| a.error())
             },
+            question: a.pending_question(),
         })
     }
 
@@ -434,7 +459,27 @@ impl orca_webui::live::AgentHost for WebAgentHost {
             );
         };
         let tag = a.tag();
-        match owner.send_message(&a.id, text.trim()) {
+        // An agent waiting on its question takes the message as the answer; a background
+        // agent's caller (the Lead) gets a note of what the user said either way.
+        let lead = match a.caller() {
+            Some(c) => c.tag(),
+            None => "the Lead".to_string(),
+        };
+        match owner.user_message_to_agent(&a.id, text.trim()) {
+            AgentMessageResult::Answered => LiveAgentMessageResult::new(
+                true,
+                "answered",
+                Some(&format!(
+                    "{tag} was waiting on its question: your message answered it. {lead} gets a note."
+                )),
+            ),
+            AgentMessageResult::Queued if a.is_background() => LiveAgentMessageResult::new(
+                true,
+                "queued",
+                Some(&format!(
+                    "{tag} gets it at its next step; {lead} gets a note."
+                )),
+            ),
             AgentMessageResult::Queued => LiveAgentMessageResult::new(
                 true,
                 "queued",
@@ -461,10 +506,23 @@ impl orca_webui::live::AgentHost for WebAgentHost {
     }
 
     async fn cancel(&self, agent_id: &str) -> bool {
+        // The agents it started in the background stop with it.
         match self.owned(agent_id) {
-            Some((owner, a)) => owner.cancel_agent(&a.id),
+            Some((owner, a)) => owner.stop_by_user(&a.id),
             None => false,
         }
+    }
+
+    fn set_lead_wake(&self, hook: Option<orca_core::orchestration::background::LeadWakeHook>) {
+        *self.lead_wake.lock().unwrap_or_else(|e| e.into_inner()) = hook.clone();
+        let o = self.orchestrator();
+        // The web UI answers approvals while no turn runs: background agents may ask.
+        o.set_background_interactive(hook.is_some());
+        o.set_lead_wake(hook);
+    }
+
+    fn lead_wake_reason(&self) -> Option<String> {
+        self.orchestrator().lead_wake_reason()
     }
 
     fn cancel_lead_agents(&self) -> usize {

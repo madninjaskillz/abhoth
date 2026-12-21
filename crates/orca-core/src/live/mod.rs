@@ -560,6 +560,15 @@ pub struct LiveAgent {
     /// inherited from the Lead, `parent`, `default`); None for the Lead and bridges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_source: Option<String>,
+    /// The question it waits on (ask_lead, BACKGROUND-AGENTS.md); None = none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// Who it waits on for that answer: "Lead" or "Agent B".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
+    /// Started with start_agent: it runs in the background and talks to its caller.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

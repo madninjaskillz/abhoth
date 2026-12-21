@@ -5,7 +5,7 @@ import { chatMascotMood, lastMood, liveMood, moodLabel, moodReason, turnMoods, w
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
-  AlertTriangle, Brain, Check, ChevronRight, CircleStop, Cloud, Info, Loader2, SendHorizontal, ShieldQuestion, TerminalSquare, Wrench, X,
+  AlertTriangle, BellRing, Brain, Check, ChevronRight, CircleStop, Cloud, Info, Loader2, SendHorizontal, ShieldQuestion, TerminalSquare, Wrench, X,
 } from "lucide-react";
 import { addLocalNotice, useConnection, useProject, useRemoteLinks, useSession, type ChatItem } from "@/store/session";
 import { tabModel, thinkingLabel } from "@/lib/modelNames";
@@ -34,7 +34,7 @@ import { AgentChat } from "@/features/agents/AgentChat";
 import { WorkingStatus } from "./WorkingStatus";
 import { MicButton } from "@/features/mobile/MicButton";
 import { isApp } from "@/lib/app";
-import { promptSourceLabel } from "./promptSource";
+import { WAKE_SOURCE, promptSourceLabel } from "./promptSource";
 import { StatusStrip } from "./StatusStrip";
 import { ChatMascot } from "./ChatMascot";
 import { composerPlaceholder } from "@/lib/chatMascot";
@@ -252,6 +252,17 @@ const Item = memo(function Item({ item, media, mood }: { item: ChatItem; media?:
   const shown = media ? media.split("\n") : [];
   switch (item.kind) {
     case "user":
+      if (item.source === WAKE_SOURCE) {
+        // Not the user's words: a turn the Lead took by itself when its agents asked or finished.
+        return (
+          <div className="flex justify-center" data-testid="lead-wake" title={promptSourceLabel(WAKE_SOURCE, false) ?? undefined}>
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-dashed border-primary/40 px-3 py-0.5 text-xs text-muted-foreground">
+              <BellRing className="size-3" />
+              {item.text}
+            </div>
+          </div>
+        );
+      }
       return (
         <div className="flex justify-end">
           <div className="max-w-[85%] rounded-lg rounded-br-sm bg-primary/12 border border-primary/25 px-3 py-2 whitespace-pre-wrap break-words">

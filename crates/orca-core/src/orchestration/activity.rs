@@ -78,6 +78,21 @@ pub fn describe(tool_name: &str, args_json: Option<&str>, cwd: Option<&Path>) ->
             ),
         ),
         "spawn_agents" => "spawn agents".to_string(),
+        "start_agent" => join(
+            "start",
+            Some(
+                arg(&["agent_type"])
+                    .unwrap_or_else(|| "general".to_string())
+                    .as_str(),
+            ),
+        ),
+        "message_agent" => join("message", arg(&["to"]).as_deref()),
+        "answer_agent" => join("answer", arg(&["to"]).as_deref()),
+        "stop_agent" => join("stop", arg(&["to"]).as_deref()),
+        "check_agents" => "check agents".to_string(),
+        "wait_for_agents" => "waiting for agents".to_string(),
+        "tell_lead" => "note to lead".to_string(),
+        "ask_lead" => "asking lead".to_string(),
         "subagent" => join("subagent", arg(&["agent"]).as_deref()),
         "web_fetch" => join("fetch", arg(&["url"]).as_deref()),
         "web_search" => join("search", arg(&["query"]).as_deref()),

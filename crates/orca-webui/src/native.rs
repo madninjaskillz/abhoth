@@ -26,6 +26,7 @@ use orca_core::live::{
     LiveAgent, LiveEngineResult, LiveEventBus, LivePermission, LiveQuestion, LiveSnapshot,
     LiveStatus, LiveTranscriptItem, reasons, truncate, types,
 };
+use orca_core::orchestration::background::{self, LeadWaker, WakerHooks};
 use orca_core::session::{EngineRef, SessionManager};
 use serde_json::json;
 
@@ -616,6 +617,8 @@ struct Shared {
     /// The model picked in the chat for this session (`set_model`, as `/model <name>` in the
     /// CLI): applied before the next turn, never saved; `None` = the config's default.
     model_choice: Mutex<Option<String>>,
+    /// Wakes the idle Lead when its background agents ask or finish (BACKGROUND-AGENTS.md).
+    waker: Mutex<Option<Arc<LeadWaker>>>,
 }
 
 /// A kept conversation: its file, the restored messages the worker takes before the next
@@ -829,7 +832,9 @@ impl AgentLiveSession {
             saved: Mutex::new(None),
             status: Arc::new(Mutex::new(Some(session.live_status()))),
             model_choice: Mutex::new(None),
+            waker: Mutex::new(None),
         });
+        wire_lead_waker(&shared);
         // The bridge CLI's progress.js bars show with the agents.
         let weak = Arc::downgrade(&shared);
         if let Ok(engines) = shared.engines.try_lock() {
@@ -1441,7 +1446,96 @@ fn native_turn_end(r: &Result<TurnEnd, AgentError>) -> (&'static str, Option<&'s
     }
 }
 
+/// The idle Lead is woken when its background agents ask a question or finish: a short turn
+/// of its own (source "wake"), debounced and capped ([`LeadWaker`]).
+fn wire_lead_waker(shared: &Arc<Shared>) {
+    let Some(agents) = shared.agents.clone() else {
+        return;
+    };
+    let idle = Arc::downgrade(shared);
+    let news = Arc::downgrade(shared);
+    let wake = Arc::downgrade(shared);
+    let capped = Arc::downgrade(shared);
+    let waker = LeadWaker::new(
+        background::WAKE_DEBOUNCE,
+        background::MAX_LEAD_WAKES,
+        None,
+        WakerHooks {
+            is_idle: Box::new(move || {
+                idle.upgrade()
+                    .is_some_and(|s| !s.bus.in_turn() && s.queue.len() == 0)
+            }),
+            news: Box::new(move || {
+                news.upgrade()
+                    .and_then(|s| s.agents.as_ref().and_then(|a| a.lead_wake_reason()))
+            }),
+            wake: Box::new(move |reason: String| {
+                let Some(s) = wake.upgrade() else { return };
+                {
+                    let mut g = s.queue.items.lock().unwrap();
+                    if g.1 {
+                        return;
+                    }
+                    g.0.push_back(Work::Prompt(reason, WAKE_SOURCE.into()));
+                }
+                s.queue.ready.notify_one();
+                s.publish_busy();
+            }),
+            capped: Box::new(move |max: u32| {
+                if let Some(s) = capped.upgrade() {
+                    s.bus.publish(
+                        types::NOTICE,
+                        json!({"level": "info", "text": format!("Background agents have news for the Lead. It was woken {max} times since your last message, so it reads the rest with your next one.")}),
+                    );
+                }
+            }),
+        },
+    );
+    let poke = Arc::downgrade(&waker);
+    agents.set_lead_wake(Some(Arc::new(move || {
+        if let Some(w) = poke.upgrade() {
+            w.poke();
+        }
+    })));
+    *shared.waker.lock().unwrap() = Some(waker);
+}
+
+/// The source of a wake turn's prompt (the chat shows it as the Lead's own turn).
+pub const WAKE_SOURCE: &str = "wake";
+
 async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source: &str) {
+    let waker = shared.waker.lock().unwrap().clone();
+    // A wake turn runs only while there is still news for it (a user turn may have taken it).
+    let (text, shown) = if source == WAKE_SOURCE {
+        let Some(reason) = shared.agents.as_ref().and_then(|a| a.lead_wake_reason()) else {
+            shared.publish_busy();
+            return;
+        };
+        let _ = text;
+        (
+            background::wake_message(&reason),
+            background::wake_label(&reason),
+        )
+    } else {
+        if let Some(w) = &waker {
+            w.user_turn();
+        }
+        (text.to_string(), text.to_string())
+    };
+    run_turn_of(session, shared, &text, &shown, source).await;
+    if let Some(w) = &waker {
+        w.turn_ended();
+    }
+}
+
+/// One turn: `text` goes to the model, `shown` is the chat's line for it.
+async fn run_turn_of(
+    session: &mut AgentSession,
+    shared: &Shared,
+    text: &str,
+    shown: &str,
+    source: &str,
+) {
     let bus = shared.bus.clone();
     if crate::drain::is_draining() {
         // A prompt queued before the restart began: not started (drain.rs).
@@ -1458,7 +1552,7 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
     *shared.cancel.lock().unwrap() = Some(tx);
     // The web UI: a turn starts here, history before it is complete.
     bus.publish_turn_start(session.messages.len() as i64, source);
-    bus.publish(types::USER, json!({"text": text, "source": source}));
+    bus.publish(types::USER, json!({"text": shown, "source": source}));
     shared.publish_busy();
     let tokens_before = session.total_output_tokens;
     let started = Instant::now();
@@ -1473,7 +1567,19 @@ async fn run_one(session: &mut AgentSession, shared: &Shared, text: &str, source
     publish_status(&bus, &shared.status, session.live_status());
     let bridge = EngineHost::is_bridge(&session.config);
     let (outcome, reason) = if bridge {
-        run_bridge(session, shared, text, rx).await
+        // The bridge's CLI runs the turn: the Lead's agent inbox goes before the prompt.
+        let text = match session
+            .orchestrator
+            .as_ref()
+            .and_then(|o| o.take_lead_inbox_block())
+        {
+            Some(block) if text.starts_with(background::WAKE_PREFIX) => {
+                format!("{block}\n\n{text}")
+            }
+            Some(block) => format!("{block}\n\n{}\n{text}", background::USER_MESSAGE_MARK),
+            None => text.to_string(),
+        };
+        run_bridge(session, shared, &text, rx).await
     } else if session.active_model().is_none() {
         bus.publish(
             types::NOTICE,
@@ -1976,7 +2082,13 @@ pub fn to_transcript(messages: &[ChatMessage]) -> Vec<LiveTranscriptItem> {
                 if text.starts_with(TEXT_TOOL_RESULTS_PREFIX) {
                     items.push(item("system", Some(truncate(&text, 4000))));
                 } else {
-                    items.push(item("user", Some(text)));
+                    // A background agents' inbox block is the Lead's, not the user's; a wake
+                    // turn shows as its label.
+                    match background::split_user_message(&text) {
+                        Ok(None) => {}
+                        Ok(Some(user)) => items.push(item("user", Some(user.to_string()))),
+                        Err(label) => items.push(item("wake", Some(label))),
+                    }
                 }
             }
             Role::Assistant => {

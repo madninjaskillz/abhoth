@@ -87,6 +87,9 @@ pub fn decorate_agents(
                     requested_model: None,
                     served_model: None,
                     model_source: None,
+                    question: None,
+                    waiting_on: None,
+                    background: false,
                 },
             );
             0
@@ -120,6 +123,9 @@ pub fn decorate_agents(
                 requested_model: None,
                 served_model: None,
                 model_source: None,
+                question: None,
+                waiting_on: None,
+                background: false,
             },
         );
     }

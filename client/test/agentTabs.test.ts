@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AUTO_CLOSE_KEY, VIEW_KEY, applyDelta, applyEntry, autoClosable, buildTabs, canStop, fromWire, isBusy, loadAutoClose, loadView,
-  openTabs, saveAutoClose, saveView, selectedTab, statusLabel, tabState, transcriptItems, watchTabs,
+  openTabs, saveAutoClose, saveView, selectedTab, statusLabel, tabState, transcriptItems, waitingLabel, watchTabs,
   type AgentEntry, type AgentTranscriptWire, type ViewStorage,
 } from "../src/features/agents/agentTabs.ts";
 
@@ -222,4 +222,17 @@ test("a closed tab shows again when its finished agent starts again", () => {
   assert.deepEqual(w.reopen, ["a"]);
   const still = watchTabs({ b: "running" }, [helper("b", "waiting")], ["b"], true);
   assert.deepEqual(still.reopen, [], "closed while busy (an external engine's bar): stays closed");
+});
+
+test("a background agent waiting on an answer says so, and for whom", () => {
+  assert.equal(waitingLabel({ question: "Which palette?", waitingOn: "Lead" }), "? waiting for Lead");
+  assert.equal(waitingLabel({ question: "Which palette?", waitingOn: "Agent A" }), "? waiting for Agent A");
+  assert.equal(waitingLabel({ question: "Which palette?" }), "? waiting for Lead");
+  assert.equal(waitingLabel({ question: null, waitingOn: "Lead" }), null);
+  assert.equal(waitingLabel({}), null);
+  const tabs = buildTabs([lead, agent("a1", "A", "running", { question: "Ship it?", waitingOn: "Lead", background: true }),
+    agent("b1", "B", "running")], true);
+  assert.deepEqual(tabs.map((t) => t.waiting), [null, "? waiting for Lead", null]);
+  // still running (its bar keeps its colour), just waiting on an answer
+  assert.equal(tabs[1].state, "running");
 });

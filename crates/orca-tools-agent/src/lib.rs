@@ -1,4 +1,7 @@
-//! Agent tools (port of `OpenOrca.Tools.Agent`): spawn_agent, spawn_agents and report_progress.
+//! Agent tools (port of `OpenOrca.Tools.Agent`): spawn_agent, spawn_agents and report_progress,
+//! and the background-agent tools (docs/design/BACKGROUND-AGENTS.md, in `background`):
+//! start_agent, message_agent, answer_agent, check_agents, wait_for_agents, stop_agent for an
+//! agent that starts others, tell_lead and ask_lead for one running in the background.
 //!
 //! The tools are registered before the session exists; the host wires them to the session's
 //! [`AgentManager`] afterwards through the shared [`AgentToolsHandle`] (C#'s `IConfigurable`).
@@ -11,6 +14,9 @@ use orca_abstractions::{
 };
 use orca_core::orchestration::{AgentManager, CancelToken, ParallelAgentSpec};
 use serde_json::Value;
+
+mod background;
+pub use background::background_tools;
 
 /// Where the agent tools find the session's manager (set once the session is built).
 #[derive(Clone, Default)]
@@ -30,8 +36,15 @@ impl AgentToolsHandle {
     }
 }
 
-/// The three tools, wired to `handle`.
+/// The agent tools, wired to `handle`: the three C# ones, then the background-agent tools.
 pub fn all_tools(handle: &AgentToolsHandle) -> Vec<Arc<dyn Tool>> {
+    let mut tools = csharp_tools(handle);
+    tools.extend(background_tools(handle));
+    tools
+}
+
+/// The three tools of the C# plugin.
+fn csharp_tools(handle: &AgentToolsHandle) -> Vec<Arc<dyn Tool>> {
     // C# registration order: the plugin's source files as Windows lists them
     // (ReportProgressTool.cs, SpawnAgentsTool.cs, SpawnAgentTool.cs: case-insensitive, so
     // "SpawnAgents" sorts before "SpawnAgentT"). It shows in the tools array and the

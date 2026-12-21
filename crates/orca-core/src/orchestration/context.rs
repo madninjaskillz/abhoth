@@ -6,8 +6,8 @@
 //! an `.await`.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Instant, SystemTime};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::sync::Notify;
 
@@ -70,6 +70,20 @@ pub struct AgentState {
     /// Skips the model summary for a while after it failed.
     pub compaction_backoff: crate::chat::compactor::CompactionBackoff,
     pub(super) cancellation: Option<CancelToken>,
+    /// Started with start_agent: it runs on while its caller goes on, and talks to it through
+    /// the caller's inbox (BACKGROUND-AGENTS.md).
+    pub background: bool,
+    /// The agent whose tool call created this one; None = the Lead (or the user).
+    pub caller: Option<Weak<AgentContext>>,
+    /// The question it asked its caller (ask_lead) and waits on now.
+    pub question: Option<String>,
+    /// Time this run spent waiting on its caller or its own agents: its time limit is moved
+    /// on by as much.
+    pub wait_credit: Duration,
+    /// Set while it waits on its caller or its own agents (the wait counts as credit).
+    pub waiting_since: Option<tokio::time::Instant>,
+    /// Its caller (or the user, through the caller) stopped it: its end wakes no one.
+    pub stopped_by_caller: bool,
 }
 
 /// How an agent is created (the parts of `AgentContext` that are `init` in C#).
@@ -126,7 +140,8 @@ pub struct AgentContext {
     /// Bounded, display-oriented record of what the agent did.
     pub transcript: AgentTranscript,
     state: Mutex<AgentState>,
-    inbox: Mutex<VecDeque<String>>,
+    /// Messages for its next step: (who sent it, text).
+    inbox: Mutex<VecDeque<(String, String)>>,
     on_placed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     finished: Notify,
 }
@@ -320,13 +335,18 @@ impl AgentContext {
     }
 
     pub(super) fn enqueue_message(&self, message: &str) {
+        self.enqueue_message_from("user", message);
+    }
+
+    /// Queue a message from `from` ("user", or the caller's name: "the Lead", "Agent B").
+    pub(super) fn enqueue_message_from(&self, from: &str, message: &str) {
         self.inbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back(message.to_string());
+            .push_back((from.to_string(), message.to_string()));
     }
 
-    pub(super) fn try_dequeue_message(&self) -> Option<String> {
+    pub(super) fn try_dequeue_message(&self) -> Option<(String, String)> {
         self.inbox
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -370,6 +390,21 @@ impl AgentContext {
 
     pub(super) fn notify_finished(&self) {
         self.finished.notify_waiters();
+    }
+
+    /// Started with start_agent (runs in the background, talks to its caller).
+    pub fn is_background(&self) -> bool {
+        self.state().background
+    }
+
+    /// The agent that created this one, while it exists; None = the Lead or the user.
+    pub fn caller(&self) -> Option<Arc<AgentContext>> {
+        self.state().caller.as_ref().and_then(Weak::upgrade)
+    }
+
+    /// The question it waits on (ask_lead), if any.
+    pub fn pending_question(&self) -> Option<String> {
+        self.state().question.clone()
     }
 
     /// Wait until the agent is in a final state (`Completion` in C#).

@@ -47,6 +47,9 @@ pub struct LiveAgentTranscript {
     pub can_message: bool,
     pub can_cancel: bool,
     pub result: Option<String>,
+    /// The question it waits on (ask_lead): a message from its tab answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 /// What a message to a sub-agent did: "queued", "resumed", "notAccepting" or "notFound".
@@ -146,6 +149,15 @@ pub trait AgentHost: Send + Sync {
     /// The Lead's turn was stopped: cancel the agents it started. Returns how many were running.
     fn cancel_lead_agents(&self) -> usize {
         0
+    }
+
+    /// Where news that should wake the idle Lead goes (BACKGROUND-AGENTS.md): the host's
+    /// waker. Also lets background agents ask for approvals (the browser answers any time).
+    fn set_lead_wake(&self, _hook: Option<orca_core::orchestration::background::LeadWakeHook>) {}
+
+    /// Why the Lead should be woken now (its background agents asked or finished), or None.
+    fn lead_wake_reason(&self) -> Option<String> {
+        None
     }
 }
 

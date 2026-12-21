@@ -54,6 +54,10 @@ pub fn is_advertised(name: &str, config: &OrcaConfig) -> bool {
 /// it, an Ask or Always allow (or an "on" set) offers it, anything else follows the lists below.
 pub fn is_advertised_for(name: &str, config: &OrcaConfig, model: Option<&str>) -> bool {
     use super::tool_sets::{Resolved, ToolMode, active_set};
+    // tell_lead and ask_lead belong to agents running in the background, never the Lead.
+    if crate::orchestration::background::is_agent_side_tool(name) {
+        return false;
+    }
     match active_set(config, model).resolve(name, config) {
         Resolved::Mode(ToolMode::Off) => false,
         Resolved::Mode(_) | Resolved::On => true,
@@ -67,6 +71,12 @@ pub fn is_advertised_by_lists(name: &str, config: &OrcaConfig) -> bool {
         return is_advertised_pi(name, config);
     }
     if config.tools.extended_tools {
+        return true;
+    }
+    // Team mode: the Lead starts its team in the background (BACKGROUND-AGENTS.md).
+    if crate::orchestration::background::is_lead_side_tool(name)
+        && super::policies::is_team_lead(config)
+    {
         return true;
     }
     if CORE_TOOLS.iter().any(|n| n.eq_ignore_ascii_case(name))
