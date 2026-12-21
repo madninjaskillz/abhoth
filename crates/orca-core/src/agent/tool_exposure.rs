@@ -201,8 +201,10 @@ mod tests {
     #[test]
     fn team_leads_get_the_background_agent_tools_with_either_profile() {
         for profile in ["", orca_tools_pi::PROFILE_NAME] {
-            let mut config = OrcaConfig::default();
-            config.tool_profile = profile.into();
+            let mut config = OrcaConfig {
+                tool_profile: profile.into(),
+                ..Default::default()
+            };
             assert!(!is_advertised("start_agent", &config), "{profile}");
             config.agent.lead_mode = "team".into();
             for name in crate::orchestration::background::LEAD_SIDE_TOOLS {
