@@ -7,7 +7,8 @@
 //! - **ninfer request logs** (JSONL, read incrementally): `models` per container: tok/s,
 //!   running, queued (the latest `throughput` record, if under 15 s old), request totals since
 //!   the server started, and the last 8 requests. Each server's tok/s is also a reading,
-//!   `engine.<container>.tok_s` (and `engine.all.tok_s`), so it has history;
+//!   `engine.<container>.tok_s` (and `engine.all.tok_s`), so it has history, and so are the
+//!   requests running and queued over all servers (`engine.all.running`, `engine.all.queued`);
 //!   Request log paths are host paths; `path_map` says where they are mounted here. host.json's
 //!   GPU processes are also `gpu_procs`, by card;
 //! - **daily job run logs** (`pipelines`: the video pipelines' newest `run_daily_<date>.log`):
@@ -411,7 +412,7 @@ pub fn models_section(
 ) -> (Value, Vec<(SensorId, Reading)>) {
     let mut servers = serde_json::Map::new();
     let mut readings = Vec::new();
-    let mut total = 0.0;
+    let (mut total, mut running, mut queued) = (0.0, 0u64, 0u64);
     let procs = hj["gpu_procs"].as_array().cloned().unwrap_or_default();
     let started = |name: &str| {
         hj["containers"]
@@ -446,8 +447,10 @@ pub fn models_section(
             if let (Value::Object(o), Value::Object(s)) = (&mut m, log.summary(now)) {
                 o.extend(s);
             }
-            let tok = log.live(now).0;
+            let (tok, run, queue) = log.live(now);
             total += tok;
+            running += run;
+            queued += queue;
             readings.push((
                 SensorId::of(Namespace::Engine, &[name.as_str(), "tok_s"]),
                 Reading::new(tok, Unit::None, now, "supervisor/ninfer-log"),
@@ -467,6 +470,12 @@ pub fn models_section(
         SensorId::of(Namespace::Engine, &["all", "tok_s"]),
         Reading::new(total, Unit::None, now, "supervisor/ninfer-log"),
     ));
+    for (k, v) in [("running", running), ("queued", queued)] {
+        readings.push((
+            SensorId::of(Namespace::Engine, &["all", k]),
+            Reading::new(v as f64, Unit::None, now, "supervisor/ninfer-log"),
+        ));
+    }
     (
         json!({"servers": servers, "total_tok_s": (total * 10.0).round() / 10.0}),
         readings,
@@ -956,7 +965,42 @@ mod tests {
         assert!(m["servers"].get("abhoth-router-router-1").is_none());
         assert_eq!(m["total_tok_s"], 0.0);
         let ids: Vec<String> = r.iter().map(|(i, _)| i.to_string()).collect();
-        assert_eq!(ids, vec!["engine.ninfer-a.tok_s", "engine.all.tok_s"]);
+        assert_eq!(
+            ids,
+            vec![
+                "engine.ninfer-a.tok_s",
+                "engine.all.tok_s",
+                "engine.all.running",
+                "engine.all.queued"
+            ]
+        );
+    }
+
+    #[test]
+    fn running_and_queued_are_summed_over_servers() {
+        let dir = std::env::temp_dir().join(format!("orca-sup-rq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |run: u64, wait: u64| {
+            format!(
+                r#"{{"artifact_type":"ninfer_serve_request_log","timestamp_unix_ms":3000,"throughput_tokens_per_second":{{"decode":10.0}},"scheduler":{{"running":{run},"waiting":{wait}}}}}"#
+            ) + "\n"
+        };
+        std::fs::write(dir.join("a.jsonl"), line(2, 1)).unwrap();
+        std::fs::write(dir.join("b.jsonl"), line(3, 0)).unwrap();
+        let log = |f: &str| dir.join(f).to_string_lossy().into_owned();
+        let hj = json!({"containers": [
+            {"name": "ninfer-a", "ports": [8094], "hints": {"request_log": log("a.jsonl")}},
+            {"name": "ninfer-b", "ports": [8096], "hints": {"request_log": log("b.jsonl")}}]});
+        let (_, r) = models_section(&hj, &mut HashMap::new(), &labels(), &[], 4000);
+        let get = |k: &str| {
+            r.iter()
+                .find(|(i, _)| i.to_string() == k)
+                .map(|(_, v)| v.value)
+        };
+        assert_eq!(get("engine.all.running"), Some(5.0));
+        assert_eq!(get("engine.all.queued"), Some(1.0));
+        assert_eq!(get("engine.all.tok_s"), Some(20.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

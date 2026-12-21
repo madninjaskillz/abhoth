@@ -184,10 +184,17 @@ export function samplesOf(s: GlanceState): [string, number | null][] {
   const out: [string, number | null][] = [];
   const insts = Object.values(s.llm || {});
   out.push(["total_tok_s", insts.reduce((a, i) => a + (i.tok_s || 0), 0)]);
+  // The top row's tiles: requests running / queued, GPU power over all cards, host network.
+  out.push(["running", insts.reduce((a, i) => a + (i.running || 0), 0)]);
+  out.push(["queued", insts.reduce((a, i) => a + (i.queued || 0), 0)]);
+  const watts = (s.gpus || []).map((g) => g.power_draw_watts).filter((w): w is number => w != null);
+  if (watts.length) out.push(["gpu_power", watts.reduce((a, w) => a + w, 0)]);
   const h = s.host;
   if (h) {
     out.push(["cpu", h.cpu ?? null]);
     if (h.mem_total && h.mem_avail != null) out.push(["mem_used", h.mem_total - h.mem_avail]);
+    if (h.net_rx != null) out.push(["net_rx", h.net_rx]);
+    if (h.net_tx != null) out.push(["net_tx", h.net_tx]);
   }
   const noise = loudest(s.noise);
   if (noise != null) out.push(["noise", noise]);
@@ -303,7 +310,11 @@ export function historyMap(s: GlanceState): Map<string, { series: string[]; scal
   }
   add("host.cpu", ["cpu"]);
   add("host.mem_consumed", ["mem_used"]);
+  add("host.net_rx", ["net_rx"]);
+  add("host.net_tx", ["net_tx"]);
   add("engine.all.tok_s", ["total_tok_s"]);
+  add("engine.all.running", ["running"]);
+  add("engine.all.queued", ["queued"]);
   for (const i of Object.values(s.llm || {})) add(`engine.${i.key}.tok_s`, [llmSeries(i)]);
   add("ha.ecoflow_ac_output_w", ["ecoflow"]);
   add('bmc."CPU1 Temp"', ["bmc:cpu1"]);
@@ -329,7 +340,30 @@ export function historySeries(s: GlanceState, body: unknown): [string, Point[]][
       .map(([t, v]) => [t / 1000, v == null ? null : v * to.scale]);
     for (const sid of to.series) out.push([sid, pts]);
   }
+  const power = gpuPowerHistory(s, series);
+  if (power.length) out.push(["gpu_power", power]);
   return out;
+}
+
+/**
+ * The GPU power tile's history: the cards' `gpu.<card>.power_w` summed per time. The
+ * supervisor's rings share one step, so the cards' samples line up; a time some card has no
+ * value for is left out (a partial sum would read as a dip).
+ */
+function gpuPowerHistory(s: GlanceState, series: Record<string, unknown>): Point[] {
+  const cards = (s.gpus || []).map((g) => g.card).filter((c): c is string => !!c);
+  const per = cards.map((c) => series[`gpu.${c}.power_w`]).filter((r): r is unknown[] => Array.isArray(r) && r.length > 0);
+  if (!per.length) return [];
+  const sum = new Map<number, { v: number; n: number }>();
+  for (const raw of per)
+    for (const p of raw) {
+      if (!Array.isArray(p) || typeof p[0] !== "number" || typeof p[1] !== "number") continue;
+      const e = sum.get(p[0]) ?? { v: 0, n: 0 };
+      e.v += p[1];
+      e.n++;
+      sum.set(p[0], e);
+    }
+  return [...sum].filter(([, e]) => e.n === per.length).sort((a, b) => a[0] - b[0]).map(([t, e]): Point => [t / 1000, e.v]);
 }
 
 /** The raw state without history (the `history` section, and the legacy dash's inline `hist`). */

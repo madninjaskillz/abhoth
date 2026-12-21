@@ -131,3 +131,39 @@ test("history: supervisor sensor ids map to the page's series, util as a ratio",
   assert.equal(pts.length, before + 2);
   assert.deepEqual(pts.slice(0, 2), [[0.5, 5], [1, 6]]);
 });
+
+test("history: the top row's tiles get running, queued, network and GPU power", () => {
+  const s = fromSections(supOnly(), 2_000_000);
+  const q = decodeURIComponent(historyQuery(s));
+  for (const id of ["engine.all.running", "engine.all.queued", "host.net_rx", "host.net_tx", "host.cpu", "host.mem_consumed", "ha.ecoflow_ac_output_w", "gpu.A.power_w"])
+    assert.ok(q.includes(id), id);
+  const out = new Map(historySeries(s, {
+    series: {
+      "engine.all.running": [[1000, 2]],
+      "engine.all.queued": [[1000, 1]],
+      "host.net_rx": [[1000, 5e6]],
+      "host.net_tx": [[1000, 1e6]],
+      "ha.ecoflow_ac_output_w": [[1000, 500]],
+      // Card B has no sample at 3.5 s: that time is left out rather than read as a dip.
+      "gpu.A.power_w": [[1000, 100], [2500, 120], [3500, 130]],
+      "gpu.B.power_w": [[1000, 50], [2500, 60]],
+    },
+  }));
+  assert.deepEqual(out.get("running"), [[1, 2]]);
+  assert.deepEqual(out.get("queued"), [[1, 1]]);
+  assert.deepEqual(out.get("net_rx"), [[1, 5e6]]);
+  assert.deepEqual(out.get("net_tx"), [[1, 1e6]]);
+  assert.deepEqual(out.get("ecoflow"), [[1, 500]]);
+  assert.deepEqual(out.get("gpu_power"), [[1, 150], [2.5, 180]]);
+
+  // The live feed appends the same series every patch.
+  const store = new GlanceStore({ now: () => 5000, derive: fromSections });
+  store.snapshot(supOnly(), 1, 2_000_000);
+  const last = (id: string) => store.history.get(id)?.points().slice(-1)[0]?.[1];
+  assert.equal(last("running"), 2);
+  assert.equal(last("queued"), 1);
+  assert.equal(last("gpu_power"), 150, "A 100 W + B 50 W (D reports none)");
+  assert.equal(last("ecoflow"), 522);
+  assert.equal(last("cpu"), 3);
+  assert.equal(last("mem_used"), 40);
+});

@@ -69,6 +69,7 @@
 .glance .tile .v .u { font-size: 13px; color: var(--g-text-2); font-weight: 400; margin-left: 3px; }
 .glance .tile .s { color: var(--g-muted); font-size: 12px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .glance .tile.hero { grid-column: span 2; }
+.glance .tile:not(.hero) .spark { margin-top: 6px; }
 .glance .tile.hero .v { font-size: 34px; }
 
 /* GPU cards */

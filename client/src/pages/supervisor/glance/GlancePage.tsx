@@ -56,6 +56,9 @@ function useHistory(store: GlanceStore, state: GlanceState | null, url: string |
 const isJobSummary = (j: unknown): j is JobSummary =>
   !!j && typeof j === "object" && typeof (j as JobSummary).steps === "number" && typeof (j as JobSummary).started === "number";
 
+/** The top row's sparklines under the smaller tiles (Total generation's is 30). */
+const TILE_SPARK = 22;
+
 const Dot = ({ level }: { level: Level }) => <span className={"dot " + level} aria-hidden />;
 
 function Bar({ frac, level, label }: { frac: number | null | undefined; level?: string; label: string }) {
@@ -691,9 +694,15 @@ export function GlancePage({ streamUrl, historyUrl, admin = false, publicView = 
           <Tile hero k="Total generation" v={fmt(t.tokS, 1)} u="tok/s" s={t.perCopy || "no model servers"}>
             <Spark ring={h.get("total_tok_s")} now={s.time} version={v} label="total" height={30} unit=" tok/s" digits={1} />
           </Tile>
-          <Tile k="Requests running" v={t.running} u={`/ ${t.slots} slots`} s={(t.queued ? t.queued + " queued · " : "") + (t.leases != null ? t.leases + " leases held" : "pig-slots down")} />
-          <Tile k="GPU power" v={fmt(t.gpuPower)} u="W" s={"hottest core " + fmt(t.hottest) + "°C"} />
-          <Tile k="Host CPU" v={fmt(host.cpu)} u="%" s={host.load ? "load " + host.load.map((x) => x.toFixed(1)).join(" ") : ""} />
+          <Tile k="Requests running" v={t.running} u={`/ ${t.slots} slots`} s={(t.queued ? t.queued + " queued · " : "") + (t.leases != null ? t.leases + " leases held" : "pig-slots down")}>
+            <Spark ring={h.get("running")} ring2={h.get("queued")} now={s.time} version={v} label="running" label2="queued" height={TILE_SPARK} maxHint={1} />
+          </Tile>
+          <Tile k="GPU power" v={fmt(t.gpuPower)} u="W" s={"hottest core " + fmt(t.hottest) + "°C"}>
+            <Spark ring={h.get("gpu_power")} now={s.time} version={v} label="GPU power" height={TILE_SPARK} unit=" W" />
+          </Tile>
+          <Tile k="Host CPU" v={fmt(host.cpu)} u="%" s={host.load ? "load " + host.load.map((x) => x.toFixed(1)).join(" ") : ""}>
+            <Spark ring={h.get("cpu")} now={s.time} version={v} label="CPU" height={TILE_SPARK} unit="%" maxHint={100} />
+          </Tile>
           <Tile k={`Host RAM · ${gib(m.total)} GiB total`} v={gib(m.used)} u="GiB used">
             <div className="memrows num" title="Used = processes etc. (excl. ZFS ARC). Consumed = Used + ARC = total − MemAvailable. Free = MemAvailable.">
               <span><i className="sw used" />used {gib(m.used)}</span>
@@ -705,10 +714,15 @@ export function GlancePage({ streamUrl, historyUrl, admin = false, publicView = 
               <i className="used" style={{ width: (m.total && m.used != null ? (m.used / m.total) * 100 : 0).toFixed(1) + "%" }} />
               <i className="arc" style={{ width: (m.total ? ((m.arc ?? 0) / m.total) * 100 : 0).toFixed(1) + "%" }} />
             </div>
+            <Spark ring={h.get("mem_used")} now={s.time} version={v} label="consumed" height={TILE_SPARK} unit=" GiB" digits={1} scale={1 / 1073741824} min0={false} />
           </Tile>
-          <Tile k="Network" v={rate(host.net_rx)} s={`out ${rate(host.net_tx)} · up ${ago(host.uptime_s)}`} />
+          <Tile k="Network" v={rate(host.net_rx)} s={`out ${rate(host.net_tx)} · up ${ago(host.uptime_s)}`}>
+            <Spark ring={h.get("net_rx")} ring2={h.get("net_tx")} now={s.time} version={v} label="in" label2="out" height={TILE_SPARK} unit=" MB/s" digits={2} scale={1e-6} />
+          </Tile>
           {s.ecoflow && (
-            <Tile k="EcoFlow AC out" v={fmt(s.ecoflow.watts)} u={s.ecoflow.unit || "W"} s={s.ecoflow.updated ? `HA · ${ago(now / 1000 - Date.parse(s.ecoflow.updated) / 1000)} ago` : "Home Assistant"} />
+            <Tile k="EcoFlow AC out" v={fmt(s.ecoflow.watts)} u={s.ecoflow.unit || "W"} s={s.ecoflow.updated ? `HA · ${ago(now / 1000 - Date.parse(s.ecoflow.updated) / 1000)} ago` : "Home Assistant"}>
+              <Spark ring={h.get("ecoflow")} now={s.time} version={v} label="AC out" height={TILE_SPARK} unit={" " + (s.ecoflow.unit || "W")} />
+            </Tile>
           )}
         </div>
 
