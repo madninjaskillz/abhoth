@@ -374,3 +374,163 @@ async fn drain_stops_new_requests_and_waits() {
         .unwrap();
     assert_eq!(st["cards"]["A"]["draining"], false);
 }
+
+// ---- the admission queue counter (card A `queued` stuck at 1 after 2026-12-21 03:51 UTC) ----
+
+/// Card A, 1 lane, admission on, a 30 s queue: one slow request holds the lane, so the next one
+/// queues. The slow fake answers after `hold_ms`.
+async fn one_lane_router(hold_ms: u64) -> (Fake, Router_, tempfile::TempDir) {
+    let a = Fake::start(move |_| {
+        Reply::Sse(vec![
+            (0, "data: {}\n\n".into()),
+            (hold_ms, "data: [DONE]\n\n".into()),
+        ])
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = two_cards(&a.url(), &dead_url().await, None, dir.path());
+    cfg.upstreams["A"].lanes = 1;
+    cfg.slots.enabled = true;
+    cfg.placement.admission = true;
+    cfg.placement.lease_aware = true;
+    cfg.placement.lead_reserve = 0;
+    cfg.placement.queue_seconds = 30;
+    let r = start_router(cfg, None, Mode::Gateway).await;
+    (a, r, dir)
+}
+
+fn stream_body() -> Value {
+    json!({"model": "qwen3.8-flash-next-a", "messages": [], "stream": true})
+}
+
+/// Wait (up to 3 s) until card A's admission queue holds `n`; returns what it holds then.
+async fn queued_on_a(r: &Router_, n: u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let q = r.st.ext.admission.queued("A");
+        if q == n || Instant::now() >= deadline {
+            return q;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Start the request that holds A's only lane, then one that queues behind it (optionally on a
+/// lease key). Returns the holder and the queued request's tasks.
+async fn holder_and_waiter(
+    r: &Router_,
+    key: Option<&str>,
+) -> (
+    tokio::task::JoinHandle<String>,
+    tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
+) {
+    let url = r.url.clone();
+    let holder = tokio::spawn(async move { chat(&url, stream_body()).await.text().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut req = http()
+        .post(format!("{}/v1/chat/completions", r.url))
+        .json(&stream_body());
+    if let Some(k) = key {
+        req = req.header("x-abhoth-slot-key", k);
+    }
+    let waiter = tokio::spawn(req.send());
+    assert_eq!(
+        queued_on_a(r, 1).await,
+        1,
+        "the second request never queued"
+    );
+    (holder, waiter)
+}
+
+#[tokio::test]
+async fn queued_count_drops_when_the_client_disconnects_while_queued() {
+    let (_a, r, _d) = one_lane_router(2_000).await;
+    let (holder, waiter) = holder_and_waiter(&r, None).await;
+    // the client goes away while its request waits for a lane
+    waiter.abort();
+    assert_eq!(
+        queued_on_a(&r, 0).await,
+        0,
+        "queued leaked after a disconnect"
+    );
+    holder.await.unwrap();
+    assert_eq!(r.st.ext.admission.queued("A"), 0);
+    assert_eq!(r.st.ext.admission.admitted("A"), 0);
+}
+
+#[tokio::test]
+async fn queued_count_drops_when_a_lease_is_released_while_queued() {
+    let (_a, r, _d) = one_lane_router(2_000).await;
+    let c: Value = http()
+        .post(format!("{}/slots/claim", r.url))
+        .json(&json!({"key": "agent-f", "kind": "agent", "copy": "A"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c["ok"], true, "{c}");
+    let (holder, waiter) = holder_and_waiter(&r, Some("agent-f")).await;
+    // the lease is released (POST /slots/release, as before the 03:51 switch) and the agent
+    // cuts its request, which is still waiting for a lane
+    let rel = http()
+        .post(format!("{}/slots/release", r.url))
+        .json(&json!({"key": "agent-f"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(rel.status().is_success());
+    waiter.abort();
+    assert_eq!(
+        queued_on_a(&r, 0).await,
+        0,
+        "queued leaked after a lease release"
+    );
+    holder.await.unwrap();
+    assert_eq!(r.st.ext.admission.queued("A"), 0);
+}
+
+#[tokio::test]
+async fn queued_count_drops_when_a_layout_switch_cuts_a_queued_request() {
+    let (_a, r, _d) = one_lane_router(2_000).await;
+    let (holder, waiter) = holder_and_waiter(&r, None).await;
+    // the switch withdraws A (drain) and a new config goes live (other layout, more lanes, A's
+    // server replaced), then the client gives up on the cut request
+    r.st.set_draining("A", true);
+    let mut cfg = r.st.snapshot().config.clone();
+    cfg.layout = Some("next-layout".into());
+    cfg.upstreams["A"].lanes = 8;
+    r.st.swap(orca_router::config::Snapshot::build(cfg, None).unwrap());
+    waiter.abort();
+    assert_eq!(
+        queued_on_a(&r, 0).await,
+        0,
+        "queued leaked across a layout switch"
+    );
+    r.st.set_draining("A", false);
+    holder.await.unwrap();
+    assert_eq!(r.st.ext.admission.queued("A"), 0);
+}
+
+#[tokio::test]
+async fn queued_count_drops_when_a_queued_request_is_admitted_or_times_out() {
+    // admitted: the holder finishes, the waiter gets the lane
+    let (_a, r, _d) = one_lane_router(500).await;
+    let (holder, waiter) = holder_and_waiter(&r, None).await;
+    holder.await.unwrap();
+    let resp = waiter.await.unwrap().unwrap();
+    resp.text().await.unwrap();
+    assert_eq!(r.st.ext.admission.queued("A"), 0);
+    // timed out: a 1 s queue behind a 3 s request goes anyway, and leaves nothing queued
+    let (_a2, r2, _d2) = one_lane_router(3_000).await;
+    let mut cfg = r2.st.snapshot().config.clone();
+    cfg.placement.queue_seconds = 1;
+    r2.st
+        .swap(orca_router::config::Snapshot::build(cfg, None).unwrap());
+    let (holder, waiter) = holder_and_waiter(&r2, None).await;
+    let resp = waiter.await.unwrap().unwrap();
+    resp.text().await.unwrap();
+    assert_eq!(r2.st.ext.admission.queued("A"), 0);
+    holder.await.unwrap();
+}

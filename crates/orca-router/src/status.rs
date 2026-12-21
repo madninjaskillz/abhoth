@@ -24,7 +24,9 @@ pub fn status(st: &AppState) -> Value {
                 "online": u.online, "catalogModel": u.catalog_model,
                 "inflight": r.inflight, "queued": st.ext.admission.queued(c),
                 "served": r.served, "failures": r.failures, "coolingSeconds": cooling,
-                "draining": r.draining,
+                // a tensor-parallel layout's second card: runs nothing of its own (its
+                // engine/servedId are the file's labels, not what runs; draining = not routed)
+                "draining": r.draining, "held": u.held,
                 "idleSeconds": r.last_busy.map(|t| t.elapsed().as_secs()),
             }),
         );

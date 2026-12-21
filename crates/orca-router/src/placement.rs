@@ -32,7 +32,8 @@ pub struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut g = self.adm.state.lock().unwrap();
+        // never panic in a drop (a poisoned lock while unwinding would abort the router)
+        let mut g = self.adm.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = g.admitted.get_mut(&self.card) {
             *n = n.saturating_sub(1);
         }
@@ -123,10 +124,36 @@ impl Admission {
         }
     }
 
-    fn set_queued(&self, card: &str, delta: i32) {
+    /// Count one request as waiting for a lane on `card` until the ticket is dropped. Every
+    /// way out of the wait (a lane, the queue timeout, the client going away and the future
+    /// being dropped, a panic, an early return) drops it, so the count cannot leak: a bare
+    /// `+1` / `-1` pair left card A at `queued: 1` for good when a waiting agent was cut
+    /// around the 2026-12-21 03:51 layout switch, and every ship's quiet gate waited on it.
+    fn enqueue(&self, card: &str) -> QueueTicket {
         let mut g = self.inner.state.lock().unwrap();
-        let q = g.queued.entry(card.to_string()).or_default();
-        *q = (*q as i32 + delta).max(0) as u32;
+        *g.queued.entry(card.to_string()).or_default() += 1;
+        QueueTicket {
+            adm: self.inner.clone(),
+            card: card.to_string(),
+        }
+    }
+}
+
+/// A request waiting in a card's admission queue; leaves the count on drop.
+struct QueueTicket {
+    adm: Arc<AdmissionInner>,
+    card: String,
+}
+
+impl Drop for QueueTicket {
+    fn drop(&mut self) {
+        let mut g = self.adm.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = g.queued.get_mut(&self.card) {
+            *q = q.saturating_sub(1);
+            if *q == 0 {
+                g.queued.remove(&self.card);
+            }
+        }
     }
 }
 
@@ -321,13 +348,12 @@ pub async fn place(
     // an affine card that is full while another has room: move the session once
     let try_order: Vec<String> = full.clone();
     let deadline = Instant::now() + Duration::from_secs(p.queue_seconds);
-    let mut queued = false;
+    // Some while this request waits; dropped (and the count with it) on every way out.
+    let mut ticket: Option<QueueTicket> = None;
     loop {
         let notified = st.ext.admission.inner.notify.notified();
         if let Some(permit) = st.ext.admission.try_admit(&try_order, &limit, &inflight) {
-            if queued {
-                st.ext.admission.set_queued(&first, -1);
-            }
+            drop(ticket.take());
             let card = permit.card.clone();
             if let (Some(k), Some(a)) = (&sess, &affine) {
                 if *a != card {
@@ -347,15 +373,14 @@ pub async fn place(
                 permit: Some(permit),
             });
         }
-        if !queued {
-            queued = true;
-            st.ext.admission.set_queued(&first, 1);
+        if ticket.is_none() {
+            ticket = Some(st.ext.admission.enqueue(&first));
             st.metrics.queued();
             rec.set("queued", true);
         }
         let now = Instant::now();
         if now >= deadline {
-            st.ext.admission.set_queued(&first, -1);
+            drop(ticket.take());
             rec.set("queueTimeout", true);
             let permit = st.ext.admission.force(&first);
             return Ok(Placement {
@@ -385,6 +410,42 @@ mod tests {
             .filter(|i| rendezvous(&format!("s{i}"), &cards).unwrap() == "A")
             .count();
         assert!((60..140).contains(&on_a), "{on_a}");
+    }
+
+    #[test]
+    fn queue_ticket_leaves_the_count_on_every_exit() {
+        let adm = Admission::default();
+        let a = adm.enqueue("A");
+        let b = adm.enqueue("A");
+        assert_eq!(adm.queued("A"), 2);
+        drop(a);
+        assert_eq!(adm.queued("A"), 1);
+        // a panic while waiting unwinds through the ticket
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _t = adm.enqueue("A");
+            panic!("boom");
+        }));
+        assert!(r.is_err());
+        assert_eq!(adm.queued("A"), 1);
+        drop(b);
+        assert_eq!(adm.queued("A"), 0);
+        assert_eq!(adm.queued("B"), 0);
+    }
+
+    #[tokio::test]
+    async fn queue_ticket_leaves_the_count_when_the_waiting_future_is_dropped() {
+        let adm = Admission::default();
+        let a2 = adm.clone();
+        let task = tokio::spawn(async move {
+            let _t = a2.enqueue("A");
+            std::future::pending::<()>().await;
+        });
+        while adm.queued("A") == 0 {
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(adm.queued("A"), 0);
     }
 
     #[test]
