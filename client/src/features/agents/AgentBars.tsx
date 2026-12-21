@@ -10,7 +10,7 @@ import { Tip, menuRow } from "@/components/ui/misc";
 import { ConfirmDialog } from "@/components/ui/dialog";
 import { cancelAgent } from "@/lib/hub";
 import { MascotThinking } from "@/components/Mascot";
-import { buildTabs, canStop, isBusy, openTabs, selectedTab, statusLabel, waitingLabel, watchTabs, type AgentTab } from "./agentTabs";
+import { buildTabs, canStop, isBusy, openTabs, selectedTab, statusLabel, tabFill, waitingLabel, watchTabs, type AgentTab } from "./agentTabs";
 import { useAgentUi } from "./agentStore";
 import { sessionModel, tabModel, type TabModel } from "@/lib/modelNames";
 import { useModelTitles } from "@/features/chat/useRouterModels";
@@ -204,6 +204,7 @@ function TabButton({
   model?: TabModel | null;
 }) {
   const color = agentColor(tab.letter);
+  const fill = tabFill(tab, color);
   const ref = useRef<HTMLDivElement>(null);
   // On a phone the strip scrolls: keep the open tab in sight.
   useEffect(() => {
@@ -219,18 +220,26 @@ function TabButton({
     <div
       ref={ref}
       className={cn(
-        "group relative flex shrink-0 items-center rounded-t-md border border-b-0 text-xs",
+        "group relative flex shrink-0 items-center overflow-hidden rounded-t-md border border-b-0 text-xs",
         active ? "bg-background text-foreground" : "border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground",
       )}
       data-testid="agent-tab-wrap"
     >
+      {/* Its progress: a faint tint of its colour filling the tab left to right, behind the text. */}
+      <span
+        aria-hidden
+        className="pointer-events-none absolute inset-y-0 left-0 transition-[width,background-color] duration-500 ease-out motion-reduce:transition-none"
+        style={{ width: `${fill?.pct ?? 0}%`, background: fill?.background ?? "transparent" }}
+        data-testid="agent-tab-fill"
+        data-pct={fill?.pct ?? 0}
+      />
       <button
         type="button"
         role="tab"
         aria-selected={active}
         onClick={onClick}
         title={`${tab.isLead ? "Lead (main chat)" : tab.label}${model ? ` · ${model.full}` : ""} · ${tab.waiting ?? tab.state}`}
-        className={cn("flex items-center gap-1.5 py-1 pl-2", onClose ? "pr-1" : "pr-2")}
+        className={cn("relative flex items-center gap-1.5 py-1 pl-2", onClose ? "pr-1" : "pr-2")}
         data-testid="agent-tab"
         data-agent={tab.id}
         data-state={tab.state}
@@ -258,7 +267,7 @@ function TabButton({
           onClick={onClose}
           title={closeTip}
           aria-label={`Close ${name}'s tab`}
-          className="mr-0.5 inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground sm:size-5"
+          className="relative mr-0.5 inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground sm:size-5"
           data-testid="agent-tab-close"
           data-agent={tab.id}
         >

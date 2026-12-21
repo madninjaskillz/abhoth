@@ -119,6 +119,36 @@ export function buildTabs(agents: LiveAgent[], busy: boolean, leadModel?: string
   });
 }
 
+/** How strongly a tab's progress fill tints it: faint, so the text reads the same on it. */
+export const FILL_ALPHA = 0.18;
+/** A finished agent's full fill, fainter still. */
+export const DONE_FILL_ALPHA = 0.1;
+
+export interface TabFill {
+  /** How far across the tab the fill reaches, 0..100. */
+  pct: number;
+  /** The agent's own colour, faint. */
+  background: string;
+}
+
+/** A colour at the given opacity: #rrggbb gets an alpha byte; anything else is mixed with transparent. */
+export function faint(color: string, alpha: number): string {
+  const a = Math.max(0, Math.min(1, alpha));
+  if (/^#[0-9a-f]{6}$/i.test(color)) return `${color}${Math.round(a * 255).toString(16).padStart(2, "0")}`;
+  return `color-mix(in srgb, ${color} ${Math.round(a * 100)}%, transparent)`;
+}
+
+/**
+ * The tab's background fill, left to right, in a faint tint of the agent's colour: as far as
+ * its progress while running with a known percent, full when done; none while its percent is
+ * unknown, queued, failed or stopped (those keep their own marks).
+ */
+export function tabFill(tab: Pick<AgentTab, "state" | "pct">, color: string): TabFill | null {
+  if (tab.state === "done") return { pct: 100, background: faint(color, DONE_FILL_ALPHA) };
+  if (tab.state === "running" && tab.pct != null) return { pct: Math.max(0, Math.min(100, tab.pct)), background: faint(color, FILL_ALPHA) };
+  return null;
+}
+
 /**
  * The tab to show: the chosen one while it is still listed, else the Lead (null = the main
  * chat). A finished agent stays listed with the recent ones, so its tab outlives the job.

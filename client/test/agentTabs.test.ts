@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   AUTO_CLOSE_KEY, VIEW_KEY, applyDelta, applyEntry, autoClosable, buildTabs, canStop, fromWire, isBusy, loadAutoClose, loadView,
-  openTabs, saveAutoClose, saveView, selectedTab, statusLabel, tabState, transcriptItems, waitingLabel, watchTabs,
+  openTabs, saveAutoClose, saveView, selectedTab, statusLabel, tabFill, faint, DONE_FILL_ALPHA, FILL_ALPHA, tabState, transcriptItems, waitingLabel, watchTabs,
   type AgentEntry, type AgentTranscriptWire, type ViewStorage,
 } from "../src/features/agents/agentTabs.ts";
 
@@ -235,4 +235,33 @@ test("a background agent waiting on an answer says so, and for whom", () => {
   assert.deepEqual(tabs.map((t) => t.waiting), [null, "? waiting for Lead", null]);
   // still running (its bar keeps its colour), just waiting on an answer
   assert.equal(tabs[1].state, "running");
+});
+
+test("a tab's progress fill: its width follows the percent, in a faint tint of the agent's colour", () => {
+  const blue = "#3b8eea";
+  assert.deepEqual(tabFill({ state: "running", pct: 40 }, blue), { pct: 40, background: "#3b8eea2e" });
+  assert.equal(tabFill({ state: "running", pct: 0 }, blue)?.pct, 0);
+  assert.equal(tabFill({ state: "running", pct: 140 }, blue)?.pct, 100);
+  // Done: a full fill, fainter.
+  assert.deepEqual(tabFill({ state: "done", pct: null }, blue), { pct: 100, background: "#3b8eea1a" });
+  // No percent yet, queued, failed or stopped, idle: no fill.
+  assert.equal(tabFill({ state: "running", pct: null }, blue), null);
+  assert.equal(tabFill({ state: "waiting", pct: null }, blue), null);
+  assert.equal(tabFill({ state: "failed", pct: null }, blue), null);
+  assert.equal(tabFill({ state: "idle", pct: null }, blue), null);
+  // Faint: well under half opacity; other colour forms are mixed with transparent.
+  assert.ok(FILL_ALPHA <= 0.25 && DONE_FILL_ALPHA < FILL_ALPHA);
+  assert.equal(faint("rgb(1 2 3)", 0.18), "color-mix(in srgb, rgb(1 2 3) 18%, transparent)");
+});
+
+test("the fill tracks progress through buildTabs, and a question keeps its label", () => {
+  const [t] = buildTabs([agent("a1", "A", "running", { progress: 0.37 })], false);
+  assert.equal(tabFill(t, "#3b8eea")?.pct, 37);
+  const [q] = buildTabs([agent("a1", "A", "running", { progress: 0.5, question: "Which one?" })], false);
+  assert.equal(q.waiting, "? waiting for Lead");
+  assert.equal(tabFill(q, "#3b8eea")?.pct, 50);
+  const [d] = buildTabs([agent("a1", "A", "Completed", { progress: 1 })], false);
+  assert.equal(tabFill(d, "#3b8eea")?.pct, 100);
+  const [f] = buildTabs([agent("a1", "A", "Failed", { progress: 0.6 })], false);
+  assert.equal(tabFill(f, "#3b8eea"), null);
 });
