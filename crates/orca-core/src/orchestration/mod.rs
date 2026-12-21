@@ -33,9 +33,9 @@ pub use events::AgentEvent;
 pub use model_choice::{
     AgentModelChoice, AgentModelSource, ModelAliasHook, RoleModelHook, RoleModelRequest,
 };
+pub use model_slots::ModelSlotProvider;
 pub use orchestrator::*;
 pub use provider_routes::{ProviderClientFactory, ProviderRoutes};
-pub use model_slots::ModelSlotProvider;
 pub use slot_provider::SlotClientProvider;
 pub mod manager;
 pub use manager::{AgentManager, SubagentOutcome, SubagentTask};
