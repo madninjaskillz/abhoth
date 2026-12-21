@@ -272,7 +272,37 @@ export function cardValue(f: CardForm, original: Json | undefined): Obj {
 }
 
 /** What each layout runs on a card ("same" resolved to the card before it in the layout). */
-export interface CardRun { layout: string; title: string; engine: string; /** The engine's title, else its id. */ engineTitle: string; profile: string; model: string; lanes: number | null }
+export interface CardRun {
+  layout: string;
+  title: string;
+  engine: string;
+  /** The engine's title, else its id. */
+  engineTitle: string;
+  profile: string;
+  model: string;
+  lanes: number | null;
+  /** One server over several cards: "A+B · 64 GiB" (on the held card too). */
+  span?: string;
+  /** On a held card: the card whose server spans it. */
+  heldBy?: string;
+}
+
+/** The cards one server runs over (its `devices`), [] for a one-card spec. */
+export function specDevices(v: Json | undefined): string[] {
+  const d = switchedRole(v)?.devices;
+  return Array.isArray(d) && d.length > 1 ? d.map((x) => String(x)) : [];
+}
+
+/** "A+B · 64 GiB": the cards a server spans and their memory together (the config's `vram_gib`
+ *  of each; a card with no size leaves the total out). "" for fewer than two cards. */
+export function spanText(data: Obj | null, devices: string[]): string {
+  if (devices.length < 2) return "";
+  const cards = obj(data?.cards);
+  const sizes = devices.map((d) => obj(cards[d]).vram_gib);
+  const known = sizes.every((g) => typeof g === "number");
+  const total = known ? (sizes as number[]).reduce((a, b) => a + b, 0) : 0;
+  return `${devices.join("+")}${known ? ` · ${Number.isInteger(total) ? total : total.toFixed(1)} GiB` : ""}`;
+}
 
 /** The roles a layout card names (0.17.0): a one-role spec as a list of one, a list as written. */
 export function cardRoles(v: Json | undefined): Obj[] {
@@ -286,10 +316,15 @@ export function switchedRole(v: Json | undefined): Obj | null {
   return cardRoles(v).find((r) => r.keep !== true) ?? null;
 }
 
-/** A layout card in one line: a word, `engine/profile model`, or its roles joined with " + ". */
-export function cardSummary(v: Json | undefined): string {
+/** A layout card in one line: a word, `engine/profile model`, or its roles joined with " + ".
+ *  A server over several cards adds its span ("over A+B · 64 GiB" with `data`'s card sizes). */
+export function cardSummary(v: Json | undefined, data: Obj | null = null): string {
   if (typeof v === "string") return v;
-  const one = (r: Obj) => `${str(r.engine)}${str(r.profile) ? `/${str(r.profile)}` : ""}${str(r.model) ? ` ${str(r.model)}` : ""}`;
+  const one = (r: Obj) => {
+    const d = Array.isArray(r.devices) && r.devices.length > 1 ? r.devices.map((x) => String(x)) : [];
+    const span = d.length ? ` · over ${spanText(data, d)}` : "";
+    return `${str(r.engine)}${str(r.profile) ? `/${str(r.profile)}` : ""}${str(r.model) ? ` ${str(r.model)}` : ""}${span}`;
+  };
   if (!Array.isArray(v)) return one(obj(v));
   return v.map((x) => {
     const r = obj(x);
@@ -307,9 +342,26 @@ export function cardRuns(data: Obj | null, card: string): CardRun[] {
     for (const [cid, spec] of Object.entries(cards)) {
       let s: Obj | null = typeof spec === "object" ? switchedRole(spec) : spec === "same" ? prev : null;
       if (typeof spec === "object") prev = switchedRole(spec);
+      // a held card runs the server of the card that spans it
+      let heldBy: string | undefined;
+      if (spec === "held") {
+        const holder = Object.entries(cards).find(([h, hs]) => h !== cid && specDevices(hs).includes(cid));
+        if (holder) [heldBy, s] = [holder[0], switchedRole(holder[1])];
+      }
       if (cid !== card || !s) continue;
       const lanes = obj(obj(obj(engines[str(s.engine)]).profiles)[str(s.profile)]).lanes;
-      out.push({ layout: lid, title: str(obj(l).title), engine: str(s.engine), engineTitle: str(obj(engines[str(s.engine)]).title).trim() || str(s.engine), profile: str(s.profile), model: str(s.model), lanes: typeof lanes === "number" ? lanes : null });
+      const devices = Array.isArray(s.devices) && s.devices.length > 1 ? s.devices.map((x) => String(x)) : [];
+      out.push({
+        layout: lid,
+        title: str(obj(l).title),
+        engine: str(s.engine),
+        engineTitle: str(obj(engines[str(s.engine)]).title).trim() || str(s.engine),
+        profile: str(s.profile),
+        model: str(s.model),
+        lanes: typeof lanes === "number" ? lanes : null,
+        ...(devices.length ? { span: spanText(data, devices) } : {}),
+        ...(heldBy ? { heldBy } : {}),
+      });
       s = null;
     }
   }
@@ -434,6 +486,8 @@ export interface LayoutSlot {
   raw?: Json;
   /** A one-role list (`[{ role, engine, … }]`): the role, whose other keys are saved back. */
   role?: Obj;
+  /** One server over several cards (`devices`, its own card first): kept as written. */
+  devices?: string[];
 }
 export interface LayoutForm { id: string; title: string; description: string; mode: string; hidden: boolean; cards: Record<string, LayoutSlot> }
 
@@ -453,7 +507,8 @@ export function layoutForm(id: string, l: Json | undefined, cardIds: string[]): 
       cards[c] = { kind: "spec", engine: str(s.engine), profile: str(s.profile), model: str(s.model), role: s };
     } else if (typeof v === "object" && v !== null && !Array.isArray(v)) {
       const s = obj(v);
-      cards[c] = { kind: "spec", engine: str(s.engine), profile: str(s.profile), model: str(s.model) };
+      const devices = specDevices(v);
+      cards[c] = { kind: "spec", engine: str(s.engine), profile: str(s.profile), model: str(s.model), ...(devices.length ? { devices } : {}) };
     } else cards[c] = { kind: "kept", engine: "", profile: "", model: "", raw: v };
   }
   return { id, title: str(o.title), description: str(o.description), mode: str(o.mode), hidden: o.hidden === true, cards };
@@ -490,7 +545,7 @@ export function layoutValue(f: LayoutForm, original: Json | undefined): Obj {
     if (s.kind === "off" || s.kind === "same") cards[c] = s.kind;
     else if (s.kind === "kept" && s.raw !== undefined) cards[c] = s.raw;
     else if (s.kind === "spec" && s.role) cards[c] = [{ ...s.role, engine: s.engine, profile: s.profile, model: s.model.trim() }];
-    else if (s.kind === "spec") cards[c] = { engine: s.engine, profile: s.profile, model: s.model.trim() };
+    else if (s.kind === "spec") cards[c] = { engine: s.engine, profile: s.profile, model: s.model.trim(), ...(s.devices?.length ? { devices: s.devices } : {}) };
   }
   o.cards = cards;
   return o;

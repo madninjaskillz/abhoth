@@ -108,7 +108,13 @@ pub fn catalog(c: &ControlConfig) -> Value {
             let arts: Map<String, Value> = m
                 .artifacts
                 .iter()
-                .map(|(e, a)| (e.clone(), json!({"file": a.file, "id": a.served_id})))
+                .map(|(e, a)| {
+                    // its own VRAM: the model's `vramGiB` is the largest over its engines
+                    (
+                        e.clone(),
+                        json!({"file": a.file, "id": a.served_id, "vramGiB": a.vram_gib}),
+                    )
+                })
                 .collect();
             let vram = m.artifacts.values().map(|a| a.vram_gib).fold(0.0, f64::max);
             (
@@ -522,6 +528,22 @@ pub async fn serve(
 mod shim_backend_tests {
     use super::*;
     use crate::switch::callers::{Resolved, StaticCallers};
+
+    /// A two-card layout reaches the clients with its span (`devices`, B `held`) and each
+    /// artifact with its own VRAM, so they can budget it over both cards.
+    #[test]
+    fn the_catalog_carries_a_spans_devices_and_each_artifacts_vram() {
+        let c = crate::control::validate::tests::sample_tp();
+        let v = catalog(&c);
+        let p = &v["profiles"]["dense-tp"]["cards"];
+        assert_eq!(p["A"]["devices"], json!(["A", "B"]));
+        assert_eq!(p["B"], json!("held"));
+        assert_eq!(
+            v["models"]["dense"]["artifacts"]["ninfer"]["vramGiB"],
+            json!(22.5)
+        );
+        assert_eq!(v["engineProfiles"]["4lane"]["vramGiB"], json!(7.5));
+    }
 
     /// The key sets the live profiles API answers with (recorded read-only).
     const CARD_KEYS: &[&str] = &[

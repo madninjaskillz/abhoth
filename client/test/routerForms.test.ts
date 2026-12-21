@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   cardForm, cardRuns, cardSummary, cardValue, claudeForm, claudeValue, codexForm, codexValue, engineForm, engineValue, layoutForm, layoutValue, linesToMap, modelBadges, modelForm, modelValue,
-  sectionEdits, serverForm, serverValue, upstreamForm, upstreamValue, usedBy, validateCard, validateClaude, validateEngine, validateLayout, validateModel,
+  sectionEdits, serverForm, spanText, serverValue, upstreamForm, upstreamValue, usedBy, validateCard, validateClaude, validateEngine, validateLayout, validateModel,
   validateServer, validateUpstream, withDeployment, type Obj,
 } from "../src/features/router/forms/formModel.ts";
 import { pageUrl } from "../src/features/router/admin/session.ts";
@@ -248,4 +248,28 @@ test("D153: a new CPU card from a blank form; GPU cards keep no CPU fields", () 
   assert.equal(a.device, "gpu");
   const g = cardValue(a, (data.cards as Obj).A);
   for (const k of ["device", "ram_gib", "cores"]) assert.equal(k in g, false, k);
+});
+
+test("a layout with one server over A+B (devices, B held): the span and its memory together, devices kept on save", () => {
+  const l = { title: "Over both", cards: { A: { engine: "ninfer", profile: "4lane", model: "dense", devices: ["A", "B"] }, B: "held" } };
+  const two = { ...data, layouts: { ab: l } };
+  assert.equal(spanText(two, ["A", "B"]), "A+B · 64 GiB");
+  assert.equal(spanText(two, ["A"]), "", "one card is no span");
+  assert.equal(spanText({ cards: { A: { vram_gib: 32 } } }, ["A", "B"]), "A+B", "a card with no size leaves the total out");
+  assert.equal(cardSummary(l.cards.A, two), "ninfer/4lane dense · over A+B · 64 GiB");
+  assert.equal(cardSummary(l.cards.A), "ninfer/4lane dense · over A+B", "no card sizes: the span alone");
+  // card A runs it over both; held card B shows the same server, held by A
+  assert.deepEqual(cardRuns(two, "A"), [{ layout: "ab", title: "Over both", engine: "ninfer", engineTitle: "ninfer", profile: "4lane", model: "dense", lanes: 4, span: "A+B · 64 GiB" }]);
+  assert.deepEqual(cardRuns(two, "B"), [{ layout: "ab", title: "Over both", engine: "ninfer", engineTitle: "ninfer", profile: "4lane", model: "dense", lanes: 4, span: "A+B · 64 GiB", heldBy: "A" }]);
+  // the editor keeps devices (saving used to drop them, leaving B "held" by nobody)
+  const f = layoutForm("ab", l, ["A", "B"]);
+  assert.equal(f.cards.A.kind, "spec");
+  assert.deepEqual(f.cards.A.devices, ["A", "B"]);
+  assert.equal(f.cards.B.kind, "kept");
+  const v = layoutValue({ ...f, cards: { ...f.cards, A: { ...f.cards.A, profile: "2lane" } } }, l).cards as Obj;
+  assert.deepEqual(v.A, { engine: "ninfer", profile: "2lane", model: "dense", devices: ["A", "B"] });
+  assert.equal(v.B, "held");
+  // a one-card spec saves without devices
+  const one = layoutValue(layoutForm("x2", (data.layouts as Obj).x2, ["A", "B"]), (data.layouts as Obj).x2).cards as Obj;
+  assert.deepEqual(one.A, { engine: "ninfer", profile: "4lane", model: "dense" });
 });

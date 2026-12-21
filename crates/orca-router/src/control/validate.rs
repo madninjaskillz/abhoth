@@ -1194,7 +1194,7 @@ fn layouts(c: &ControlConfig, v: &mut Vec<Issue>) {
                     }
                 }
             }
-            fit_one(c, l, &card_id, &s, prof, art, &cp, v);
+            fit_one(c, l, &card_id, &s, prof, art, None, &cp, v);
         }
         for a in &l.aliases {
             if let Some(o) = alias_owner.insert(a, lid) {
@@ -1418,7 +1418,7 @@ fn check_roles(
             .or_else(|| art.map(|a| a.vram_gib + prof.map(|p| p.vram_gib).unwrap_or(0.0)));
         if !several && !r.keep {
             // one role: as a one-role spec (an error unless the layout says force)
-            fit_one(c, l, card_id, s, prof, art, cp, v);
+            fit_one(c, l, card_id, s, prof, art, r.vram_gib, cp, v);
         }
         // + the CUDA context and libraries each process carries beside its cap
         needs.push((what, need.map(|n| n + CUDA_CONTEXT_GIB)));
@@ -1516,9 +1516,12 @@ fn check_roles(
     }
 }
 
-/// One instance's fit: artifact + profile <= card memory - reserve - standing engines; an
-/// instance over several cards puts an even share on each of them. Over is an error unless
-/// the layout says `force = true`.
+/// One instance's fit: artifact + profile (or the role's `cap`) <= the memory of every card it
+/// runs over (its `devices`, held cards included), each less its reserve and its standing
+/// engines. Over is an error unless the layout says `force = true`. An instance over several
+/// cards that fits their sum but not an even share on one of them only warns: an engine that
+/// splits by layer (sFNX, llama.cpp) puts more on the roomier card; one that splits evenly
+/// (tensor parallel) would not fit.
 #[allow(clippy::too_many_arguments)]
 fn fit_one(
     c: &ControlConfig,
@@ -1527,34 +1530,73 @@ fn fit_one(
     s: &CardSpec,
     prof: Option<&EngineProfile>,
     art: Option<&Artifact>,
+    cap: Option<f64>,
     cp: &str,
     v: &mut Vec<Issue>,
 ) {
-    let over: Vec<String> = s.cards_on(card_id);
-    let n = over.len().max(1) as f64;
-    for d in &over {
-        let Some(dcard) = c.cards.get(d) else {
-            continue;
+    let (Some(prof), Some(a)) = (prof, art) else {
+        return;
+    };
+    let Some(room) = c.span_room(card_id, s, None) else {
+        return;
+    };
+    let need = cap.unwrap_or(a.vram_gib + prof.vram_gib);
+    let what = match cap {
+        Some(_) => "its vram_gib".to_string(),
+        None => format!("model {:.1} + profile {:.1}", a.vram_gib, prof.vram_gib),
+    };
+    if need > room.have + 1e-9 {
+        let msg = if room.spans() {
+            let parts: Vec<String> = room
+                .cards
+                .iter()
+                .map(|d| {
+                    let standing = if d.standing > 0.0 {
+                        format!(" - {:.1} standing", d.standing)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} {:.1} ({:.1} - {:.1} reserve{standing})",
+                        d.id, d.have, d.size, d.reserve
+                    )
+                })
+                .collect();
+            format!(
+                "needs {need:.1} GiB ({what}) but cards {} have {:.1} GiB together ({})",
+                room.label(),
+                room.have,
+                parts.join(" + ")
+            )
+        } else {
+            let d = &room.cards[0];
+            format!(
+                "needs {need:.1} GiB ({what}) but card `{}` has {:.1} GiB ({:.1} - {:.1} reserve)",
+                d.id, d.have, d.size, d.reserve
+            )
         };
-        if let (Some(vram), Some(prof), Some(a)) = (dcard.vram_gib, prof, art) {
-            let need = (a.vram_gib + prof.vram_gib) / n;
-            let have = vram - dcard.reserve_gib - c.standing_gib(d, None);
-            if need > have + 1e-9 {
-                let share = if n > 1.0 {
-                    format!(" over {} cards", over.len())
-                } else {
-                    String::new()
-                };
-                let msg = format!(
-                    "needs {need:.1} GiB (model {:.1} + profile {:.1}{share}) but card `{d}` has {have:.1} GiB ({vram:.1} - {:.1} reserve)",
-                    a.vram_gib, prof.vram_gib, dcard.reserve_gib
-                );
-                v.push(if l.force {
-                    Issue::warn(cp, format!("{msg}; allowed by force = true"))
-                } else {
-                    Issue::err(cp, msg)
-                });
-            }
+        v.push(if l.force {
+            Issue::warn(cp, format!("{msg}; allowed by force = true"))
+        } else {
+            Issue::err(cp, msg)
+        });
+        return;
+    }
+    if room.spans() {
+        let share = need / room.cards.len() as f64;
+        for d in room.cards.iter().filter(|d| share > d.have + 1e-9) {
+            v.push(Issue::warn(
+                cp,
+                format!(
+                    "fits over {} ({need:.1} of {:.1} GiB), but an even share ({share:.1} GiB) is \
+                     more than card `{}` has ({:.1} GiB): fine for an engine that splits by layer, \
+                     too much for one that splits evenly (tensor parallel)",
+                    room.label(),
+                    room.have,
+                    d.id,
+                    d.have
+                ),
+            ));
         }
     }
 }

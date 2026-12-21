@@ -798,6 +798,74 @@ impl ControlConfig {
             .sum()
     }
 
+    /// The memory an instance of `spec` on card `own` has to work with: every card it spans
+    /// (its `devices`, held cards included, else just `own`), each with its memory less its
+    /// reserve and the standing engines on it (`except` one engine), and their sum. Cards
+    /// that are unknown or have no size are left out. `None` when no card is left.
+    pub fn span_room(&self, own: &str, spec: &CardSpec, except: Option<&str>) -> Option<SpanRoom> {
+        let cards: Vec<SpanCard> = spec
+            .cards_on(own)
+            .into_iter()
+            .filter_map(|id| {
+                let cd = self.cards.get(&id)?;
+                let size = cd.memory_gib()?;
+                let standing = self.standing_gib(&id, except);
+                Some(SpanCard {
+                    have: size - cd.reserve_gib - standing,
+                    size,
+                    reserve: cd.reserve_gib,
+                    standing,
+                    id,
+                })
+            })
+            .collect();
+        (!cards.is_empty()).then(|| SpanRoom {
+            have: cards.iter().map(|c| c.have).sum(),
+            size: cards.iter().map(|c| c.size).sum(),
+            cards,
+        })
+    }
+}
+
+/// One card of a [`SpanRoom`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanCard {
+    pub id: String,
+    /// What is left for the instance: size - reserve - standing.
+    pub have: f64,
+    pub size: f64,
+    pub reserve: f64,
+    /// What the standing engines on it hold.
+    pub standing: f64,
+}
+
+/// The cards one instance runs over and the memory they give it together (a tensor-parallel
+/// or layer-split instance gets the memory of every card it spans).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpanRoom {
+    pub cards: Vec<SpanCard>,
+    /// The sum of the cards' `have`.
+    pub have: f64,
+    /// The sum of the cards' sizes.
+    pub size: f64,
+}
+
+impl SpanRoom {
+    /// "A" or "A+B".
+    pub fn label(&self) -> String {
+        self.cards
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>()
+            .join("+")
+    }
+
+    pub fn spans(&self) -> bool {
+        self.cards.len() > 1
+    }
+}
+
+impl ControlConfig {
     /// Every model alias as it resolves while `layout` is active (LAYOUTS-V2.md 9.1): the
     /// layout's own value, else the router-wide `[model_aliases]` default. In alias order
     /// (defaults first, then the layout's own aliases).

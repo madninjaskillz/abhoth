@@ -511,9 +511,9 @@ fn one_instance_over_two_cards() {
 }
 
 #[test]
-fn a_spanning_instance_is_fitted_per_card_share() {
+fn a_spanning_instance_gets_the_memory_of_every_card_it_spans() {
     // 22.5 + 7.5 = 30 GiB: over budget on one 17 GiB card (15.5 after the 1.5 reserve), fits
-    // as 15 GiB on each of two
+    // A+B's 31 GiB together
     let mut c = sample_tp();
     for k in ["A", "B"] {
         c.cards.get_mut(k).unwrap().vram_gib = Some(17.0);
@@ -526,13 +526,135 @@ fn a_spanning_instance_is_fitted_per_card_share() {
         "{:#?}",
         validate(&c)
     );
-    // ... but not when B has only 14.5 GiB
+    // B with 14.5 GiB: 30 of 30 fits A+B, but an even 15 GiB share is more than B has (a
+    // warning, not an error)
     c.cards.get_mut("B").unwrap().vram_gib = Some(16.0);
-    assert!(has(
-        &c,
-        "layouts.dense-tp.cards.A",
-        "over 2 cards) but card `B` has"
-    ));
+    let tp: Vec<Issue> = validate(&c)
+        .into_iter()
+        .filter(|i| i.path == "layouts.dense-tp.cards.A")
+        .collect();
+    assert_eq!(tp.len(), 1, "{tp:#?}");
+    assert_eq!(tp[0].level, Level::Warning);
+    assert!(
+        tp[0].message.contains("fits over A+B (30.0 of 30.0 GiB)")
+            && tp[0].message.contains("more than card `B` has (14.5 GiB)"),
+        "{tp:#?}"
+    );
+}
+
+#[test]
+fn a_spanning_instance_over_budget_across_both_cards() {
+    let mut c = sample_tp();
+    for k in ["A", "B"] {
+        c.cards.get_mut(k).unwrap().vram_gib = Some(15.0);
+    }
+    // 30 GiB over A+B's 13.5 + 13.5 = 27
+    let e = errors(&c);
+    let tp: Vec<&Issue> = e
+        .iter()
+        .filter(|i| i.path == "layouts.dense-tp.cards.A")
+        .collect();
+    assert_eq!(tp.len(), 1, "{e:#?}");
+    assert_eq!(
+        tp[0].message,
+        "needs 30.0 GiB (model 22.5 + profile 7.5) but cards A+B have 27.0 GiB together \
+         (A 13.5 (15.0 - 1.5 reserve) + B 13.5 (15.0 - 1.5 reserve))"
+    );
+    c.layouts.get_mut("dense-tp").unwrap().force = true;
+    assert!(
+        validate(&c)
+            .iter()
+            .any(|i| i.path == "layouts.dense-tp.cards.A"
+                && i.level == Level::Warning
+                && i.message.contains("allowed by force = true")),
+        "{:#?}",
+        validate(&c)
+    );
+}
+
+/// The live default's shape (swift-sfnx-ab-8, 2026-12-21): sFNX over two 32 GB cards with 26
+/// GiB of model and 26 of profile, 52 GiB in all. More than one card; fits both.
+#[test]
+fn a_52_gib_instance_over_two_32_gib_cards_fits() {
+    let mut c = sample_tp();
+    c.models
+        .get_mut("dense")
+        .unwrap()
+        .artifacts
+        .get_mut("ninfer")
+        .unwrap()
+        .vram_gib = 26.0;
+    c.engines
+        .get_mut("ninfer")
+        .unwrap()
+        .profiles
+        .get_mut("4lane")
+        .unwrap()
+        .vram_gib = 26.0;
+    let tp: Vec<Issue> = validate(&c)
+        .into_iter()
+        .filter(|i| i.path.starts_with("layouts.dense-tp"))
+        .collect();
+    assert!(tp.is_empty(), "{tp:#?}");
+    // the one-card layouts of the same model are over
+    assert!(has(&c, "layouts.dense-x2.cards.A", "needs 52.0 GiB"));
+    let room = c
+        .span_room(
+            "A",
+            &c.resolve_layout("dense-tp").unwrap()[0].1.clone().unwrap(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        (room.label(), room.have, room.size),
+        ("A+B".into(), 61.0, 64.0)
+    );
+}
+
+#[test]
+fn a_standing_engine_on_the_held_card_comes_off_the_span() {
+    let mut c = sample_tp();
+    c.models
+        .get_mut("dense")
+        .unwrap()
+        .artifacts
+        .get_mut("ninfer")
+        .unwrap()
+        .vram_gib = 44.5;
+    // 44.5 + 7.5 = 52 of A 30.5 + B 30.5 = 61: fits
+    let tp = |c: &ControlConfig| -> Vec<Issue> {
+        validate(c)
+            .into_iter()
+            .filter(|i| i.path == "layouts.dense-tp.cards.A")
+            .collect()
+    };
+    assert!(tp(&c).is_empty(), "{:#?}", tp(&c));
+    // a second role on held card B: a standing engine holding 10 GiB there
+    let e = c.engines.get_mut("strata").unwrap();
+    e.lifecycle = Some(Lifecycle::Standing);
+    e.memory_gib = Some(10.0);
+    e.port = PerCard::Each([("B".to_string(), 8091)].into_iter().collect());
+    let i = tp(&c);
+    assert_eq!(i.len(), 1, "{i:#?}");
+    assert_eq!(i[0].level, Level::Error);
+    assert!(
+        i[0].message
+            .contains("but cards A+B have 51.0 GiB together")
+            && i[0]
+                .message
+                .contains("B 20.5 (32.0 - 1.5 reserve - 10.0 standing)"),
+        "{i:#?}"
+    );
+    // 6 GiB there leaves 30.5 + 24.5 = 55: fits again (B's even 26 GiB share is more than its
+    // 24.5, a warning)
+    c.engines.get_mut("strata").unwrap().memory_gib = Some(6.0);
+    let i = tp(&c);
+    assert!(i.iter().all(|i| i.level == Level::Warning), "{i:#?}");
+    assert!(
+        i.iter()
+            .any(|i| i.message.contains("more than card `B` has (24.5 GiB)")),
+        "{i:#?}"
+    );
 }
 
 // ── LAYOUTS-V2.md 4.1 / 4.4: model aliases per layout, model cards ──────────────────────────
@@ -851,4 +973,28 @@ fn the_drafted_model_cards_fit_the_schema() {
     ))
     .expect("a card parses");
     assert_eq!(c.models["dense"].card.as_ref().unwrap().sizes, ["1:1"]);
+}
+
+/// Inventory's "Where it runs now" (on-demand placement is one card): a model too big for one
+/// card says that a layout runs it over A+B, with their memory together.
+#[test]
+fn placement_names_the_layout_that_spans_a_model_too_big_for_one_card() {
+    let mut c = sample_tp();
+    c.models
+        .get_mut("dense")
+        .unwrap()
+        .artifacts
+        .get_mut("ninfer")
+        .unwrap()
+        .vram_gib = 44.5;
+    let p = crate::control::inventory::place(&c, "dense", &Default::default());
+    let a = p.iter().find(|o| o.card == "A").unwrap();
+    assert!(!a.ok, "{a:#?}");
+    assert!(
+        a.why
+            .iter()
+            .any(|w| w.contains("needs 52.0 GiB with ninfer/4lane")
+                && w.contains("layout dense-tp runs it over A+B (61.0 GiB)")),
+        "{a:#?}"
+    );
 }

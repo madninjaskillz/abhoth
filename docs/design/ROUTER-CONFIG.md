@@ -1546,6 +1546,14 @@ the card's other roles (vxd: short of room it streams weights from RAM instead o
   not known to run the role's kind or not in the card's `allowed` list. **Over budget only warns**
   (decided): the switch tries, and a role that fails to start rolls back.
 - a one-role list is checked like a one-role spec (over budget is an error unless `force = true`).
+- one server over several cards (`devices = ["A", "B"]`, the others `"held"`; 0.17.19) is
+  budgeted against all of them together: model + profile (or the role's `vram_gib`) <= the sum
+  over its cards of size - `reserve_gib` - the standing engines there (a standing engine on a
+  held card comes off that card). Over the sum is an error unless `force = true`. Within the sum
+  but over an even share on one card only warns (an engine that splits by layer, sFNX or
+  llama.cpp, fits; one that splits evenly, tensor parallel, would not). The per-role template
+  variables (`{vram_cap_mib}`, `{vram_fraction}`…) stay per card: an even share of the cap on
+  each. The admin UI and the profile list show such a card as its span, "A+B · 64 GiB".
 
 **Plans** list every role (`roles` beside `cards` in `GET /admin/api/plan`): `keep`, `start`,
 `stop` or `restart`, before and after, its `vram_gib`, and `order`, its place in the card's start

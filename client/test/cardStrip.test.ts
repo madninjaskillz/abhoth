@@ -1,7 +1,7 @@
 // The chat's card strip and card panel (cardStrip.ts has no imports).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cardChips, cardLabel, cardState, cloudLine, ctxLabel, dotOf, kindsText, panelRows, panelTitle, phoneSummary, type StripDoc } from "../src/features/chat/cardStrip.ts";
+import { cardChips, cardLabel, spanLabel, cardState, cloudLine, ctxLabel, dotOf, kindsText, panelRows, panelTitle, phoneSummary, type StripDoc } from "../src/features/chat/cardStrip.ts";
 
 // DeepThought as the proposal's picture has it (section 2.1), as a router from 0.16.89 lists it.
 const doc: StripDoc = {
@@ -91,4 +91,22 @@ test("helpers", () => {
   assert.equal(cardLabel({ id: "A", online: true }), "GPU");
   assert.equal(cardLabel({ id: "A", online: true, memoryGib: 16 }), "GPU 16 GB");
   assert.equal(cardLabel({ id: "CPU", online: true, device: "cpu" }), "CPU");
+});
+
+test("one server over A+B: the card that spans says A+B and their memory together", () => {
+  const ab: StripDoc = {
+    models: [{ id: "swift", title: "Swift", kind: "local" }],
+    cards: [
+      { id: "A", label: "V100-SXM3", memoryGib: 32, device: "gpu", engine: "sfnx", model: "swift", modelTitle: "Swift", online: true, state: "serving", lanes: 8 },
+      { id: "B", label: "V100-PCIe 32GB", memoryGib: 32, device: "gpu", engine: "sfnx", model: "swift", modelTitle: "Swift", online: true, state: "serving", heldBy: "A" },
+      { id: "C", label: "V100-SXM2", memoryGib: 16, device: "gpu", online: false, state: "service", services: ["ComfyUI"] },
+    ],
+  };
+  assert.equal(spanLabel(ab, ab.cards![0]), "A+B · 64 GB");
+  assert.equal(spanLabel(ab, ab.cards![1]), null, "the held card is not the span's owner");
+  assert.equal(spanLabel(ab, ab.cards![2]), null);
+  const rows = panelRows(ab);
+  assert.equal(rows[0].label, "V100-SXM3 32 GB · A+B · 64 GB");
+  assert.equal(rows[1].label, "V100-PCIe 32GB");
+  assert.equal(rows[1].state, "serving with card A");
 });

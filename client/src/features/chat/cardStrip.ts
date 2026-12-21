@@ -78,6 +78,16 @@ export function cardLabel(c: StripCard): string {
   return mem && !/\d\s*G(i)?B/i.test(label) ? `${label} ${mem}` : label;
 }
 
+/** One server over several cards: "A+B · 64 GB" on the card whose server spans the others
+ *  (the cards that say `heldBy` it), with their memory together; null for a card on its own. */
+export function spanLabel(doc: StripDoc, c: StripCard): string | null {
+  const held = (doc.cards ?? []).filter((h) => h.heldBy === c.id && h.id !== c.id);
+  if (!held.length) return null;
+  const all = [c, ...held];
+  const gib = all.every((x) => x.memoryGib && x.memoryGib > 0) ? all.reduce((a, x) => a + (x.memoryGib ?? 0), 0) : 0;
+  return `${all.map((x) => x.id).join("+")}${gib ? ` · ${Math.round(gib)} GB` : ""}`;
+}
+
 /** The card's state word, from the router's (older routers: online or not). */
 export function dotOf(c: StripCard): Dot {
   switch (c.state) {
@@ -132,7 +142,7 @@ export function cardState(c: StripCard): string {
 export interface PanelRow {
   id: string;
   dot: Dot;
-  /** "V100-SXM3 32 GB". */
+  /** "V100-SXM3 32 GB"; a server over several cards adds its span: "V100-SXM3 32 GB · A+B · 64 GB". */
   label: string;
   /** "Qwen4 35B-A3B (Q8)" or "ComfyUI: images, video". */
   runs: string;
@@ -157,7 +167,7 @@ export function panelRows(doc: StripDoc): PanelRow[] {
     return {
       id: c.id,
       dot: dotOf(c),
-      label: cardLabel(c),
+      label: [cardLabel(c), spanLabel(doc, c)].filter(Boolean).join(" · "),
       runs,
       engine: modelOf(c) ? engineOf(c) : "",
       lanes: modelOf(c) && c.lanes ? `${c.lanes} ${c.lanes === 1 ? "lane" : "lanes"}` : null,

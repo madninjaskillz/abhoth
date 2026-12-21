@@ -8,7 +8,7 @@ import { Cable, Cpu, Layers, Loader2, Server } from "lucide-react";
 import { Badge, Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/misc";
 import { RouterApiError, routerApi } from "../routerApi";
 import {
-  AGENT_MODES, DRIVERS, EXEC_KINDS, cardForm, cardRuns, cardSummary, cardValue, engineForm, engineValue, ids, layoutForm, layoutValue, obj, removeEdits,
+  AGENT_MODES, DRIVERS, EXEC_KINDS, cardForm, cardRuns, cardSummary, cardValue, spanText, engineForm, engineValue, ids, layoutForm, layoutValue, obj, removeEdits,
   sectionEdits, serverForm, serverValue, str, usedBy, validateCard, validateEngine, validateLayout, validateServer,
   type CardForm, type ConfigData, type EngineForm, type Errors, type FormEdit, type LayoutForm, type Obj, type ServerForm,
 } from "./formModel";
@@ -196,7 +196,7 @@ function CardRow({ id, c, data, onEdit, onRemove }: { id: string; c: Obj; data: 
         </div>
         {runs.length > 0 && (
           <div className="text-muted-foreground">
-            {runs.map((r) => `${r.layout}: ${r.engineTitle}/${r.profile}${r.lanes ? ` (${r.lanes} lanes)` : ""} ${r.model}`).join(" · ")}
+            {runs.map((r) => `${r.layout}: ${r.heldBy ? `held by ${r.heldBy}: ` : ""}${r.engineTitle}/${r.profile}${r.lanes ? ` (${r.lanes} lanes)` : ""} ${r.model}${r.span ? ` · over ${r.span}` : ""}`).join(" · ")}
           </div>
         )}
       </div>
@@ -306,7 +306,7 @@ function CardDialog({ state, existing, servers, data, busy, error, onClose, onSu
         <div className="rounded-md border p-2 text-xs" data-testid="card-runs">
           <div className="mb-1 font-medium">In the layouts</div>
           {runs.map((r) => (
-            <div key={r.layout} className="flex gap-2"><span className="font-mono">{r.layout}</span><span className="text-muted-foreground" title={r.engine}>{r.engineTitle} / {r.profile}{r.lanes ? ` · ${r.lanes} lanes` : ""} · {r.model}</span></div>
+            <div key={r.layout} className="flex gap-2"><span className="font-mono">{r.layout}</span><span className="text-muted-foreground" title={r.engine}>{r.heldBy ? `held by ${r.heldBy}: ` : ""}{r.engineTitle} / {r.profile}{r.lanes ? ` · ${r.lanes} lanes` : ""} · {r.model}{r.span ? ` · over ${r.span}` : ""}</span></div>
           ))}
         </div>
       )}
@@ -468,7 +468,7 @@ function LayoutsSection({ d, submit, busy, error, focus }: SectionProps & { focu
             <div className="min-w-0 flex-1 text-xs">
               <div className="text-sm font-medium">{str(lo.title) || lid} <span className="font-mono text-xs text-muted-foreground">{lid}</span>{lo.hidden === true && <Badge variant="outline" className="ml-1">hidden</Badge>}</div>
               <div className="text-muted-foreground">
-                {Object.entries(obj(lo.cards)).map(([c, s]) => `${c}: ${cardSummary(s)}`).join(" · ")}
+                {Object.entries(obj(lo.cards)).map(([c, s]) => `${c}: ${cardSummary(s, data)}`).join(" · ")}
               </div>
               {Object.keys(own).length > 0 && (
                 <div className="font-mono text-muted-foreground" data-testid="layout-row-aliases">
@@ -587,9 +587,15 @@ function LayoutDialog({ state, existing, data, served, busy, error, onClose, onS
                 ) : s.kind === "kept" ? (
                   <span className="col-span-3 truncate text-xs text-muted-foreground" data-testid="layout-card-kept" title={cardSummary(s.raw)}>
                     {cardSummary(s.raw)}{Array.isArray(s.raw) ? " · several roles: edit in the config text" : ""}
+                    {s.raw === "held" && Object.entries(f.cards).filter(([h, hs]) => h !== c && hs.devices?.includes(c)).map(([h]) => ` by ${h}'s server`)}
                   </span>
                 ) : <span className="col-span-3" />}
               </div>
+              {s.kind === "spec" && s.devices && (
+                <div className="pl-11 text-[11px] text-muted-foreground" data-testid="layout-card-span">
+                  One server over {spanText(data, s.devices)}: its VRAM is budgeted against all of them.
+                </div>
+              )}
               {errs[`cards.${c}`] && <div className="pl-11 text-[11px] text-destructive">{errs[`cards.${c}`]}</div>}
             </div>
           );

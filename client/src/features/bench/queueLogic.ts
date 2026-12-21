@@ -11,7 +11,29 @@ export const CARDS = ["A", "B"] as const;
 const CARD_VRAM = 32;
 const RESERVE = 1.5;
 
-export type Pick = { engine: string; engineProfile: string; model: string };
+/** `devices`: one server over several cards (its own first); its budget is all of them. */
+export type Pick = { engine: string; engineProfile: string; model: string; devices?: string[] };
+
+/** What a card gives a server: its VRAM less what stays free. */
+const cardRoom = () => CARD_VRAM - RESERVE;
+
+/** The cards a pick runs on: its `devices` when it spans several, else `card`. */
+export function pickCards(card: string, p: Pick): string[] {
+  return p.devices && p.devices.length > 1 ? p.devices : [card];
+}
+
+/** The size of these cards together (GiB), for "A+B · 64 GiB". */
+export function spanGib(cards: string[]): number {
+  return cards.length * CARD_VRAM;
+}
+
+/** A profile's server over several cards ({A: {…, devices: [A, B]}, B: "held"}), or null. */
+export function spanOf(cards: Record<string, CardPick | null> | null | undefined): { card: string; cards: string[]; pick: Pick } | null {
+  for (const [card, v] of Object.entries(cards ?? {})) {
+    if (v && typeof v === "object" && v.devices && v.devices.length > 1) return { card, cards: v.devices, pick: v };
+  }
+  return null;
+}
 /** A dimension filter: a value, or ALL. engine may also be OFF (the card is off). */
 export interface CardFilter {
   engine: string;
@@ -66,7 +88,12 @@ export function pickProblem(d: ProfileList | undefined, card: string, p: Pick): 
   const only = allowedEngineProfiles(d, p.model, p.engine);
   if (only && !only.includes(p.engineProfile)) return `card ${card}: ${p.model} runs on ${p.engine} only with ${only.join(", ")}, not ${p.engineProfile}`;
   const need = (art.vramGiB ?? m.vramGiB ?? 0) + (ep.vramGiB ?? 0);
-  if (need > CARD_VRAM - RESERVE) return `card ${card}: needs about ${need.toFixed(1)} GiB by our rough estimate, more than the card has to spare`;
+  // one server over several cards gets the memory of all of them
+  const on = pickCards(card, p);
+  if (need > on.length * cardRoom())
+    return on.length > 1
+      ? `cards ${on.join("+")}: needs about ${need.toFixed(1)} GiB by our rough estimate, more than the ${on.length} cards have to spare together`
+      : `card ${card}: needs about ${need.toFixed(1)} GiB by our rough estimate, more than the card has to spare`;
   return null;
 }
 
@@ -117,7 +144,7 @@ export function hiddenModels(d: ProfileList | undefined, card: string, engine: s
 export function cardsOf(d: ProfileList | undefined, profile: string | null | undefined): Record<string, Pick | null> | null {
   const cards = profile ? d?.profiles?.[profile]?.cards : null;
   if (!cards) return null;
-  const norm = (v: CardPick | null | undefined): Pick | null => (!v || v === OFF || v === "same" ? null : v);
+  const norm = (v: CardPick | null | undefined): Pick | null => (!v || v === OFF || v === "same" || v === "held" ? null : v);
   const a = norm(cards.A);
   return { A: a, B: cards.B === "same" ? a : norm(cards.B) };
 }

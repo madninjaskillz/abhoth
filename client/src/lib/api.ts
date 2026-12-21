@@ -414,7 +414,7 @@ export interface LayoutDefinition {
 }
 
 /** Per card: an engine, one of its engine profiles, and a model with an artifact for that engine; or off / same as A. */
-export type CardPick = { engine: string; engineProfile: string; model: string } | "off" | "same";
+export type CardPick = { engine: string; engineProfile: string; model: string; devices?: string[] } | "off" | "same" | "held";
 
 export interface EngineInfo {
   title?: string | null;

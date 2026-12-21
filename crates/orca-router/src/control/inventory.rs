@@ -272,11 +272,25 @@ pub fn place(c: &ControlConfig, model: &str, pin: &Pin) -> Vec<CardOption> {
             }
             let (profile, need, fits) = chosen.expect("profiles is not empty");
             if !fits {
-                let msg = format!(
+                let mut msg = format!(
                     "needs {:.1} GiB with {eid}/{profile}; card {cid} has {:.1} GiB free",
                     need,
                     room.unwrap_or(0.0)
                 );
+                // too big for one card, but a layout runs it over several: say so (an
+                // on-demand load is one card; the layout gets the memory of all of them)
+                if let Some((lid, span)) = spanning_layout(c, cid, eid, &profile, model)
+                    && need <= span.have + 1e-9
+                {
+                    msg = format!(
+                        "needs {need:.1} GiB with {eid}/{profile}: more than card {cid}'s {:.1} GiB \
+                         free, so it is not loaded on one card on request; layout {lid} runs it \
+                         over {} ({:.1} GiB)",
+                        room.unwrap_or(0.0),
+                        span.label(),
+                        span.have
+                    );
+                }
                 if pin.pinned() {
                     warn.push(msg);
                 } else {
@@ -314,6 +328,30 @@ pub fn place(c: &ControlConfig, model: &str, pin: &Pin) -> Vec<CardOption> {
     }
     out.sort_by(|a, b| b.ok.cmp(&a.ok).then(a.rank.cmp(&b.rank)));
     out
+}
+
+/// A layout that runs `model` on `engine`/`profile` as one instance over several cards, one
+/// of them `card`, with the memory those cards give it together.
+fn spanning_layout(
+    c: &ControlConfig,
+    card: &str,
+    engine: &str,
+    profile: &str,
+    model: &str,
+) -> Option<(String, super::schema::SpanRoom)> {
+    c.layouts.iter().find_map(|(lid, l)| {
+        c.resolve_cards(l).into_iter().find_map(|(own, s)| {
+            let s = s?;
+            (s.engine == engine
+                && s.profile == profile
+                && s.model == model
+                && s.devices.len() > 1
+                && s.devices.iter().any(|d| d == card))
+            .then(|| c.span_room(&own, &s, Some(engine)))
+            .flatten()
+            .map(|r| (lid.clone(), r))
+        })
+    })
 }
 
 fn round1(x: f64) -> f64 {

@@ -2,7 +2,7 @@
 // (queueLogic.ts), run by plain node.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ALL, OFF, allowedEngineProfiles, engineProfileOptions, expand, hiddenModels, matches, modelOptions, modeOfResult, pickProblem, picksFor, profileOfResult, type Selection } from "../src/features/bench/queueLogic.ts";
+import { ALL, OFF, allowedEngineProfiles, cardsOf, spanGib, spanOf, engineProfileOptions, expand, hiddenModels, matches, modelOptions, modeOfResult, pickProblem, picksFor, profileOfResult, type Selection } from "../src/features/bench/queueLogic.ts";
 
 const suites = [
   { name: "smoke", arms: [], tasks: ["t1"], reps: 1 },
@@ -152,4 +152,28 @@ test("All expansion skips combos the server refuses", () => {
   // same on both cards, explicit refused combo -> nothing to add
   assert.equal(expand({ ...base, source: "build", A: inkOn("llamacpp-3slot"), mode: "auto" }, suites, di).length, 0);
   assert.equal(expand({ ...base, source: "build", A: inkOn("llamacpp-inkling-2x128k"), mode: ALL }, suites, di).length, 4);
+});
+
+test("one server over A+B has the VRAM of both cards; over that is still too much", () => {
+  const two = {
+    ...(d as object),
+    engineProfiles: { ...(d as { engineProfiles: object }).engineProfiles, "sfnx-2card": { engine: "sfnx", slots: 8, vramGiB: 26 } },
+    engines: { ...(d as { engines: object }).engines, sfnx: {} },
+    models: { ...(d as { models: object }).models, swift: { vision: true, vramGiB: 30, artifacts: { sfnx: { file: "/m/swift", vramGiB: 26 } } } },
+  } as never;
+  const swift = { engine: "sfnx", engineProfile: "sfnx-2card", model: "swift" };
+  // 26 + 26 = 52 GiB: more than one card's 30.5
+  assert.match(pickProblem(two, "A", swift)!, /^card A: needs about 52\.0 GiB/);
+  // ... and within A+B's 61
+  assert.equal(pickProblem(two, "A", { ...swift, devices: ["A", "B"] }), null);
+  // over both cards' 61 is still too much
+  const big = { ...(two as object), engineProfiles: { ...(two as { engineProfiles: object }).engineProfiles, "sfnx-2card": { engine: "sfnx", slots: 8, vramGiB: 40 } } } as never;
+  assert.match(pickProblem(big, "A", { ...swift, devices: ["A", "B"] })!, /^cards A\+B: needs about 66\.0 GiB .* the 2 cards have to spare together/);
+  // a profile over A+B: its span and size; B held is not a pick of its own
+  const cards = { A: { ...swift, devices: ["A", "B"] }, B: "held" as const };
+  assert.deepEqual(spanOf(cards), { card: "A", cards: ["A", "B"], pick: cards.A });
+  assert.equal(spanGib(["A", "B"]), 64);
+  assert.equal(spanOf({ A: swift, B: "same" }), null);
+  const withSpan = { ...(two as object), profiles: { ab: { client: {}, fits: true, cards } } } as never;
+  assert.deepEqual(cardsOf(withSpan, "ab"), { A: cards.A, B: null });
 });

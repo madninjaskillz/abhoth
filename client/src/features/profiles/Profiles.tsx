@@ -7,7 +7,7 @@ import { api, type CardPick, type LayoutDefinition, type ProfileInfo, type Profi
 import { menuRow } from "@/components/ui/misc";
 import { cn } from "@/lib/utils";
 import { isAdmin } from "@/lib/auth";
-import { engineProfileOptions, hiddenModels, modelOptions, pickProblem } from "@/features/bench/queueLogic";
+import { engineProfileOptions, hiddenModels, modelOptions, pickProblem, spanGib, spanOf } from "@/features/bench/queueLogic";
 
 /**
  * Inference profiles: a profile names a server layout (what runs on each GPU of the inference box)
@@ -258,11 +258,14 @@ export function ServerLayoutControl({ narrow, menu }: { narrow?: boolean; menu?:
   );
 }
 
-/** "A: dense-pi-abl on ninfer-gaps-4lane · B: same". */
+/** "A: dense-pi-abl on ninfer-gaps-4lane · B: same"; one server over both cards:
+ *  "A+B · 64 GiB: swift on sfnx-swift-2card (one server)". */
 export function cardsText(p: ProfileInfo | undefined | null): string {
   const c = p?.cards;
   if (!c) return p?.bridge ? "no cards (CLI bridge)" : "";
-  const one = (v: CardPick | null | undefined) => (!v || v === "off" ? "off" : v === "same" ? "same as A" : `${v.model} on ${v.engineProfile}`);
+  const span = spanOf(c);
+  if (span) return `${span.cards.join("+")} · ${spanGib(span.cards)} GiB: ${span.pick.model} on ${span.pick.engineProfile} (one server)`;
+  const one = (v: CardPick | null | undefined) => (!v || v === "off" ? "off" : v === "same" ? "same as A" : v === "held" ? "held" : `${v.model} on ${v.engineProfile}`);
   return `A: ${one(c.A)} · B: ${one(c.B)}`;
 }
 
