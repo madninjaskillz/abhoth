@@ -151,6 +151,11 @@ pub struct ProjectManager {
     pub profiles: EngineChoiceStore,
     /// Each project's agent mode; none = its profile's own.
     pub modes: EngineChoiceStore,
+    /// Each project's team (docs/design/TEAMS.md): `<user id>/<team id>`; none = its owner's
+    /// last chosen team.
+    pub teams: EngineChoiceStore,
+    /// The users' teams: `<state>/teams/<user id>/` (`local/` without a user).
+    pub teams_dir: PathBuf,
     /// Each project's overridden settings (D157), and registered values such as its tool set.
     pub overrides: OverrideStore,
     /// The GitHub sign-in (the "Clone from GitHub" wizard), whose access token projects linked
@@ -185,6 +190,8 @@ impl ProjectManager {
             engines: EngineChoiceStore::engines(&dir),
             profiles: EngineChoiceStore::new(&dir, "project-profiles.json", ""),
             modes: EngineChoiceStore::new(&dir, "project-modes.json", ""),
+            teams: EngineChoiceStore::new(&dir, "project-teams.json", ""),
+            teams_dir: dir.join("teams"),
             overrides: OverrideStore::new(&dir),
             store,
             factory,
@@ -395,6 +402,7 @@ impl ProjectManager {
         self.engines.remove(id);
         self.profiles.remove(id);
         self.modes.remove(id);
+        self.teams.remove(id);
         self.overrides.remove(id);
         if let Some(k) = &self.sessions {
             k.forget(id);
@@ -438,6 +446,9 @@ impl ProjectManager {
             if let Some(mode) = self.modes.get(&info.id).filter(|m| !m.is_empty()) {
                 session.set_preferred_mode(Some(&mode));
             }
+            if let Some((_, team)) = self.project_team(&info) {
+                session.set_preferred_team(Some(Arc::new(team)));
+            }
             let applied = self.overrides.get(&info.id).applied();
             if !applied.is_empty() {
                 session.set_overrides(applied);
@@ -470,6 +481,35 @@ impl ProjectManager {
         self.listeners
             .emit(ProjectEvent::RuntimeCreated(rt.clone()));
         rt
+    }
+
+    /// A user's teams (docs/design/TEAMS.md); `None`: the server's own (no accounts).
+    pub fn team_store(&self, user: Option<i64>) -> orca_core::orchestration::teams::TeamStore {
+        let dir = match user {
+            Some(u) => u.to_string(),
+            None => "local".to_string(),
+        };
+        orca_core::orchestration::teams::TeamStore::new(self.teams_dir.join(dir))
+    }
+
+    /// A project's chosen team ref as `(user, team id)`: its own choice, else its owner's last
+    /// chosen team. None: none chosen (the starter team and its team files, as before teams).
+    pub fn project_team_ref(&self, info: &ProjectInfo) -> Option<(Option<i64>, String)> {
+        if let Some(v) = self.teams.get(&info.id).filter(|v| !v.is_empty()) {
+            return parse_team_ref(&v);
+        }
+        let owner = info.owner?;
+        Some((Some(owner), self.team_store(Some(owner)).selected()?))
+    }
+
+    /// [`Self::project_team_ref`] resolved: (its ref, the team). A deleted team: None.
+    pub fn project_team(
+        &self,
+        info: &ProjectInfo,
+    ) -> Option<((Option<i64>, String), orca_core::orchestration::teams::Team)> {
+        let r = self.project_team_ref(info)?;
+        let team = self.team_store(r.0).resolve(&r.1)?;
+        Some((r, team))
     }
 
     /// Runtimes created so far (the server forwards their events).
@@ -525,4 +565,23 @@ pub fn expand_env(s: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// `<user id>/<team id>` (an empty user: the server's own) as stored per project.
+pub fn team_ref_text(user: Option<i64>, team: &str) -> String {
+    format!("{}/{team}", user.map(|u| u.to_string()).unwrap_or_default())
+}
+
+/// The other way round; None for a malformed value.
+pub fn parse_team_ref(v: &str) -> Option<(Option<i64>, String)> {
+    let (u, t) = v.split_once('/')?;
+    if t.is_empty() {
+        return None;
+    }
+    let user = if u.is_empty() {
+        None
+    } else {
+        Some(u.parse::<i64>().ok()?)
+    };
+    Some((user, t.to_string()))
 }

@@ -19,6 +19,7 @@ pub mod repetition;
 pub mod slot_provider;
 pub mod step_budget;
 pub mod team;
+pub mod teams;
 pub mod transcript;
 pub mod types;
 pub mod workflow;

@@ -238,6 +238,23 @@ pub trait LiveSession: Send + Sync {
 
     fn set_preferred_mode(&self, _mode: Option<&str>) {}
 
+    /// The team Team mode runs on (docs/design/TEAMS.md; `None`: the starter team and its team
+    /// files). The session is made again with it before its next turn, as for a mode change.
+    async fn set_team(
+        &self,
+        _team: Option<Arc<orca_core::orchestration::teams::Team>>,
+    ) -> LiveEngineResult {
+        engine_result(
+            false,
+            "",
+            Some("This session's team is set where it was started."),
+        )
+    }
+
+    /// [`Self::set_team`] without refusing during a turn (it applies before the next one): the
+    /// project's choice when its session is made, or the chosen team saved again.
+    fn set_preferred_team(&self, _team: Option<Arc<orca_core::orchestration::teams::Team>>) {}
+
     /// The model this session asks for from its next request, as `/model <name>` in the CLI
     /// does: this session only, never saved to config.json (`lmStudio.models` stays the
     /// default). `None` goes back to the default. Nothing is sent to the model server here.

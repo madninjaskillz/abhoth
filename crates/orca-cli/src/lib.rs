@@ -297,9 +297,12 @@ pub fn wire_agents(
         .into_iter()
         .map(|d| d.name)
         .collect();
-    // The starter team (LAYOUTS-V2.md 4.3), offered in Team mode; files of the same name replace
-    // its members.
-    types.set_team(orca_core::orchestration::team::starter_team(Some(&names)));
+    // The session's chosen team (docs/design/TEAMS.md); else the starter team (LAYOUTS-V2.md
+    // 4.3), whose members team files of the same name replace. Offered in Team mode.
+    match &config.agent.selected_team {
+        Some(team) => types.set_owned_team(team.definitions(Some(&names))),
+        None => types.set_team(orca_core::orchestration::team::starter_team(Some(&names))),
+    }
     if let Some(dir) = config_dir {
         let custom = CustomAgentLoader::discover_agents(dir, &cwd, Some(&names), &mut |w| {
             tracing::warn!("{w}");
@@ -846,8 +849,18 @@ pub async fn main_with_args(mut raw: Vec<String>) -> Result<i32> {
             return Ok(2);
         }
     }
-    // Team mode (LAYOUTS-V2.md 9.1): the session starts on the Lead's model (the `lead` alias
-    // resolved by the router); /model still picks another for this session.
+    // Team mode: the team chosen last in this machine's store (<config>/teams/selected.json,
+    // docs/design/TEAMS.md); none chosen: the starter team and its team files, as before.
+    if !args.demo_mode
+        && orca_core::agent::policies::is_team_lead(&manager.config)
+        && manager.config.agent.selected_team.is_none()
+        && let Some(team) =
+            orca_core::orchestration::teams::TeamStore::local(&config_dir).selected_team()
+    {
+        manager.config.agent.selected_team = Some(std::sync::Arc::new(team));
+    }
+    // Team mode (LAYOUTS-V2.md 9.1): the session starts on the Lead's model (the team's lead
+    // model, else the `lead` alias resolved by the router); /model still picks another.
     if router_mode && !args.demo_mode && orca_core::agent::policies::is_team_lead(&manager.config) {
         let name = orca_core::orchestration::team::lead_model_name(&manager.config, &config_dir);
         if let Some(lead) = orca_core::router_mode::team_lead_model(&manager.config, &name).await {

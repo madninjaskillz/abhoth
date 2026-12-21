@@ -486,8 +486,10 @@ pub async fn run_with(
                 let tabs: Arc<Mutex<Option<Arc<crate::agent_host::WebAgentHost>>>> =
                     Arc::new(Mutex::new(None));
                 let tabs_for_rebuild = tabs.clone();
-                let rebuild: orca_webui::native::RebuildFn =
-                    Arc::new(move |profile: Option<String>, mode: Option<String>| {
+                let rebuild: orca_webui::native::RebuildFn = Arc::new(
+                    move |profile: Option<String>,
+                          mode: Option<String>,
+                          team: Option<orca_webui::native::TeamRef>| {
                         let (base, keep, q, dir, sc, tabs) = (
                             base.clone(),
                             keep.clone(),
@@ -497,8 +499,10 @@ pub async fn run_with(
                             tabs_for_rebuild.clone(),
                         );
                         Box::pin(async move {
-                            let (config, overlay) =
+                            let (mut config, overlay) =
                                 config_for(&base, profile.as_deref(), mode.as_deref()).await?;
+                            // The project's team (docs/design/TEAMS.md): its Lead and members.
+                            config.agent.selected_team = team;
                             let (mut session, svc) = browser_session(&config, &dir, &q, &sc)
                                 .map_err(|e| e.to_string())?;
                             // The agent tools again, on a new orchestrator: the tabs follow it
@@ -525,7 +529,8 @@ pub async fn run_with(
                             keep.lock().unwrap().push(svc);
                             Ok(Rebuilt { session, overlay })
                         })
-                    });
+                    },
+                );
                 let (live, host) = start_live(
                     s,
                     &svc,

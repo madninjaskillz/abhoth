@@ -87,6 +87,9 @@ pub struct AgentTypeDefinition {
     /// A team member (LAYOUTS-V2.md 4.3): the starter team and agents made in Settings › Team.
     /// Team members are offered only while the agent mode is Team.
     pub team: bool,
+    /// The prompt itself, for a member of a team (docs/design/TEAMS.md): read before
+    /// `prompt_resource_name`.
+    pub prompt_body: Option<std::sync::Arc<str>>,
 }
 
 impl AgentTypeDefinition {
@@ -108,6 +111,7 @@ impl AgentTypeDefinition {
             effort: None,
             watches: Vec::new(),
             team: false,
+            prompt_body: None,
         }
     }
 }
@@ -191,6 +195,9 @@ pub struct AgentTypeRegistry {
     team_enabled: bool,
     /// The starter Lead (its prompt is the Team mode's part of the main agent's).
     team_lead: Option<AgentTypeDefinition>,
+    /// The team is a chosen team (docs/design/TEAMS.md): custom team files neither replace
+    /// nor add members, and no custom file replaces its Lead.
+    team_owned: bool,
 }
 
 /// Old OpenOrca type names → Pi profile types, so either vocabulary works.
@@ -293,6 +300,7 @@ impl AgentTypeRegistry {
             team_types: CiMap::default(),
             team_enabled: false,
             team_lead: None,
+            team_owned: false,
         }
     }
 
@@ -364,6 +372,13 @@ impl AgentTypeRegistry {
         }
     }
 
+    /// A chosen team (docs/design/TEAMS.md) in place of the starter team: [`Self::set_team`]
+    /// with it, and custom team files (`team: true`) are left out.
+    pub fn set_owned_team(&mut self, team: impl IntoIterator<Item = AgentTypeDefinition>) {
+        self.set_team(team);
+        self.team_owned = true;
+    }
+
     /// Offer the team (the agent mode is Team) or not.
     pub fn set_team_enabled(&mut self, on: bool) {
         self.team_enabled = on;
@@ -380,7 +395,7 @@ impl AgentTypeRegistry {
             return Vec::new();
         }
         let mut merged = self.team_types.clone();
-        for (name, def) in self.custom_types.iter() {
+        for (name, def) in self.custom_types.iter().filter(|_| !self.team_owned) {
             if (def.team || merged.get(name).is_some()) && self.custom_visible(def) {
                 merged.insert(name, def.clone());
             }
@@ -392,13 +407,13 @@ impl AgentTypeRegistry {
     pub fn team_lead(&self) -> Option<AgentTypeDefinition> {
         self.custom_types
             .get(super::team::LEAD)
-            .filter(|d| d.team)
+            .filter(|d| d.team && !self.team_owned)
             .cloned()
             .or_else(|| self.team_lead.clone())
     }
 
     fn custom_visible(&self, def: &AgentTypeDefinition) -> bool {
-        !def.team || (self.team_enabled && !eq_ci(&def.name, super::team::LEAD))
+        !def.team || (self.team_enabled && !self.team_owned && !eq_ci(&def.name, super::team::LEAD))
     }
 
     /// Register a single custom agent type. Overwrites any existing custom type with the same

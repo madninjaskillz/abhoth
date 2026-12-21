@@ -5,8 +5,17 @@
 // explicitly at either level. Pure functions only (tested with plain node).
 import type { FormEdit, Json, Obj } from "./formModel";
 
-/** The aliases the starter team uses, always offered. */
-export const TEAM_ALIASES = ["lead", "big", "fast", "image", "music"] as const;
+/**
+ * The aliases always offered: they describe what the GPU layout has loaded. `lead` moved to the
+ * teams (docs/design/TEAMS.md: the team's lead model); a `lead` still set here is shown, marked
+ * deprecated, as the fallback for teams that set no lead model.
+ */
+export const LAYOUT_ALIASES = ["big", "fast", "image", "music"] as const;
+/** @deprecated the old name: every alias the starter team used, `lead` included. */
+export const TEAM_ALIASES = ["lead", ...LAYOUT_ALIASES] as const;
+
+/** `lead` in a layout or the defaults: deprecated (the team sets its lead model). */
+export const deprecatedAlias = (alias: string): boolean => alias.toLowerCase() === "lead";
 
 /** What an alias is for, by its name (others: any model). */
 const ALIAS_KIND: Record<string, string> = { lead: "llm", big: "llm", fast: "llm", image: "image", music: "music" };
@@ -31,9 +40,9 @@ export const defaultAliases = (data: Obj | null): Record<string, string> => alia
 /** A layout's own aliases. */
 export const layoutAliases = (data: Obj | null, layout: string): Record<string, string> => aliasMap(o(o(data?.layouts)[layout]).model_aliases);
 
-/** Every alias to show: the starter team's, then any the defaults or a layout define. */
+/** Every alias to show: the layout's four, then any the defaults or a layout define (`lead` only when set: deprecated). */
 export function aliasNames(data: Obj | null): string[] {
-  const names: string[] = [...TEAM_ALIASES];
+  const names: string[] = [...LAYOUT_ALIASES];
   const add = (m: Record<string, string>) => Object.keys(m).forEach((k) => names.includes(k) || names.push(k));
   add(defaultAliases(data));
   for (const lid of Object.keys(o(data?.layouts))) add(layoutAliases(data, lid));

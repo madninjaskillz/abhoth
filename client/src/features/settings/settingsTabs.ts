@@ -179,8 +179,8 @@ export const SETTINGS_TABS: TabDef[] = [
     label: "Team",
     kind: "pane",
     group: "app",
-    blurb: "The agents the Lead hands work to in Team mode: what each does, its model, tools and prompt.",
-    keywords: ["team", "agents", "agent team", "lead", "art lead", "music lead", "roles", "members", "subagents", "models for agents", "team mode", "prompt"],
+    blurb: "Where your teams are edited now: the mode chip's Team section.",
+    keywords: ["team", "teams", "agents", "agent team", "lead", "art lead", "music lead", "roles", "members", "subagents", "models for agents", "team mode", "prompt"],
     visible: admins,
   },
   {

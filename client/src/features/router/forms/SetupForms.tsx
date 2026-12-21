@@ -15,7 +15,7 @@ import {
 import { Check2, Field, FormDialog, Grid, ReviewDialog, RowActions, SectionHead, Select, Text, area, errText, hasErrors, type Review } from "./formKit";
 import { BridgedMachinesPane } from "./BridgedMachines";
 import {
-  aliasNames, aliasOptions, defaultAliases, defaultsEdit, defaultsSummary, defaultsValue, layoutAliases, modelChoices, resolveAlias, resolvedText, servedNames, defaultOptionLabel, withLayoutAliases, type SetupFocus,
+  aliasNames, aliasOptions, deprecatedAlias, defaultAliases, defaultsEdit, defaultsSummary, defaultsValue, layoutAliases, modelChoices, resolveAlias, resolvedText, servedNames, defaultOptionLabel, withLayoutAliases, type SetupFocus,
 } from "./aliasesModel";
 
 const KEY = ["router-config-json"];
@@ -452,8 +452,8 @@ function LayoutsSection({ d, submit, busy, error, focus }: SectionProps & { focu
       <SectionHead title="Layouts" blurb="What each card runs, as a set you switch between. Saving a layout never switches: switching is a plan with guards on the Inference page." onAdd={() => setEditing({ form: layoutForm("", {}, cardIds), original: null })} addLabel="Add layout" testid="layout-add" />
       <div className="flex items-start gap-2 rounded-md border border-dashed px-3 py-2" data-testid="alias-defaults">
         <div className="min-w-0 flex-1 text-xs">
-          <div className="text-sm font-medium">Team models: defaults</div>
-          <div className="text-muted-foreground">The model each alias the agent team names (lead, big, fast, image, music) gets when the active layout doesn't set it. auto: whatever of its kind is loaded now.</div>
+          <div className="text-sm font-medium">Model aliases: defaults</div>
+          <div className="text-muted-foreground">The model each alias (big, fast, image, music) names when the active layout doesn't set it. auto: whatever of its kind is loaded now. The Lead's model is set on each team (the chat's mode chip › Team).</div>
           <div className="mt-1 font-mono" data-testid="alias-defaults-summary">
             {defaultsSummary(aliasNames(data), defs)}
           </div>
@@ -512,10 +512,18 @@ export function AliasFields({ data, served, values, onChange, fallback, resolved
     <div className="grid grid-cols-[5rem_1fr] items-center gap-x-2 gap-y-1" data-testid="alias-fields">
       {aliasNames(data).map((a) => (
         <div key={a} className="contents" data-testid="alias-field" data-alias={a}>
-          <span className="font-mono text-xs font-medium">{a}</span>
+          <span className="font-mono text-xs font-medium">
+            {a}
+            {deprecatedAlias(a) && <span className="block text-[10px] font-normal text-warning">deprecated</span>}
+          </span>
           <div className="min-w-0">
             <Select value={fallback ? values[a] ?? "" : defaultsValue(values, a)} onChange={(v) => onChange({ ...values, [a]: v })} options={aliasOptions(modelChoices(data, a, served), values[a] ?? "", fallback ? { label: fallback(a) } : null)} testid={`alias-${a}`} />
             {resolved && <span className="block text-[11px] text-muted-foreground">{resolved(a)}</span>}
+            {deprecatedAlias(a) && (
+              <span className="block text-[11px] text-muted-foreground" data-testid="alias-lead-deprecated">
+                Only a fallback for teams that set no lead model: set the Lead's model on the team (the chat's mode chip › Team). Clear it here to stop using it.
+              </span>
+            )}
           </div>
         </div>
       ))}
@@ -527,8 +535,8 @@ function AliasDefaultsDialog({ data, served, busy, error, onClose, onSubmit }: {
   const [values, setValues] = useState(() => defaultAliases(data));
   return (
     <FormDialog
-      title="Team models: defaults"
-      description="[model_aliases]: what each alias names when the active layout doesn't set it. A layout's Team models override these one by one. auto (also what unset means): whatever of the alias's kind is loaded now, never a Claude or Codex model."
+      title="Model aliases: defaults"
+      description="[model_aliases]: what each alias names when the active layout doesn't set it. A layout's aliases override these one by one. auto (also what unset means): whatever of the alias's kind is loaded now, never a Claude or Codex model. The Lead's model is set on each team, not here."
       onClose={onClose}
       busy={busy}
       error={error}
@@ -602,8 +610,8 @@ function LayoutDialog({ state, existing, data, served, busy, error, onClose, onS
         })}
       </div>
       <div className="space-y-1.5" data-testid="layout-team-models">
-        <div className="text-xs font-medium">Team models</div>
-        <p className="text-[11px] text-muted-foreground">The model each alias names while this layout is active. "Use default" takes the router-wide default (Team models: defaults, above the layouts).</p>
+        <div className="text-xs font-medium">Model aliases</div>
+        <p className="text-[11px] text-muted-foreground">What big, fast, image and music name while this layout is active (what it loads). "Use default" takes the router-wide default (Model aliases: defaults, above the layouts). Teams, their members' models and the Lead's model are edited in the chat: the mode chip › Team.</p>
         <AliasFields
           data={data}
           served={served}

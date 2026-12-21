@@ -275,11 +275,15 @@ pub struct Rebuilt {
     pub overlay: Option<ProfileOverlay>,
 }
 
-/// Makes the session again for (profile, mode); the conversation is carried over.
+/// A chosen team (docs/design/TEAMS.md).
+pub type TeamRef = Arc<orca_core::orchestration::teams::Team>;
+
+/// Makes the session again for (profile, mode, team); the conversation is carried over.
 pub type RebuildFn = Arc<
     dyn Fn(
             Option<String>,
             Option<String>,
+            Option<TeamRef>,
         ) -> futures_util::future::BoxFuture<'static, Result<Rebuilt, String>>
         + Send
         + Sync,
@@ -321,6 +325,7 @@ pub struct NativeOptions {
 struct Choice {
     profile: Option<String>,
     mode: Option<String>,
+    team: Option<TeamRef>,
     /// Make the session again before the next turn.
     pending: bool,
 }
@@ -893,6 +898,8 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
     let mut prepared = false;
     // Team mode (LAYOUTS-V2.md 9.1): entering it moves the session to the Lead's model.
     let mut team = TeamEntry::default();
+    // The chosen team the session was last made with: (id, updated).
+    let mut applied_team: Option<(String, i64)> = None;
     while let Some(work) = shared.queue.wait() {
         // A restored conversation (restore tabs on launch) becomes the model's context.
         let restored = shared
@@ -916,11 +923,22 @@ fn worker_loop(mut session: AgentSession, shared: Arc<Shared>) {
         let choice = {
             let mut c = shared.choice.lock().unwrap();
             let pending = std::mem::take(&mut c.pending);
-            pending.then(|| (c.profile.clone(), c.mode.clone()))
+            pending.then(|| (c.profile.clone(), c.mode.clone(), c.team.clone()))
         };
-        if let (Some((profile, mode)), Some(rebuild)) = (choice, shared.rebuild.as_ref()) {
-            match rt.block_on(rebuild(profile, mode)) {
+        if let (Some((profile, mode, chosen_team)), Some(rebuild)) =
+            (choice, shared.rebuild.as_ref())
+        {
+            let team_key = chosen_team.as_ref().map(|t| (t.id.clone(), t.updated));
+            match rt.block_on(rebuild(profile, mode, chosen_team)) {
                 Ok(r) => {
+                    // Another team (or the team saved again): Team mode moves to its Lead's
+                    // model again.
+                    if team_key != applied_team {
+                        if applied_team.is_some() || team_key.is_some() {
+                            team.reenter();
+                        }
+                        applied_team = team_key;
+                    }
                     let mut next = r.session;
                     next.messages = std::mem::take(&mut session.messages);
                     next.prompter = session.prompter.take();
@@ -1175,6 +1193,14 @@ struct TeamEntry {
 }
 
 impl TeamEntry {
+    /// The team changed: if the session is in Team mode, it enters it again on the next turn
+    /// (the new Lead's model).
+    fn reenter(&mut self) {
+        if self.was_team == Some(true) {
+            self.was_team = Some(false);
+        }
+    }
+
     fn enters(&mut self, is_team: bool, picked: bool) -> bool {
         let before = self.was_team.replace(is_team);
         is_team
@@ -1933,6 +1959,38 @@ impl LiveSession for AgentLiveSession {
         let mut c = self.shared.choice.lock().unwrap();
         if c.mode.as_deref() != mode {
             c.mode = mode.map(str::to_string);
+            c.pending = self.shared.rebuild.is_some();
+        }
+    }
+
+    async fn set_team(&self, team: Option<TeamRef>) -> LiveEngineResult {
+        let id = team.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+        if self.shared.rebuild.is_none() {
+            return engine_result(
+                false,
+                "",
+                Some("This session's team is set where it was started."),
+            );
+        }
+        let mut c = self.shared.choice.lock().unwrap();
+        if self.shared.bus.in_turn() || self.shared.queue.len() > 0 {
+            return engine_result(
+                false,
+                c.team.as_ref().map(|t| t.id.as_str()).unwrap_or(""),
+                Some("A turn is running: change the team when it ends."),
+            );
+        }
+        if c.team != team {
+            c.team = team;
+            c.pending = true;
+        }
+        engine_result(true, &id, None)
+    }
+
+    fn set_preferred_team(&self, team: Option<TeamRef>) {
+        let mut c = self.shared.choice.lock().unwrap();
+        if c.team != team {
+            c.team = team;
             c.pending = self.shared.rebuild.is_some();
         }
     }

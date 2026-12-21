@@ -754,6 +754,11 @@ pub struct AgentConfig {
     /// kinds (LAYOUTS-V2.md 4.1), e.g. `{"writer": {"model": "claude-haiku"}}`.
     #[serde(skip_serializing_if = "indexmap::IndexMap::is_empty")]
     pub team: indexmap::IndexMap<String, TeamMemberConfig>,
+    /// The session's chosen team (docs/design/TEAMS.md): its members, prompts and models are
+    /// Team mode's, over the starter team, `<config>/agents` team files and `agent.team`. Set
+    /// by the host for one session; never read from or written to config.json.
+    #[serde(skip)]
+    pub selected_team: Option<std::sync::Arc<crate::orchestration::teams::Team>>,
 }
 
 /// `agent.team.<name>`: settings over a team member's definition (unset: the definition's).
@@ -826,6 +831,7 @@ impl Default for AgentConfig {
             max_agents: 0,
             planner: None,
             team: indexmap::IndexMap::new(),
+            selected_team: None,
         }
     }
 }

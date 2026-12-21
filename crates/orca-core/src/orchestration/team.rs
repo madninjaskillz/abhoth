@@ -222,7 +222,8 @@ pub fn lead_section(
 ) -> String {
     let body = AgentPromptLoader::load_body(lead).unwrap_or_default();
     let roster = if members.is_empty() {
-        "(no team members are defined: add them in Settings > Team)".to_string()
+        "(no team members are defined: add them in the team editor, the mode chip's Team section)"
+            .to_string()
     } else {
         members
             .iter()
@@ -352,9 +353,14 @@ pub fn list(config_dir: &Path) -> Vec<TeamAgentDoc> {
     out
 }
 
-/// The Lead's model name (usually the `lead` alias): `agent.team.lead.model`, else its
-/// definition's (an edited `<config_dir>/agents/lead.md`, else the starter's), else `lead`.
+/// The Lead's model name: the chosen team's lead model (docs/design/TEAMS.md; `lead` when it
+/// sets none). Without a chosen team (legacy): `agent.team.lead.model`, else its definition's
+/// (an edited `<config_dir>/agents/lead.md`, else the starter's), else `lead`. The `lead` alias
+/// resolves at the router: the layout's (deprecated), the router default's, `big`, `auto`.
 pub fn lead_model_name(config: &crate::config::OrcaConfig, config_dir: &Path) -> String {
+    if let Some(team) = &config.agent.selected_team {
+        return team.lead_model_name();
+    }
     let configured = config
         .agent
         .team

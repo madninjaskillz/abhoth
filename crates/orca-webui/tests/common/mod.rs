@@ -291,7 +291,12 @@ pub struct FakeSession {
     pub prompts: Mutex<Vec<String>>,
     /// The last project overrides the server handed the session.
     pub overrides: Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
+    /// The teams the server handed the session, in order.
+    pub teams: Mutex<Vec<TeamHanded>>,
 }
+
+/// How the server handed a session a team (`set` or `preferred`), and its id and name (none).
+pub type TeamHanded = (&'static str, Option<(String, String)>);
 
 impl FakeSession {
     pub fn new(cwd: &std::path::Path) -> Arc<Self> {
@@ -300,6 +305,7 @@ impl FakeSession {
             cwd: cwd.to_string_lossy().to_string(),
             prompts: Mutex::new(Vec::new()),
             overrides: Mutex::new(Default::default()),
+            teams: Mutex::new(Vec::new()),
         })
     }
 }
@@ -316,6 +322,21 @@ impl LiveSession for FakeSession {
 
     fn set_overrides(&self, o: std::collections::BTreeMap<String, serde_json::Value>) {
         *self.overrides.lock().unwrap() = o;
+    }
+
+    async fn set_team(
+        &self,
+        team: Option<Arc<orca_core::orchestration::teams::Team>>,
+    ) -> orca_core::live::LiveEngineResult {
+        let t = team.map(|t| (t.id.clone(), t.name.clone()));
+        let id = t.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        self.teams.lock().unwrap().push(("set", t));
+        orca_webui::live::engine_result(true, &id, None)
+    }
+
+    fn set_preferred_team(&self, team: Option<Arc<orca_core::orchestration::teams::Team>>) {
+        let t = team.map(|t| (t.id.clone(), t.name.clone()));
+        self.teams.lock().unwrap().push(("preferred", t));
     }
 
     fn mode(&self) -> String {

@@ -14,6 +14,8 @@ import { DEFAULT_KEY, choiceNote, defaultName, defaultPlace, defaultSave, picker
 import { cardChips, cloudLine, panelRows, panelTitle, phoneSummary, type Dot } from "./cardStrip";
 import { useModelPickerRequest } from "./pickerRequest";
 import { useRouterModels } from "./useRouterModels";
+import { TeamEditor } from "@/features/teams/TeamEditor";
+import { TeamSection } from "@/features/teams/TeamSection";
 
 const barColour: Record<Level, string> = { ok: "bg-success", warn: "bg-warning", full: "bg-destructive" };
 const textColour: Record<Level, string> = { ok: "", warn: "text-warning", full: "text-destructive" };
@@ -185,6 +187,9 @@ function ModeChip({
   const [open, setOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // The team editor (docs/design/TEAMS.md), opened from the menu's Team section: kept here so
+  // it stays open when the menu closes.
+  const [editing, setEditing] = useState<string | null>(null);
   const ref = useDismiss(open, () => setOpen(false));
   const pick = async (m: string | null) => {
     setSaving(true);
@@ -237,7 +242,7 @@ function ModeChip({
         <span data-testid="status-mode-text">{text}</span>
       </button>
       {open && (
-        <div className="absolute bottom-full left-0 z-50 mb-1 w-64 max-w-[calc(100vw-2rem)] rounded-md border bg-panel p-1 text-xs shadow-lg" role="menu" data-testid="status-mode-menu">
+        <div className="absolute bottom-full left-0 z-50 mb-1 max-h-[80vh] w-64 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-md border bg-panel p-1 text-xs shadow-lg" role="menu" data-testid="status-mode-menu">
           <div className="px-2 pb-1 pt-0.5 text-[11px] text-muted-foreground">
             Lead mode for this project{disabledWhy ? ` · ${disabledWhy}` : ". The session restarts on the same conversation with the next prompt."}
           </div>
@@ -266,8 +271,17 @@ function ModeChip({
           })}
           {saving && <Loader2 className="m-2 size-3.5 animate-spin" />}
           {error && <div className="px-2 py-1 text-destructive">{error}</div>}
+          <TeamSection
+            pid={pid}
+            inTeamMode={(current ?? defaultMode) === "team"}
+            onEdit={(id) => {
+              setOpen(false);
+              setEditing(id);
+            }}
+          />
         </div>
       )}
+      {editing && <TeamEditor pid={pid} teamId={editing} onClose={() => setEditing(null)} onOpenTeam={setEditing} />}
     </span>
   );
 }

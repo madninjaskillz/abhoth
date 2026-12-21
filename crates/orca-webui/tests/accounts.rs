@@ -1444,3 +1444,223 @@ async fn switching_to_a_project_makes_it_that_users_last_opened_one() {
     );
     assert!(same(last(bob_id), &bob_dir));
 }
+
+/// Teams (docs/design/TEAMS.md) belong to the user who made them: another user (an admin too)
+/// can't list, read, change, delete, copy or choose them; templates are read-only for all.
+#[tokio::test(flavor = "multi_thread")]
+async fn teams_are_each_users_own() {
+    let site = Site::start(Setup::default()).await;
+    let mut admin = site.admin().await;
+    let ann = user_with_key(&site, &mut admin, "ann").await;
+    let bob = user_with_key(&site, &mut admin, "bob").await;
+    let call = |key: &str, m: Method, path: &str, body: Value| {
+        let r = keyed(&site, key, m, path).json(&body);
+        async move {
+            let r = r.send().await.unwrap();
+            let st = r.status();
+            (st, r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // Ann starts from the built-in template, and copies her own team.
+    let (st, list) = call(&ann, Method::GET, "/api/teams", Value::Null).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list["teams"], json!([]));
+    assert_eq!(list["templates"][0]["id"], "builtin:starter");
+    assert_eq!(list["templates"][0]["builtin"], true);
+    let (st, v) = call(
+        &ann,
+        Method::POST,
+        "/api/teams",
+        json!({"name": "Game dev"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut team = v["team"].clone();
+    let id = team["id"].as_str().unwrap().to_string();
+    assert_eq!(team["owner"], "ann");
+    assert_eq!(team["from"], "builtin:starter");
+    let (st, v) = call(
+        &ann,
+        Method::POST,
+        "/api/teams",
+        json!({"name": "Research", "from": id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let copy = v["team"]["id"].as_str().unwrap().to_string();
+
+    // She edits a member's model and prompt, and the lead; it saves and reads back.
+    let members = team["members"].as_array_mut().unwrap();
+    let eng = members
+        .iter_mut()
+        .find(|m| m["name"] == "engineer")
+        .unwrap();
+    eng["model"] = json!("claude-haiku");
+    eng["prompt"] = json!("Build it. {{TASK}}");
+    team["name"] = json!("Game dev 2");
+    let (st, v) = call(&ann, Method::PUT, &format!("/api/teams/{id}"), team.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (_, got) = call(&ann, Method::GET, &format!("/api/teams/{id}"), Value::Null).await;
+    assert_eq!(got["name"], "Game dev 2");
+    let eng = got["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "engineer")
+        .unwrap();
+    assert_eq!(eng["model"], "claude-haiku");
+    assert_eq!(eng["prompt"], "Build it. {{TASK}}");
+    // a missing lead is refused
+    let mut bad = got.clone();
+    bad["lead"] = json!("nobody");
+    let (st, v) = call(&ann, Method::PUT, &format!("/api/teams/{id}"), bad).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("leads"), "{v}");
+    // templates are read-only
+    let (st, _) = call(&ann, Method::PUT, "/api/teams/builtin:starter", got.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = call(
+        &ann,
+        Method::DELETE,
+        "/api/teams/builtin:starter",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Bob (and the admin) see none of it and can touch none of it.
+    for who in [&bob] {
+        let (_, list) = call(who, Method::GET, "/api/teams", Value::Null).await;
+        assert_eq!(list["teams"], json!([]));
+        let (st, _) = call(who, Method::GET, &format!("/api/teams/{id}"), Value::Null).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = call(who, Method::PUT, &format!("/api/teams/{id}"), got.clone()).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = call(
+            who,
+            Method::DELETE,
+            &format!("/api/teams/{id}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        let (st, _) = call(who, Method::POST, "/api/teams", json!({"from": id})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    let (_, list) = admin.get("/api/teams").await;
+    assert_eq!(list["teams"], json!([]), "an admin has no special access");
+    assert_eq!(
+        admin.get(&format!("/api/teams/{id}")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // Bob's own team is his alone.
+    let (st, v) = call(&bob, Method::POST, "/api/teams", json!({"name": "Bob's"})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let bobs = v["team"]["id"].as_str().unwrap().to_string();
+    let (_, list) = call(&ann, Method::GET, "/api/teams", Value::Null).await;
+    let names: Vec<&str> = list["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Game dev 2", "Research"]);
+    assert_eq!(
+        call(
+            &ann,
+            Method::GET,
+            &format!("/api/teams/{bobs}"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Choosing a team for a project: only one's own; the session gets it, and it becomes the
+    // user's last chosen team.
+    let folder = site.folder("ann-game");
+    let (st, p) = call(&ann, Method::POST, "/api/projects", json!({"path": folder})).await;
+    assert_eq!(st, StatusCode::OK);
+    let pid = p["id"].as_str().unwrap().to_string();
+    let (st, _) = call(
+        &ann,
+        Method::POST,
+        &format!("/api/projects/{pid}/team"),
+        json!({"team": bobs}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "Bob's team is not Ann's to choose"
+    );
+    let (st, v) = call(
+        &ann,
+        Method::POST,
+        &format!("/api/projects/{pid}/team"),
+        json!({"team": id}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let session = site
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.ends_with("ann-game"))
+        .map(|(_, s)| s.clone())
+        .unwrap();
+    assert_eq!(
+        session.teams.lock().unwrap().last().cloned(),
+        Some(("set", Some((id.clone(), "Game dev 2".to_string()))))
+    );
+    let (_, pt) = call(
+        &ann,
+        Method::GET,
+        &format!("/api/projects/{pid}/team"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(pt["team"], json!(id));
+    assert_eq!(pt["name"], "Game dev 2");
+    assert_eq!(pt["mine"], true);
+    let (_, list) = call(&ann, Method::GET, "/api/teams", Value::Null).await;
+    assert_eq!(list["selected"], json!(id));
+    // Bob can't reach Ann's project at all.
+    let (st, _) = call(
+        &bob,
+        Method::POST,
+        &format!("/api/projects/{pid}/team"),
+        json!({"team": bobs}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    // Saving the chosen team hands the running session the new version.
+    let mut again = got.clone();
+    again["name"] = json!("Game dev 3");
+    let (st, v) = call(&ann, Method::PUT, &format!("/api/teams/{id}"), again).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["sessions"], 1);
+    assert_eq!(
+        session.teams.lock().unwrap().last().cloned(),
+        Some(("preferred", Some((id.clone(), "Game dev 3".to_string()))))
+    );
+    // Deleting it: the session goes back to no chosen team.
+    let (st, _) = call(
+        &ann,
+        Method::DELETE,
+        &format!("/api/teams/{id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        session.teams.lock().unwrap().last().cloned(),
+        Some(("preferred", None))
+    );
+    let (_, list) = call(&ann, Method::GET, "/api/teams", Value::Null).await;
+    assert_eq!(list["teams"].as_array().unwrap().len(), 1);
+    assert_eq!(list["teams"][0]["id"], json!(copy));
+}

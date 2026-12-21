@@ -388,9 +388,11 @@ impl AgentOrchestrator {
         ))
     }
 
-    /// `agent.team` settings over a team member's definition.
+    /// `agent.team` settings over a team member's definition (not for a chosen team: its own
+    /// settings are the team's, docs/design/TEAMS.md).
     fn team_configured(&self, mut def: AgentTypeDefinition) -> AgentTypeDefinition {
         if def.team
+            && self.config().agent.selected_team.is_none()
             && let Some(o) = self
                 .config()
                 .agent

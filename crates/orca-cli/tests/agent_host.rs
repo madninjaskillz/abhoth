@@ -647,3 +647,97 @@ async fn stopping_a_background_agent_from_its_tab_tells_its_lead() {
         "a stop by the user wakes no one"
     );
 }
+
+/// Team mode on a chosen team (docs/design/TEAMS.md): the Lead's prompt and roster and each
+/// member's prompt, model and effort come from the team, not the starter team or team files.
+#[tokio::test]
+async fn team_mode_runs_on_the_chosen_teams_lead_and_members() {
+    use orca_core::orchestration::teams::{Team, TeamMember};
+    let server = orca_testkit::FakeOpenAi::start(vec![orca_testkit::Reply::text("built")]).await;
+    let work = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    // a legacy team file: ignored while a team is chosen
+    std::fs::create_dir_all(home.path().join("agents")).unwrap();
+    std::fs::write(
+        home.path().join("agents/engineer.md"),
+        "---\nname: engineer\ndescription: legacy\nmodel: legacy-model\ntools: all\nteam: true\n---\nLEGACY",
+    )
+    .unwrap();
+    let team = Team {
+        id: "game-dev-1".into(),
+        name: "Game dev".into(),
+        lead: "boss".into(),
+        members: vec![
+            TeamMember {
+                name: "boss".into(),
+                prompt: "LEAD-PROMPT-X. Your team:\n{{TEAM}}".into(),
+                model: "lead-model-x".into(),
+                ..Default::default()
+            },
+            TeamMember {
+                name: "engineer".into(),
+                description: "Builds the game.".into(),
+                prompt: "ENGINEER-PROMPT-X {{TASK}}".into(),
+                model: "member-model-x".into(),
+                effort: "low".into(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut config = OrcaConfig::default();
+    config.lm_studio.base_url = server.base_url();
+    // router mode: the router serves every model by name (a member's model)
+    config.lm_studio.connection = Some("router".into());
+    config.lm_studio.models = vec!["m".into()];
+    config.lm_studio.native_tool_calling = true;
+    config.agent.lead_mode = "team".into();
+    config.agent.verification_mode = "off".into();
+    config.permissions.auto_approve_all = true;
+    config.agent.selected_team = Some(Arc::new(team));
+    assert_eq!(
+        orca_core::orchestration::team::lead_model_name(&config, home.path()),
+        "lead-model-x"
+    );
+    let (registry, services) = orca_cli::build_registry_in(&config, work.path());
+    let client = orca_core::client::client_from_config(
+        &config,
+        Arc::new(orca_core::client::ServedModels::new()),
+    )
+    .unwrap();
+    let mut session = orca_core::agent::AgentSession::new(
+        config,
+        client,
+        registry,
+        orca_abstractions::ToolContext::new(work.path()),
+    );
+    orca_cli::wire_agents(
+        &mut session,
+        &services.agent_tools,
+        Some(home.path()),
+        true,
+        None,
+    )
+    .unwrap();
+    let prompt = session.default_system_prompt();
+    assert!(prompt.contains("LEAD-PROMPT-X"), "{prompt}");
+    assert!(
+        prompt.contains("- **engineer** (member-model-x): Builds the game."),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("art-lead"),
+        "the starter team is not offered"
+    );
+    let o = session.orchestrator.clone().unwrap();
+    let agent = o.spawn_agent("make the level", "engineer").await;
+    assert_eq!(agent.error(), None);
+    let requests = server.requests();
+    assert!(!requests.is_empty());
+    let body = &requests[0].body;
+    assert_eq!(body["model"], "member-model-x");
+    let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+    assert!(system.contains("ENGINEER-PROMPT-X"), "{system}");
+    assert!(!system.contains("LEGACY"));
+    assert!(o.type_registry().resolve("art-lead").is_none());
+}

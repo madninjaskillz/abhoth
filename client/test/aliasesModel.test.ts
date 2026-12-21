@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  aliasKind, aliasNames, aliasOptions, aliasEditorHash, defaultAliases, defaultOptionLabel, defaultsEdit, defaultsSummary, defaultsValue, layoutAliases, modelChoices, parseSetupHash, resolveAlias, resolvedText,
+  aliasKind, aliasNames, deprecatedAlias, aliasOptions, aliasEditorHash, defaultAliases, defaultOptionLabel, defaultsEdit, defaultsSummary, defaultsValue, layoutAliases, modelChoices, parseSetupHash, resolveAlias, resolvedText,
   servedNames, withLayoutAliases,
 } from "../src/features/router/forms/aliasesModel.ts";
 import { aliasLine, routerAdminLink } from "../src/features/settings/teamModel.ts";
@@ -35,8 +35,11 @@ const gateway: Obj = {
 };
 
 test("every starter alias is offered, then the ones the config defines", () => {
-  assert.deepEqual(aliasNames(data), ["lead", "big", "fast", "image", "music", "custom", "art"]);
-  assert.deepEqual(aliasNames(null), ["lead", "big", "fast", "image", "music"]);
+  // `lead` only where it is still set (deprecated: the team sets its lead model)
+  assert.deepEqual(aliasNames(data), ["big", "fast", "image", "music", "lead", "custom", "art"]);
+  assert.deepEqual(aliasNames(null), ["big", "fast", "image", "music"]);
+  assert.equal(deprecatedAlias("lead"), true);
+  assert.equal(deprecatedAlias("big"), false);
   assert.equal(aliasKind("lead"), "llm");
   assert.equal(aliasKind("image"), "image");
   assert.equal(aliasKind("custom"), null);

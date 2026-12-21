@@ -56,6 +56,9 @@ impl AgentPromptLoader {
     /// The prompt template of `agent_type` as written (no variables substituted): its file's
     /// body, an embedded prompt, or a starter team member's body.
     pub fn load_body(agent_type: &AgentTypeDefinition) -> Option<String> {
+        if let Some(body) = &agent_type.prompt_body {
+            return Some(body.to_string());
+        }
         let name = &agent_type.prompt_resource_name;
         if is_file_path(name) {
             load_from_file(name)

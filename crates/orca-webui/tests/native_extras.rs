@@ -266,7 +266,7 @@ async fn a_project_session_switches_profile_and_mode_before_its_next_turn_on_the
         questions.clone(),
         asked.clone(),
     );
-    let rebuild: orca_webui::native::RebuildFn = Arc::new(move |profile, mode| {
+    let rebuild: orca_webui::native::RebuildFn = Arc::new(move |profile, mode, _team| {
         log.lock().unwrap().push((profile.clone(), mode.clone()));
         let s = session(config(&base, "model-b"), &cwd, &q);
         Box::pin(async move {
@@ -403,5 +403,114 @@ async fn the_status_line_says_context_use_the_model_that_answered_and_the_mode()
     assert_eq!(status.served_model.as_deref(), Some("qwen-real"));
     let json = orca_webui::live::snapshot_json(&live.get_snapshot().await.unwrap());
     assert_eq!(json["status"]["servedModel"], "qwen-real");
+    live.shutdown().await;
+}
+
+/// Choosing a team (docs/design/TEAMS.md) makes the session again with it before its next turn,
+/// on the same conversation, as a mode change does; choosing the same team again does nothing,
+/// and the team saved again (a newer version) makes it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn choosing_a_team_rebuilds_the_session_with_it_before_the_next_turn() {
+    use orca_core::orchestration::teams::starter_template;
+    let wrap = "Done here, and this reply is long enough to count as a wrap-up.";
+    let server = FakeOpenAi::start(vec![
+        Reply::text(wrap),
+        Reply::text(wrap),
+        Reply::text(wrap),
+        Reply::text(wrap),
+    ])
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let bus = Arc::new(LiveEventBus::new());
+    let questions = Arc::new(QuestionBroker::new(bus.clone()));
+    // (team id, its version, the team the rebuilt session's config carries)
+    type Made = Arc<Mutex<Vec<(Option<String>, Option<i64>, Option<String>)>>>;
+    let made: Made = Arc::default();
+    let (base, cwd, q, log) = (
+        server.base_url(),
+        work.path().to_path_buf(),
+        questions.clone(),
+        made.clone(),
+    );
+    let rebuild: orca_webui::native::RebuildFn = Arc::new(move |_profile, _mode, team| {
+        let mut c = config(&base, "model-b");
+        c.agent.selected_team = team.clone();
+        let s = session(c, &cwd, &q);
+        log.lock().unwrap().push((
+            team.as_ref().map(|t| t.id.clone()),
+            team.as_ref().map(|t| t.updated),
+            s.config
+                .agent
+                .selected_team
+                .as_ref()
+                .map(|t| t.name.clone()),
+        ));
+        Box::pin(async move {
+            Ok(Rebuilt {
+                session: s,
+                overlay: None,
+            })
+        })
+    });
+    let live = AgentLiveSession::start_with(
+        session(
+            config(&server.base_url(), "model-a"),
+            work.path(),
+            &questions,
+        ),
+        bus,
+        "worker",
+        NativeOptions {
+            questions: Some(questions.clone()),
+            rebuild: Some(rebuild),
+            ..Default::default()
+        },
+    );
+    live.submit_prompt("first", "web").await;
+    until("the first turn", || server.requests().len() == 1).await;
+    until("idle", || !live.bus().in_turn()).await;
+    assert!(made.lock().unwrap().is_empty());
+
+    let mut team = starter_template();
+    team.id = "game-dev-1".into();
+    team.name = "Game dev".into();
+    team.updated = 10;
+    let r = live.set_team(Some(Arc::new(team.clone()))).await;
+    assert!(r.ok, "{r:?}");
+    live.submit_prompt("second", "web").await;
+    until("the second turn", || server.requests().len() == 2).await;
+    until("idle", || !live.bus().in_turn()).await;
+    assert_eq!(
+        made.lock().unwrap().clone(),
+        vec![(
+            Some("game-dev-1".to_string()),
+            Some(10),
+            Some("Game dev".to_string())
+        )]
+    );
+    let second = server.requests()[1].body.clone();
+    let users: Vec<&str> = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(users, vec!["first", "second"], "the same conversation");
+
+    // the same team again: nothing to make
+    assert!(live.set_team(Some(Arc::new(team.clone()))).await.ok);
+    live.submit_prompt("third", "web").await;
+    until("the third turn", || server.requests().len() == 3).await;
+    until("idle", || !live.bus().in_turn()).await;
+    assert_eq!(made.lock().unwrap().len(), 1);
+
+    // the team saved again
+    team.updated = 11;
+    live.set_preferred_team(Some(Arc::new(team.clone())));
+    live.submit_prompt("fourth", "web").await;
+    until("the fourth turn", || server.requests().len() == 4).await;
+    assert_eq!(made.lock().unwrap().len(), 2);
+    assert_eq!(made.lock().unwrap()[1].1, Some(11));
     live.shutdown().await;
 }

@@ -4,7 +4,7 @@ import type { LoadEstimate, ModelPlan } from "@/features/chat/modelPicker";
 import { csrfHeaders, sessionEnded } from "@/lib/auth";
 import { connectionPath, type RouterAdminDoc } from "@/features/settings/connection";
 import type { OverridesDoc } from "@/features/settings/overridesModel";
-import type { TeamAgentDoc, TeamDoc } from "@/features/settings/teamModel";
+import type { ProjectTeamDoc, Team, TeamsDoc } from "@/features/teams/teamsModel";
 import type { LauncherDoc } from "./parts";
 
 export class ApiError extends Error {
@@ -347,11 +347,17 @@ export const overridesApi = {
   reset: (pid: string, key: string) => request<OverridesDoc>("DELETE", `/api/projects/${encodeURIComponent(pid)}/overrides/${encodeURIComponent(key)}`),
 };
 
-/** Settings › Team: the agent team (admin only). */
-export const teamApi = {
-  get: () => request<TeamDoc>("GET", "/api/admin/team"),
-  put: (name: string, doc: Omit<TeamAgentDoc, "source" | "path">) => request<{ ok: boolean; error?: string }>("PUT", `/api/admin/team/${encodeURIComponent(name)}`, doc),
-  remove: (name: string) => request<{ ok: boolean; removed: boolean }>("DELETE", `/api/admin/team/${encodeURIComponent(name)}`),
+/** Teams (docs/design/TEAMS.md): the signed-in user's own teams, and each project's chosen team. */
+export const teamsApi = {
+  list: () => request<TeamsDoc>("GET", "/api/teams"),
+  get: (id: string) => request<Team>("GET", `/api/teams/${encodeURIComponent(id)}`),
+  /** A new team: a copy of a template (the starter by default) or of one of the user's teams. */
+  create: (name: string, from: string) => request<{ ok: boolean; team: Team }>("POST", "/api/teams", { name, from }),
+  save: (team: Team) => request<{ ok: boolean; team: Team; sessions: number }>("PUT", `/api/teams/${encodeURIComponent(team.id)}`, team),
+  remove: (id: string) => request<{ ok: boolean; removed: boolean }>("DELETE", `/api/teams/${encodeURIComponent(id)}`),
+  project: (pid: string) => request<ProjectTeamDoc>("GET", `/api/projects/${encodeURIComponent(pid)}/team`),
+  choose: (pid: string, team: string | null) =>
+    request<{ ok: boolean; team: string | null; message?: string | null }>("POST", `/api/projects/${encodeURIComponent(pid)}/team`, { team }),
 };
 
 export interface GitOpResult {

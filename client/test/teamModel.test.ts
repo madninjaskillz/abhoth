@@ -72,12 +72,12 @@ test("toggle keeps the given order", () => {
   assert.deepEqual(toggle(["a"], "b", true), ["a", "b"]);
 });
 
-test("the Team tab: admins only, in This app, found by search", () => {
+test("the Team tab (a pointer to the mode chip's Team section): admins, in This app, found by search", () => {
   const t = tabById("team")!;
   assert.equal(t.kind, "pane");
   assert.equal(t.group, "app");
   assert.ok(SETTINGS_TABS.some((x) => x.id === "team"));
   assert.equal(visibleTabs({ admin: false, desktop: false }).some((x) => x.id === "team"), false);
   const tabs = visibleTabs({ admin: true, desktop: false });
-  for (const w of ["team", "art lead", "music lead", "agents"]) assert.ok(searchTabs(tabs, [], w).some((h) => h.tab.id === "team"), w);
+  for (const w of ["team", "teams", "art lead", "music lead", "agents"]) assert.ok(searchTabs(tabs, [], w).some((h) => h.tab.id === "team"), w);
 });

@@ -83,6 +83,11 @@ config-edit path; the dead compose/save_profile path is removed.
 
 ## 4. The agent team
 
+> **0.17.20: teams are each user's own** (docs/design/TEAMS.md). Several named teams per user,
+> chosen and edited from the mode chip's Team section; the starter team below is the built-in,
+> read-only template. Settings › Team and the `<config>/agents` team files below apply only to a
+> session with no chosen team.
+
 ### 4.1 Definitions
 
 ```yaml
@@ -263,6 +268,12 @@ add §4–5.
   new ones, and resets an edited starter member.
 
 ### 9.1 The Lead's model per layout, and alias defaults (0.17.5)
+
+> **Deprecated in 0.17.20 for `lead`** (docs/design/TEAMS.md): the Lead's model is the team's
+> (its leading member's model). A layout's or the defaults' `lead` alias is only the fallback for a
+> team that sets none (team → layout `lead` → default `lead` → `big` → `auto`). The router admin
+> no longer offers `lead` ("Team models" became "Model aliases": big, fast, image, music) and
+> shows a `lead` still set as deprecated. `big`, `fast`, `image` and `music` are unchanged.
 
 - **Decided:** layouts never override an agent directly; every difference between layouts goes
   through an alias.
