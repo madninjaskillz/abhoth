@@ -67,16 +67,17 @@ pub fn is_advertised_for(name: &str, config: &OrcaConfig, model: Option<&str>) -
 
 /// The advertised list without tool sets (the core set, `tools.extraTools`, the Pi profile).
 pub fn is_advertised_by_lists(name: &str, config: &OrcaConfig) -> bool {
+    // Team mode: the Lead starts its team in the background (BACKGROUND-AGENTS.md), with either
+    // tool profile.
+    if crate::orchestration::background::is_lead_side_tool(name)
+        && super::policies::is_team_lead(config)
+    {
+        return true;
+    }
     if orca_tools_pi::is_pi_profile(&config.tool_profile) {
         return is_advertised_pi(name, config);
     }
     if config.tools.extended_tools {
-        return true;
-    }
-    // Team mode: the Lead starts its team in the background (BACKGROUND-AGENTS.md).
-    if crate::orchestration::background::is_lead_side_tool(name)
-        && super::policies::is_team_lead(config)
-    {
         return true;
     }
     if CORE_TOOLS.iter().any(|n| n.eq_ignore_ascii_case(name))
@@ -193,5 +194,22 @@ mod tests {
         assert!(!is_advertised_for("glob", &config, Some("chat")));
         assert!(is_advertised_for("glob", &config, Some("coder")));
         assert!(is_advertised_for("archive", &config, Some("coder")));
+    }
+
+    /// Team mode's Lead gets the background-agent tools with either tool profile; tell_lead
+    /// and ask_lead are never the Lead's (BACKGROUND-AGENTS.md).
+    #[test]
+    fn team_leads_get_the_background_agent_tools_with_either_profile() {
+        for profile in ["", orca_tools_pi::PROFILE_NAME] {
+            let mut config = OrcaConfig::default();
+            config.tool_profile = profile.into();
+            assert!(!is_advertised("start_agent", &config), "{profile}");
+            config.agent.lead_mode = "team".into();
+            for name in crate::orchestration::background::LEAD_SIDE_TOOLS {
+                assert!(is_advertised(name, &config), "{profile} {name}");
+            }
+            assert!(!is_advertised("tell_lead", &config), "{profile}");
+            assert!(!is_advertised("ask_lead", &config), "{profile}");
+        }
     }
 }

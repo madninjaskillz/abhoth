@@ -34,7 +34,8 @@ For a background agent only (never offered to the Lead or to a `spawn_agent` age
 
 `spawn_agent` stays for quick lookups whose answer the caller needs before it can go on.
 
-**Advertising.** The Lead gets the six caller tools in Team mode (`agent.leadMode = "team"`), or
+**Advertising.** The Lead gets the six caller tools in Team mode (`agent.leadMode = "team"`, with
+either tool profile: the Pi profile too since 0.17.13), or
 when named in `tools.extraTools`, a tool set or extended tools; the default tool list (C# parity)
 is unchanged. A background agent gets `tell_lead`/`ask_lead`, and the caller tools while below
 `agent.maxSpawnDepth` and they are enabled for the session.
