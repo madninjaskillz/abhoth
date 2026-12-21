@@ -58,11 +58,11 @@ pub struct BackgroundTool {
 
 pub const START_AGENT_DESCRIPTION: &str = concat!(
     "Start a sub-agent in the BACKGROUND and return at once with its letter: you keep working, and keep answering the user, while it runs. ",
-    "Same arguments as spawn_agent (task, agent_type, label, model; `to` with a finished agent's letter sends it a follow-up). ",
+    "Arguments: task, agent_type, label, model; `to` with a finished agent's letter sends it a follow-up. ",
     "The agent gets its own tab and progress bar. Its progress, notes, questions and final report reach you as an [Agent inbox] block at your next step; ",
     "after you end your turn, a question or a final report wakes you for a short turn. ",
     "Then use answer_agent for its questions, message_agent to steer it, check_agents for the state of all of them, wait_for_agents when you have nothing else to do, stop_agent to stop one. ",
-    "Prefer it to spawn_agent for real pieces of work; spawn_agent (which waits for the result) stays for a quick lookup you need before you can go on. ",
+    "For a quick lookup whose answer you need before you can go on, start it and then call wait_for_agents with its letter. ",
     "Each task must be self-contained: the agent can't see your conversation."
 );
 
@@ -122,7 +122,7 @@ impl BackgroundTool {
         "type": "object",
         "properties": {
             "task": { "type": "string", "description": "A clear, self-contained task for the agent: the goal, the files it owns, the constraints and what done looks like. It can't see your conversation." },
-            "agent_type": { "type": "string", "description": "The type of agent (as for spawn_agent): explore, plan, bash, review, general (default), or a team member's name." },
+            "agent_type": { "type": "string", "description": "The type of agent: explore, plan, bash, review, general (default), or a team member's name." },
             "label": { "type": "string", "description": "Optional short name for its bar and tab, at most 4 words." },
             "model": { "type": "string", "description": "Optional model for this agent, one the server offers. Leave it out for the agent type's or your model." },
             "to": { "type": "string", "description": "Follow-up: the letter of an agent that finished; it resumes in the background with the task as its next message." }

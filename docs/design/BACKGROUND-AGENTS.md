@@ -32,7 +32,15 @@ For a background agent only (never offered to the Lead or to a `spawn_agent` age
 | `ask_lead(question, timeout_seconds?)` | Pauses until its caller answers (default 15 min, max 1 h). On timeout it is told to go on with its best judgement; stopping it cancels the wait. Its bar and tab show "? waiting for Lead" (or "? waiting for Agent A"). |
 | `report_progress` | As before, and its caller also gets the latest figure (coalesced: one per agent). |
 
-`spawn_agent` stays for quick lookups whose answer the caller needs before it can go on.
+`spawn_agent` stays for quick lookups whose answer the caller needs before it can go on, for
+sub-leads and in the other Lead modes. **The Team mode Lead has no blocking spawn tools** (since
+0.17.16): `spawn_agent`, `spawn_agents` and the Pi profile's `subagent` are left out of its tool
+list with either tool profile, so it is never stuck waiting while the user talks to it. It starts
+every agent with `start_agent` (`to` for a follow-up to a finished agent), and a quick lookup is
+`start_agent` then `wait_for_agents`. A call to one of them anyway (from history after a mode
+switch) does not run: it fails with an error pointing to `start_agent` and `wait_for_agents`
+(`policies::check_lead_mode`). Its agents keep them. Tests: `orca-core/tests/lead_policies.rs`
+(`team_lead_*`, `other_lead_modes_keep_the_spawn_tools`).
 
 **Advertising.** The Lead gets the six caller tools in Team mode (`agent.leadMode = "team"`, with
 either tool profile: the Pi profile too since 0.17.13), or

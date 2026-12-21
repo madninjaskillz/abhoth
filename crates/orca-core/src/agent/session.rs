@@ -318,6 +318,8 @@ impl AgentSession {
             .filter(|t| {
                 super::tool_exposure::is_advertised_for(t.name(), &self.config, model.as_deref())
             })
+            // Team mode: the Lead's list has no blocking spawn tools (as in tools_for_mode).
+            .filter(|t| !super::policies::is_blocking_spawn_for_team_lead(&self.config, t.name()))
             .map(|t| PromptTool::new(t.name(), t.description(), t.parameter_schema()))
             .collect();
         let native = self.native_tools && !tools.is_empty();
@@ -458,8 +460,8 @@ impl AgentSession {
     }
 
     /// `GetToolsForMode` + `LeadModePolicy.FilterForLead`: the advertised tools. Plan and
-    /// sandbox mode advertise only read-only tools; the orchestrator Lead loses the tools it
-    /// may not use.
+    /// sandbox mode advertise only read-only tools; the orchestrator Lead and the Team mode Lead
+    /// lose the tools they may not use.
     pub fn tools_for_mode(&self) -> Vec<crate::client::ToolDefinition> {
         let read_only = self.plan_mode || self.config.sandbox_mode;
         // The tool set follows the model requests go to (TOOLS.md 3.1).

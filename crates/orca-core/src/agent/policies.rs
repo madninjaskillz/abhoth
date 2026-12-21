@@ -232,16 +232,33 @@ fn contains_ignore_case(set: &[&str], name: &str) -> bool {
 }
 
 /// `LeadModePolicy.IsDenied`: the orchestrator Lead may not change files (nor use the shell
-/// unless `agent.leadBash`).
+/// unless `agent.leadBash`); the Team mode Lead may not use the blocking spawn tools.
 pub fn is_denied_for_lead(config: &OrcaConfig, tool_name: &str) -> bool {
-    is_orchestrator_lead(config)
-        && (contains_ignore_case(LEAD_WRITE_TOOLS, tool_name)
-            || (!config.agent.lead_bash && contains_ignore_case(LEAD_SHELL_TOOLS, tool_name)))
+    is_blocking_spawn_for_team_lead(config, tool_name)
+        || (is_orchestrator_lead(config)
+            && (contains_ignore_case(LEAD_WRITE_TOOLS, tool_name)
+                || (!config.agent.lead_bash && contains_ignore_case(LEAD_SHELL_TOOLS, tool_name))))
 }
 
-/// `LeadModePolicy.CheckBlocked`, orchestrator part. (The per-request auto lead mode arrives
-/// with the agent tools.)
+/// Team mode: the Lead starts agents only in the background (start_agent), so it stays free to
+/// talk to the user; spawn_agent, spawn_agents and the Pi profile's subagent, which wait for
+/// the agents, are not its (BACKGROUND-AGENTS.md). Its agents keep them.
+pub fn is_blocking_spawn_for_team_lead(config: &OrcaConfig, tool_name: &str) -> bool {
+    is_team_lead(config) && contains_ignore_case(DELEGATION_TOOLS, tool_name)
+}
+
+/// `LeadModePolicy.CheckBlocked`, orchestrator and Team mode parts. (The per-request auto lead
+/// mode arrives with the agent tools.)
 pub fn check_lead_mode(config: &OrcaConfig, tool_name: &str) -> Option<ToolBlock> {
+    if is_blocking_spawn_for_team_lead(config, tool_name) {
+        return Some(ToolBlock {
+            message: format!(
+                "{tool_name} is not available to the Lead in Team mode: it would wait for the agent and leave the user waiting. Start agents in the background with start_agent (set `to` to an agent's letter for a follow-up to one that has finished); if you really need a report before you can go on, call wait_for_agents after starting it."
+            ),
+            is_error: true,
+            risk_level: None,
+        });
+    }
     is_denied_for_lead(config, tool_name).then(|| ToolBlock {
         message: format!(
             "You are the orchestrator: you cannot use {tool_name}. Every change to files, even a one-line fix, goes to a worker through the subagent tool (send fix-ups to the agent that wrote the code with a follow-up)."

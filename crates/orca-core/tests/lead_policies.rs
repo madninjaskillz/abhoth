@@ -359,3 +359,123 @@ fn delegates_code_work_only_for_agents_that_can_change_code() {
         assert_eq!(delegates_code_work(Some(args)), expected, "{args}");
     }
 }
+
+// ── Team mode: the Lead starts agents only in the background (BACKGROUND-AGENTS.md) ──────────
+
+const SPAWN_TOOLS: [&str; 3] = ["spawn_agent", "spawn_agents", "subagent"];
+
+/// `profile`, `mode`, with every spawn tool advertised (the Pi profile lists spawn_agent and
+/// spawn_agents only through `tools.extraTools`, subagent through `pi.agentTools`).
+fn spawn_config(profile: &str, mode: &str) -> OrcaConfig {
+    let mut c = config(profile, mode);
+    c.tools.extra_tools = SPAWN_TOOLS.iter().map(|t| t.to_string()).collect();
+    c.pi.agent_tools = true;
+    c
+}
+
+/// The tool names the Lead's requests carry (`AgentSession::tools_for_mode`).
+fn lead_tool_names(config: OrcaConfig) -> Vec<String> {
+    use orca_core::client::{ClientSettings, OpenAiClient, ServedModels};
+    let mut registry = ToolRegistry::new();
+    for name in [
+        "bash",
+        "spawn_agent",
+        "spawn_agents",
+        "subagent",
+        "start_agent",
+        "wait_for_agents",
+    ] {
+        registry.register(Arc::new(NamedTool(name, ToolRiskLevel::Moderate)));
+    }
+    let client = OpenAiClient::new(
+        ClientSettings::new("http://127.0.0.1:9/v1", "k", None),
+        Arc::new(ServedModels::default()),
+    );
+    let session = orca_core::agent::AgentSession::new(
+        config,
+        client,
+        registry,
+        ToolContext::new(std::env::temp_dir()),
+    );
+    session
+        .tools_for_mode()
+        .into_iter()
+        .map(|d| d.name)
+        .collect()
+}
+
+#[test]
+fn team_lead_has_no_blocking_spawn_tools_with_either_profile() {
+    use orca_core::agent::tool_exposure::is_advertised;
+    for profile in ["", orca_tools_pi::PROFILE_NAME] {
+        let c = spawn_config(profile, "team");
+        let names = lead_tool_names(c.clone());
+        for tool in SPAWN_TOOLS {
+            assert!(
+                !names.iter().any(|n| n == tool),
+                "{profile} {tool} {names:?}"
+            );
+            // Its agents (the registry's advertised list) keep them: sub-leads are unchanged.
+            assert!(is_advertised(tool, &c), "{profile} {tool}");
+        }
+        for tool in ["start_agent", "wait_for_agents", "bash"] {
+            assert!(
+                names.iter().any(|n| n == tool),
+                "{profile} {tool} {names:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn other_lead_modes_keep_the_spawn_tools() {
+    for profile in ["", orca_tools_pi::PROFILE_NAME] {
+        for mode in ["auto", "hands-on", "orchestrator"] {
+            let names = lead_tool_names(spawn_config(profile, mode));
+            for tool in SPAWN_TOOLS {
+                assert!(
+                    names.iter().any(|n| n == tool),
+                    "{profile} {mode} {tool} {names:?}"
+                );
+            }
+            assert!(
+                !names.iter().any(|n| n == "start_agent"),
+                "{profile} {mode}"
+            );
+        }
+        // Peer mode is never Team mode.
+        let mut peer = spawn_config(profile, "team");
+        peer.agent.peer_mode = true;
+        let names = lead_tool_names(peer);
+        assert!(
+            names.iter().any(|n| n == "spawn_agent"),
+            "{profile} {names:?}"
+        );
+    }
+}
+
+#[test]
+fn team_lead_calling_a_spawn_tool_anyway_is_pointed_to_start_agent() {
+    use orca_core::agent::policies::{check_blocked, check_blocked_for_sub_agent};
+    let registry = ToolRegistry::new();
+    let team = spawn_config(orca_tools_pi::PROFILE_NAME, "team");
+    for tool in SPAWN_TOOLS {
+        let block = check_blocked(&team, &registry, false, true, tool, "{}", None)
+            .unwrap_or_else(|| panic!("{tool} runs"));
+        assert!(block.is_error);
+        assert!(block.message.contains("start_agent"), "{}", block.message);
+        assert!(
+            block.message.contains("wait_for_agents"),
+            "{}",
+            block.message
+        );
+        // An agent calling it in the same session runs it.
+        assert!(
+            check_blocked_for_sub_agent(&team, &registry, false, true, tool, "{}", None).is_none(),
+            "{tool}"
+        );
+    }
+    assert!(check_blocked(&team, &registry, false, true, "start_agent", "{}", None).is_none());
+    let auto = spawn_config("", "hands-on");
+    assert!(check_blocked(&auto, &registry, false, true, "spawn_agent", "{}", None).is_none());
+}
