@@ -473,33 +473,32 @@ async fn frame(n: &Arc<Nyarlathotep>, a: &Avatar) -> Result<Vec<u8>, String> {
 
 /// One JPEG from an RTSP stream with ffmpeg (when the image has it).
 async fn rtsp_frame(url: &str) -> Result<Vec<u8>, String> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(8),
-        tokio::process::Command::new("ffmpeg")
-            .args([
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-rtsp_transport",
-                "tcp",
-                "-i",
-                url,
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=-2:720",
-                "-f",
-                "image2",
-                "-vcodec",
-                "mjpeg",
-                "-",
-            ])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .map_err(|_| "the camera took over 8 s".to_string())?
-    .map_err(|e| format!("ffmpeg is not available ({e}); use an HA or Frigate camera"))?;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-rtsp_transport",
+        "tcp",
+        "-i",
+        url,
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=-2:720",
+        "-f",
+        "image2",
+        "-vcodec",
+        "mjpeg",
+        "-",
+    ])
+    .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        .await
+        .map_err(|_| "the camera took over 8 s".to_string())?
+        .map_err(|e| format!("ffmpeg is not available ({e}); use an HA or Frigate camera"))?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err("ffmpeg got no frame".into());
     }

@@ -481,14 +481,17 @@ async fn run_python(script: &Path) -> std::io::Result<(i32, i64, String)> {
     let python = if cfg!(windows) { "python" } else { "python3" };
     let dir = script.parent().unwrap_or(Path::new("."));
     let started = Instant::now();
-    let child = tokio::process::Command::new(python)
+    let mut command = tokio::process::Command::new(python);
+    command
         .arg(script)
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let child = command.spawn()?;
     match tokio::time::timeout(
         Duration::from_secs(PYTHON_TIMEOUT_SECONDS),
         child.wait_with_output(),

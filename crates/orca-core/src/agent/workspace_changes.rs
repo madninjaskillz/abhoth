@@ -96,7 +96,7 @@ impl WorkspaceSnapshot {
     }
 
     fn from_git(dir: &Path, root: &Path) -> Option<Self> {
-        let out = Command::new("git")
+        let out = git_command()
             .arg("-C")
             .arg(dir)
             .args([
@@ -217,6 +217,19 @@ impl WorkspaceSnapshot {
     }
 }
 
+/// `git` with no console window: from the GUI desktop app a console child otherwise gets a new
+/// console, which Windows Terminal opens as a tab that flashes up on every shell call.
+fn git_command() -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
 /// The git work tree root `dir` is in, cached per directory (`None`: not in one, or no git).
 fn git_root(dir: &Path) -> Option<PathBuf> {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> =
@@ -224,7 +237,7 @@ fn git_root(dir: &Path) -> Option<PathBuf> {
     if let Some(hit) = CACHE.lock().unwrap().get(dir) {
         return hit.clone();
     }
-    let root = Command::new("git")
+    let root = git_command()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--show-toplevel"])

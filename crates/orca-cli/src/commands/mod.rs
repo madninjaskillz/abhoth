@@ -205,6 +205,8 @@ pub(crate) async fn run_shell_stdout(command: &str, cwd: &Path) -> std::io::Resu
         c.arg("-c").arg(command);
         c
     };
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let out = cmd
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

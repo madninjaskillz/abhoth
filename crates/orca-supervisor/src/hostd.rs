@@ -110,13 +110,15 @@ async fn connect_socket(p: &std::path::Path) -> Result<Conn, String> {
 
 fn connect_command(c: &[String]) -> Result<Conn, String> {
     let (prog, args) = c.split_first().ok_or("hostd_command is empty")?;
-    let mut child = tokio::process::Command::new(prog)
+    let mut command = tokio::process::Command::new(prog);
+    command
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("{prog}: {e}"))?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = command.spawn().map_err(|e| format!("{prog}: {e}"))?;
     let r = child.stdout.take().ok_or("no stdout")?;
     let w = child.stdin.take().ok_or("no stdin")?;
     Ok((

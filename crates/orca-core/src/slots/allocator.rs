@@ -207,8 +207,13 @@ pub fn machine_name() -> String {
         .ok()
         .filter(|h| !h.is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
+            let mut cmd = std::process::Command::new("hostname");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            cmd.output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                 .filter(|h| !h.is_empty())

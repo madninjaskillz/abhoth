@@ -236,13 +236,17 @@ impl LspClientManager {
             config.command,
             config.args.join(" ")
         );
-        let mut child = tokio::process::Command::new(&config.command)
+        let mut command = tokio::process::Command::new(&config.command);
+        command
             .args(&config.args)
             .current_dir(&self.root_path)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = command
             .spawn()
             .map_err(|e| format!("Failed to start LSP server: {}: {e}", config.command))?;
         let stdin = child.stdin.take().ok_or("no stdin")?;

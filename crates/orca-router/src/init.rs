@@ -120,12 +120,16 @@ pub struct Detected {
 /// (parsed by [`telemetry::parse`]), and [`crate::control::builtins::cpu_info`].
 pub fn detect_local() -> Detected {
     let q = format!("--query-gpu={}", telemetry::QUERY_FIELDS.join(","));
-    let (gpus, gpu_note) = match std::process::Command::new("nvidia-smi")
-        .args([q.as_str(), "--format=csv,noheader,nounits"])
+    let mut smi = std::process::Command::new("nvidia-smi");
+    smi.args([q.as_str(), "--format=csv,noheader,nounits"])
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        smi.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let (gpus, gpu_note) = match smi.output() {
         Ok(o) if o.status.success() => {
             let g = telemetry::parse(&String::from_utf8_lossy(&o.stdout));
             let note = g

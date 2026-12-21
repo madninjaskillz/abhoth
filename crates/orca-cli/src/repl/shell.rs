@@ -110,6 +110,8 @@ pub async fn run_shortcut(console: &Console, command: &str, cwd: &Path) {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => {

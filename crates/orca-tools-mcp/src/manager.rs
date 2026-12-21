@@ -139,6 +139,9 @@ fn build_command(command: &str, args: &[String]) -> tokio::process::Command {
         tokio::process::Command::new(command)
     };
     cmd.args(args);
+    // No console window: from the GUI desktop app it would open a Windows Terminal tab.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     // The cross-check and the CLI wait for this process's pipes: never leave a server behind.
     cmd.kill_on_drop(true);
     cmd

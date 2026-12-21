@@ -111,8 +111,10 @@ impl ManagedProcess {
 
 #[cfg(windows)]
 fn kill_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();

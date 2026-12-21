@@ -46,6 +46,7 @@ pub async fn start_time(pid: u32) -> Option<u64> {
                     ),
                 ])
                 .stdin(std::process::Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .output(),
         )
         .await
@@ -82,6 +83,7 @@ pub async fn terminate(pid: u32) {
     #[cfg(windows)]
     let _ = tokio::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .await;
 }
@@ -96,6 +98,7 @@ pub async fn kill(pid: u32) {
     #[cfg(windows)]
     let _ = tokio::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .await;
 }

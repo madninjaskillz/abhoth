@@ -214,6 +214,8 @@ async fn run_loop(
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if let Some(c) = &spec.cwd {
             cmd.current_dir(c);
         }

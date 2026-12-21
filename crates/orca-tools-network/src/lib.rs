@@ -127,6 +127,8 @@ async fn ping_once(
         cmd.args(["-c", "1", "-W", &timeout_seconds.to_string()]);
     }
     cmd.arg(addr.to_string());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let out = tokio::time::timeout(Duration::from_secs(timeout_seconds + 5), cmd.output())
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;

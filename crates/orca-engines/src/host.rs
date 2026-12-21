@@ -437,14 +437,11 @@ pub async fn detect_local() -> HostFacts {
         let p = p.to_string();
         let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
         async move {
-            let out = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                tokio::process::Command::new(&p)
-                    .args(&a)
-                    .stdin(std::process::Stdio::null())
-                    .output(),
-            )
-            .await;
+            let mut cmd = tokio::process::Command::new(&p);
+            cmd.args(&a).stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let out = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await;
             match out {
                 Ok(Ok(o)) if o.status.success() => {
                     Some(String::from_utf8_lossy(&o.stdout).to_string())

@@ -265,6 +265,8 @@ impl Executor for SshExecutor {
 fn program(cmd: &[String]) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(cmd.first().map(String::as_str).unwrap_or("false"));
     c.args(cmd.iter().skip(1));
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     c
 }
 

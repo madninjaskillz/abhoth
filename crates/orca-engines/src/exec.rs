@@ -86,6 +86,8 @@ impl HostExec for LocalExec {
         c.args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         if let Some(d) = &o.cwd {
             c.current_dir(d);
         }
