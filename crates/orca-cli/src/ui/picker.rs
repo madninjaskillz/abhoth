@@ -33,6 +33,21 @@ impl PickItem {
     }
 }
 
+/// A label without its trailing "(Recommended)", and whether it had one.
+fn recommended_label(label: &str) -> (&str, bool) {
+    let trimmed = label.trim_end();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["(recommended)", "[recommended]"] {
+        if lower.ends_with(suffix) {
+            let bare = trimmed[..trimmed.len() - suffix.len()].trim_end();
+            if !bare.is_empty() {
+                return (bare, true);
+            }
+        }
+    }
+    (label, false)
+}
+
 /// One question.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickQuestion {
@@ -398,16 +413,29 @@ impl Picker {
                 _ => "",
             };
             let prefix = format!(" {pointer} {}. {tick}", i + 1);
-            let label = fit(&item.label, width.saturating_sub(cell_width(&prefix) + 1));
+            // A trailing "(Recommended)" is shown as a tag after the label.
+            let (bare, recommended) = recommended_label(&item.label);
+            let tag = if recommended { " · Recommended" } else { "" };
+            let room = width.saturating_sub(cell_width(&prefix) + 1);
+            let (label, tag) = if cell_width(bare) + cell_width(tag) <= room {
+                (bare.to_string(), tag)
+            } else {
+                (fit(&item.label, room), "")
+            };
             let style = match (current, ticked) {
                 (true, _) => format!("{ACCENT} bold"),
                 (false, true) => ACCENT.to_string(),
                 _ => String::new(),
             };
-            out.push(if style.is_empty() {
-                format!("{}{}", escape(&prefix), escape(&label))
+            let tag = if tag.is_empty() {
+                String::new()
             } else {
-                format!("[{style}]{}{}[/]", escape(&prefix), escape(&label))
+                format!("[{ACCENT}]{}[/]", escape(tag))
+            };
+            out.push(if style.is_empty() {
+                format!("{}{}{tag}", escape(&prefix), escape(&label))
+            } else {
+                format!("[{style}]{}{}[/]{tag}", escape(&prefix), escape(&label))
             });
             if !compact && !item.description.trim().is_empty() {
                 let indent = 6 + cell_width(tick);
@@ -838,6 +866,17 @@ mod tests {
         assert!(text.contains("about Safe"));
         assert!(text.contains("3. Other: type your own answer"));
         assert!(text.contains("esc cancel"));
+        // A recommended option: the suffix becomes a tag after the label.
+        let rec = Picker::new(vec![q(
+            "",
+            "Which?",
+            &["Tabs (Recommended)", "Spaces"],
+            false,
+        )]);
+        let text = screen(&rec);
+        assert!(text.contains("1. Tabs · Recommended"), "{text}");
+        assert!(!text.contains("1. Tabs (Recommended)"), "{text}");
+        assert_eq!(recommended_label("(Recommended)"), ("(Recommended)", false));
         // Compact: no descriptions.
         let compact: Vec<String> = p.lines(80, true).iter().map(|l| remove(l)).collect();
         assert!(!compact.join("\n").contains("about Safe"));

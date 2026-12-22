@@ -193,12 +193,29 @@ impl QuestionBroker {
     /// `AskAsync`: ask in the browser and wait for the answer (the chosen option, or the user's
     /// own text). `Err` when the question was withdrawn (the web UI stopped).
     pub async fn ask(&self, question: &str, options: &[String]) -> Result<String, String> {
-        let id = format!("q{:04}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
-        let q = LiveQuestion {
-            id: id.clone(),
+        self.ask_one(LiveQuestion {
             question: question.to_string(),
             options: options.to_vec(),
-        };
+            ..Default::default()
+        })
+        .await
+    }
+
+    /// Asks every question at once (each gets its own picker, header, multi-select and
+    /// option descriptions) and waits for all the answers, in order. An option picked in an
+    /// older web UI comes back as its label; several picks are labels joined with ", ".
+    /// `Err` when one was withdrawn (the others are withdrawn too).
+    pub async fn ask_all(&self, questions: Vec<LiveQuestion>) -> Result<Vec<String>, String> {
+        futures_util::future::try_join_all(questions.into_iter().map(|q| async move {
+            let answer = self.ask_one(q.clone()).await?;
+            Ok::<_, String>(q.answer_label(&answer))
+        }))
+        .await
+    }
+
+    async fn ask_one(&self, mut q: LiveQuestion) -> Result<String, String> {
+        let id = format!("q{:04}", self.next.fetch_add(1, Ordering::SeqCst) + 1);
+        q.id = id.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending
             .lock()

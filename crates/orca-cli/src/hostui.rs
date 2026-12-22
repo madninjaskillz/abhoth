@@ -28,7 +28,7 @@ use orca_abstractions::ToolContext;
 use orca_core::agent::AgentSession;
 use orca_core::config::OrcaConfig;
 use orca_core::config::schema::ProfileOverlay;
-use orca_core::live::{LiveEvent, LiveEventBus, types};
+use orca_core::live::{LiveChoice, LiveEvent, LiveEventBus, LiveQuestion, types};
 use orca_webui::hostui::HostUiArgs;
 use orca_webui::native::{AgentLiveSession, NativeOptions, QuestionBroker, Rebuilt};
 use orca_webui::{LiveSession, SessionFactory, WebUiOptions, WebUiServer};
@@ -43,6 +43,35 @@ impl orca_tools_utility::UserPrompter for BrowserAsker {
     async fn ask(&self, question: &str, options: &[String]) -> Result<String, String> {
         self.0.ask(question, options).await
     }
+
+    /// All the questions at once, with their header, multi-select and option descriptions.
+    async fn ask_questions(
+        &self,
+        questions: &[orca_tools_utility::AskQuestion],
+    ) -> Result<Vec<String>, orca_tools_utility::AskError> {
+        self.0
+            .ask_all(live_questions(questions))
+            .await
+            .map_err(orca_tools_utility::AskError::Failed)
+    }
+}
+
+/// The tool's questions as the web UI shows them.
+fn live_questions(questions: &[orca_tools_utility::AskQuestion]) -> Vec<LiveQuestion> {
+    questions
+        .iter()
+        .map(|q| {
+            let choices = q
+                .options
+                .iter()
+                .map(|o| LiveChoice {
+                    label: o.label.clone(),
+                    description: o.description.trim().to_string(),
+                })
+                .collect();
+            LiveQuestion::asking(&q.question, &q.header, q.multi_select, choices)
+        })
+        .collect()
 }
 
 /// A web UI session for `cwd`: its questions go to `questions`' browser. It starts without a

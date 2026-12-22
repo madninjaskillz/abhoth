@@ -73,69 +73,37 @@ pub fn risk_of(open_orca_name: &str) -> &'static str {
     }
 }
 
-/// `AsString(JsonNode)`: a string value's text, any other node as JSON, `None` for null.
-fn as_string(node: Option<&Value>) -> Option<String> {
-    match node? {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        other => Some(to_compact_dotnet(other)),
-    }
-}
-
 /// `JsonObject[name]`: missing and JSON null are both null.
 fn node<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     obj.get(name).filter(|v| !v.is_null())
 }
 
-/// ask_user arguments as OpenOrca's tool takes them ({question, options}). Models trained on
-/// Claude Code's AskUserQuestion send {questions:[{question, options:[{label}]}]}, sometimes
-/// as a JSON string; the first question is used.
+/// ask_user arguments as OpenOrca's tool takes them. Models trained on Claude Code's
+/// AskUserQuestion send {questions:[{question, header, options:[{label, description}],
+/// multiSelect}]}, sometimes as a JSON string: the list is kept whole (the tool asks every
+/// question, with its header and option descriptions), only unwrapped from the string.
+/// {question, options} and anything unreadable go through as they are.
 pub fn normalize_ask_user_args(args_json: &str) -> String {
-    let Ok(node_value) = serde_json::from_str::<Value>(args_json) else {
-        return args_json.to_string();
-    };
-    let Some(obj) = node_value.as_object() else {
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(args_json) else {
         return args_json.to_string();
     };
     if obj.contains_key("question") {
         return args_json.to_string();
     }
-    let mut questions = node(obj, "questions").cloned();
-    if let Some(Value::String(text)) = &questions {
-        match serde_json::from_str::<Value>(text) {
-            Ok(v) => questions = Some(v),
+    let questions = match node(&obj, "questions") {
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(v) => v,
             Err(_) => return args_json.to_string(),
-        }
-    }
-    let first = match questions.as_ref().and_then(Value::as_array) {
-        Some(list) if !list.is_empty() => match list[0].as_object() {
-            Some(first) => first.clone(),
-            None => return args_json.to_string(),
         },
-        _ => return args_json.to_string(),
+        Some(v) => v.clone(),
+        None => return args_json.to_string(),
     };
-    let mut options = Vec::new();
-    if let Some(Value::Array(opts)) = node(&first, "options") {
-        for o in opts {
-            let label = match o {
-                Value::Object(oo) => as_string(node(oo, "label").or_else(|| node(oo, "text"))),
-                other => as_string(Some(other)),
-            };
-            if let Some(label) = label.filter(|l| !l.trim().is_empty()) {
-                options.push(Value::String(label));
-            }
-        }
+    match questions.as_array() {
+        Some(list) if !list.is_empty() && list.iter().all(Value::is_object) => {}
+        _ => return args_json.to_string(),
     }
-    let mut out = Map::new();
-    out.insert(
-        "question".into(),
-        Value::String(
-            as_string(node(&first, "question").or_else(|| node(&first, "header")))
-                .unwrap_or_default(),
-        ),
-    );
-    out.insert("options".into(), Value::Array(options));
-    to_compact_dotnet(&Value::Object(out))
+    obj.insert("questions".into(), questions);
+    to_compact_dotnet(&Value::Object(obj))
 }
 
 /// The arguments with OpenOrca's keys added: "path" (relative to `cwd` when inside it) for
@@ -261,6 +229,7 @@ fn int_or_zero(obj: &Value, name: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn host_mcp_tool_names_map_to_open_orca_names() {
@@ -271,29 +240,30 @@ mod tests {
 
     #[test]
     fn ask_user_args_normalized() {
-        let cases = [
-            (r#"{"question":"Q?","options":["A","B"]}"#, "Q?", "A,B"),
-            (
-                r#"{"questions":[{"question":"Q?","options":[{"label":"A"},{"label":"B"}]}]}"#,
-                "Q?",
-                "A,B",
-            ),
-            (
-                r#"{"questions":"[{\"question\":\"Q?\",\"options\":[\"A\",\"B\"]}]"}"#,
-                "Q?",
-                "A,B",
-            ),
-        ];
-        for (input, question, options) in cases {
-            let v: Value = serde_json::from_str(&normalize_ask_user_args(input)).unwrap();
-            assert_eq!(v["question"], question);
-            let opts: Vec<&str> = v["options"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|o| o.as_str().unwrap())
-                .collect();
-            assert_eq!(opts.join(","), options);
+        // The older form goes through as it is.
+        let legacy = r#"{"question":"Q?","options":["A","B"]}"#;
+        assert_eq!(normalize_ask_user_args(legacy), legacy);
+        // AskUserQuestion's form keeps every question, its header and option descriptions,
+        // also when the list came as a JSON string.
+        let list = json!([
+            {"question": "Q?", "header": "Pick", "multiSelect": true,
+             "options": [{"label": "A", "description": "the first"}, {"label": "B"}]},
+            {"question": "R?", "options": ["C", "D"]}
+        ]);
+        for input in [
+            json!({"questions": list.clone()}).to_string(),
+            json!({"questions": list.to_string()}).to_string(),
+        ] {
+            let v: Value = serde_json::from_str(&normalize_ask_user_args(&input)).unwrap();
+            assert_eq!(v["questions"], list, "{input}");
+        }
+        // Not a list of questions: unchanged (the tool reports what is wrong).
+        for odd in [
+            r#"{"questions":"not json"}"#,
+            r#"{"questions":[]}"#,
+            r#"{"x":1}"#,
+        ] {
+            assert_eq!(normalize_ask_user_args(odd), odd);
         }
     }
 

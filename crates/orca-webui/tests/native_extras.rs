@@ -11,7 +11,7 @@ use orca_abstractions::ToolContext;
 use orca_core::agent::{AgentSession, ToolRegistry};
 use orca_core::client::{ServedModels, client_from_config};
 use orca_core::config::OrcaConfig;
-use orca_core::live::{LiveEventBus, types};
+use orca_core::live::{LiveChoice, LiveEventBus, LiveQuestion, types};
 use orca_testkit::{FakeOpenAi, Reply};
 use orca_webui::LiveSession;
 use orca_webui::native::{AgentLiveSession, NativeOptions, QuestionBroker, Rebuilt};
@@ -27,6 +27,31 @@ struct Asker(Arc<QuestionBroker>);
 impl orca_tools_utility::UserPrompter for Asker {
     async fn ask(&self, question: &str, options: &[String]) -> Result<String, String> {
         self.0.ask(question, options).await
+    }
+
+    /// As the web UI host asks: every question at once, with its structure.
+    async fn ask_questions(
+        &self,
+        questions: &[orca_tools_utility::AskQuestion],
+    ) -> Result<Vec<String>, orca_tools_utility::AskError> {
+        let live = questions
+            .iter()
+            .map(|q| {
+                let choices = q
+                    .options
+                    .iter()
+                    .map(|o| LiveChoice {
+                        label: o.label.clone(),
+                        description: o.description.clone(),
+                    })
+                    .collect();
+                LiveQuestion::asking(&q.question, &q.header, q.multi_select, choices)
+            })
+            .collect();
+        self.0
+            .ask_all(live)
+            .await
+            .map_err(orca_tools_utility::AskError::Failed)
     }
 }
 
@@ -133,13 +158,107 @@ async fn ask_user_goes_to_the_browser_and_the_answer_goes_back_to_the_model() {
     let asked = events.iter().find(|(k, _)| k == types::QUESTION).unwrap();
     assert_eq!(
         asked.1,
-        json!({"id": "q0001", "question": "Which colour?", "options": ["red", "blue"]})
+        json!({"id": "q0001", "question": "Which colour?", "options": ["red", "blue"],
+               "choices": [{"label": "red"}, {"label": "blue"}]})
     );
     let resolved = events
         .iter()
         .find(|(k, _)| k == types::QUESTION_RESOLVED)
         .unwrap();
     assert_eq!(resolved.1, json!({"id": "q0001", "answer": "blue"}));
+    live.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_questions_wait_in_the_browser_together_with_their_structure() {
+    let server = FakeOpenAi::start(vec![
+        Reply::tool(
+            "ask_user",
+            json!({"questions": [
+                {"question": "Which colour?", "header": "Colour", "options": [
+                    {"label": "Blue (Recommended)", "description": "Calm, and on brand"},
+                    {"label": "Red", "description": "Loud"}
+                ]},
+                {"question": "Which sizes?", "multiSelect": true, "options": ["S", "M", "L"]}
+            ]}),
+        ),
+        Reply::text("Done."),
+    ])
+    .await;
+    let work = tempfile::tempdir().unwrap();
+    let bus = Arc::new(LiveEventBus::new());
+    let questions = Arc::new(QuestionBroker::new(bus.clone()));
+    let (seen, _sub) = recorder(&bus);
+    let live = AgentLiveSession::start_with(
+        session(config(&server.base_url(), "m"), work.path(), &questions),
+        bus.clone(),
+        "headless",
+        NativeOptions {
+            questions: Some(questions.clone()),
+            ..Default::default()
+        },
+    );
+    assert!(live.submit_prompt("pick", "web").await.is_none());
+    // Both questions are shown at once.
+    until("both questions", || questions.pending().len() == 2).await;
+    let pending = live
+        .get_snapshot()
+        .await
+        .unwrap()
+        .pending_questions
+        .unwrap();
+    let colour = &pending[0];
+    assert_eq!(colour.id, "q0001");
+    assert_eq!(colour.header, "Colour");
+    assert!(!colour.multi_select);
+    assert_eq!(
+        colour.options,
+        ["Blue (Recommended) — Calm, and on brand", "Red — Loud"]
+    );
+    assert_eq!(colour.choices[0].label, "Blue (Recommended)");
+    assert_eq!(colour.choices[0].description, "Calm, and on brand");
+    assert!(pending[1].multi_select);
+    assert_eq!(pending[1].header, "");
+
+    // An older web UI sends the option's whole line; a newer one the labels, joined.
+    assert!(live.answer_question("q0001", "Red — Loud").await);
+    assert!(live.answer_question("q0002", "S, L").await);
+    until("the turn end", || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == types::TURN_END)
+    })
+    .await;
+    let reqs = server.requests();
+    let tool_msg = reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        tool_msg.contains(r#""Which colour?"="Red""#)
+            && tool_msg.contains(r#""Which sizes?"="S, L""#),
+        "{tool_msg}"
+    );
+    let asked = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, d)| k == types::QUESTION && d["id"] == "q0002")
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(asked["multiSelect"], true);
+    assert_eq!(
+        asked["choices"],
+        json!([{"label": "S"}, {"label": "M"}, {"label": "L"}])
+    );
+    assert!(asked.get("header").is_none());
     live.shutdown().await;
 }
 

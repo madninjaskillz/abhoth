@@ -100,7 +100,19 @@ export interface LiveTranscriptItem {
 export interface LiveQuestion {
   id: string;
   question: string;
+  /** Each option as one line ("label — description"): what older servers send, and take back. */
   options: string[];
+  /** A short label for the question (a chip). */
+  header?: string | null;
+  /** Several options may be chosen; the answer joins their labels with ", ". */
+  multiSelect?: boolean | null;
+  /** The options with label and description apart (newer servers), in the order of `options`. */
+  choices?: LiveChoice[] | null;
+}
+
+export interface LiveChoice {
+  label: string;
+  description?: string | null;
 }
 
 export interface EngineAuth {

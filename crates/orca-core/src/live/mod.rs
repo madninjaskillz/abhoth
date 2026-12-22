@@ -596,12 +596,77 @@ pub struct LivePermission {
     pub risk: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// An ask_user question waiting in the web UI.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveQuestion {
     pub id: String,
     pub question: String,
+    /// Each option as one line of text ("label — description"): what older web UIs show, and
+    /// send back as the answer.
     pub options: Vec<String>,
+    /// A short label for the question (a chip; may be empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub header: String,
+    /// Several options may be chosen (the answer joins their labels with ", ").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multi_select: bool,
+    /// The options with their label and description apart, in the order of `options`
+    /// (empty from older servers: the client falls back to `options`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<LiveChoice>,
+}
+
+/// One option of a [`LiveQuestion`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveChoice {
+    pub label: String,
+    /// What picking it means (may be empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+impl LiveQuestion {
+    /// A question to ask (the broker gives it its id), with `options` made from `choices`.
+    pub fn asking(
+        question: &str,
+        header: &str,
+        multi_select: bool,
+        choices: Vec<LiveChoice>,
+    ) -> Self {
+        let options = choices
+            .iter()
+            .map(|c| {
+                if c.description.trim().is_empty() {
+                    c.label.clone()
+                } else {
+                    format!("{} — {}", c.label, c.description.trim())
+                }
+            })
+            .collect();
+        Self {
+            id: String::new(),
+            question: question.to_string(),
+            options,
+            header: header.to_string(),
+            multi_select,
+            choices,
+        }
+    }
+
+    /// The answer in the tool's terms: an older web UI sends the whole "label — description"
+    /// line of the option it picked, which becomes that option's label; anything else (labels,
+    /// typed text) stays as it is.
+    pub fn answer_label(&self, answer: &str) -> String {
+        match self.options.iter().position(|o| o == answer) {
+            Some(i) => self
+                .choices
+                .get(i)
+                .map_or_else(|| answer.to_string(), |c| c.label.clone()),
+            None => answer.to_string(),
+        }
+    }
 }
 
 /// Log in first: run `login_command` in a terminal, then ask for the engine again.

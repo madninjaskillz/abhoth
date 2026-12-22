@@ -553,7 +553,7 @@ impl Tool for AskUserTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user 1-4 multiple-choice questions and wait for the answers. Use when you need clarification, want user confirmation before a risky action, or need them to choose between approaches. Each question has 2-4 options; the user can always type their own answer instead, so do not add an \"Other\" option. Ask related questions in one call."
+        "Ask the user 1-4 multiple-choice questions and wait for the answers. Use when you need clarification, want user confirmation before a risky action, or need them to choose between approaches. Each question has 2-4 options; the user can always type their own answer instead, so do not add an \"Other\" option. Ask related questions in one call. Options are shown one per line, the label in bold with its description beneath: keep each label short (1-5 words) and put the detail in the description. To recommend an option, list it first and end its label with \"(Recommended)\"."
     }
 
     fn risk_level(&self) -> ToolRiskLevel {
@@ -603,11 +603,11 @@ impl Tool for AskUserTool {
                                 "properties": {
                                     "label": {
                                         "type": "string",
-                                        "description": "The choice, in 1-5 words"
+                                        "description": "The choice, in 1-5 words (detail goes in description)"
                                     },
                                     "description": {
                                         "type": "string",
-                                        "description": "What choosing it means"
+                                        "description": "What choosing it means, in a short sentence (shown under the label)"
                                     }
                                 },
                                 "required": ["label"]

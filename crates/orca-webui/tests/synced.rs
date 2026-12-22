@@ -47,6 +47,7 @@ impl AgentSession {
             id: id.into(),
             question: question.into(),
             options: options.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
         };
         self.questions.lock().unwrap().push(q.clone());
         self.bus.publish(

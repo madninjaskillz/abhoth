@@ -142,8 +142,12 @@ async fn ask_user_served_over_in_process_mcp_answer_goes_back_to_the_cli() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].0, "ask_user");
     let a: Value = serde_json::from_str(&calls[0].1).unwrap();
-    assert_eq!(a["question"], "Favourite colour?");
-    assert_eq!(a["options"], json!(["Red", "Purple"]));
+    // AskUserQuestion's list (sent as a JSON string) reaches ask_user whole.
+    assert_eq!(a["questions"][0]["question"], "Favourite colour?");
+    assert_eq!(
+        a["questions"][0]["options"],
+        json!([{"label": "Red"}, {"label": "Purple"}])
+    );
     let answer = &mcp_response(&fake, "m3")["result"];
     assert_eq!(answer["content"][0]["text"], "Purple");
     assert_eq!(answer["isError"], false);

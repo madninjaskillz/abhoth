@@ -551,8 +551,16 @@ impl CodexBridgeEngine {
                                 .and_then(Value::as_array)
                                 .into_iter()
                                 .flatten()
-                                .filter_map(|o| str_of(o, "label").filter(|l| !l.is_empty()))
-                                .map(|l| Value::String(l.to_string()))
+                                .filter_map(|o| {
+                                    let label = str_of(o, "label").filter(|l| !l.is_empty())?;
+                                    // With a description: shown under the label.
+                                    Some(match str_of(o, "description").map(str::trim) {
+                                        Some(d) if !d.is_empty() => {
+                                            json!({"label": label, "description": d})
+                                        }
+                                        _ => Value::String(label.to_string()),
+                                    })
+                                })
                                 .collect();
                             let question = str_of(q, "question")
                                 .or_else(|| str_of(q, "header"))
