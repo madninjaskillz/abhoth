@@ -85,8 +85,9 @@ pub struct ClaudeConfig {
 impl Default for ClaudeConfig {
     fn default() -> Self {
         let mut routes = IndexMap::new();
-        routes.insert("claude-opus".into(), "opus".into());
-        routes.insert("claude-sonnet".into(), "sonnet".into());
+        routes.insert("claude-opus".into(), "claude-opus-5-6".into());
+        routes.insert("claude-opus-5-5".into(), "claude-opus-5-5".into());
+        routes.insert("claude-sonnet".into(), "claude-sonnet-5-6".into());
         routes.insert("claude-haiku".into(), "haiku".into());
         Self {
             enabled: false,
@@ -104,8 +105,9 @@ impl Default for ClaudeConfig {
             safe_mode: true,
             default_system_prompt: "You are Claude, an AI assistant made by Anthropic.".into(),
             routes,
-            context_tokens: 200_000,
-            max_output_tokens: 32_000,
+            // Opus 5.6, Sonnet 5.6 and Haiku 5.5: 1M context, 128K max output.
+            context_tokens: 1_000_000,
+            max_output_tokens: 128_000,
         }
     }
 }

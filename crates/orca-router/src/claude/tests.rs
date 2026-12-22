@@ -355,8 +355,18 @@ fn expand_adds_the_virtual_card_once() {
     assert_eq!(u.lanes, 32);
     assert_eq!(u.engine, ENGINE);
     let names: Vec<&str> = c.deployments.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["claude-opus", "claude-sonnet", "claude-haiku"]);
-    assert_eq!(c.deployments[2].served_id, "haiku");
+    assert_eq!(
+        names,
+        [
+            "claude-opus",
+            "claude-opus-5-5",
+            "claude-sonnet",
+            "claude-haiku"
+        ]
+    );
+    assert_eq!(c.deployments[0].served_id, "claude-opus-5-6");
+    assert_eq!(c.deployments[2].served_id, "claude-sonnet-5-6");
+    assert_eq!(c.deployments[3].served_id, "haiku");
     assert_eq!(c.deployments[0].model_info["access"], "admins");
     assert_eq!(c.on_demand.exclude_cards, ["claude"]);
     crate::config::validate(&c).unwrap();
@@ -366,7 +376,7 @@ fn expand_adds_the_virtual_card_once() {
     assert!(snap.lb_cards(ENGINE).is_none());
     assert!(snap.main_pool().is_empty());
     let models = crate::server::models(&snap);
-    assert_eq!(models["data"].as_array().unwrap().len(), 3);
+    assert_eq!(models["data"].as_array().unwrap().len(), 4);
 }
 
 #[cfg(feature = "claude-engine")]

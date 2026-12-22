@@ -26,7 +26,7 @@
 #   /run/secrets      read-only secret files (entrypoint.sh lists the ones it reads)
 ARG RUST_VERSION=1.100.0
 ARG NODE_VERSION=26.13.1
-ARG CLAUDE_CODE_VERSION=2.1.321
+ARG CLAUDE_CODE_VERSION=2.1.355
 ARG CODEX_VERSION=0.177.4
 FROM node:${NODE_VERSION}-bookworm-slim AS node
 
