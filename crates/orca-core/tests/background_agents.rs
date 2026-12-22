@@ -2,7 +2,7 @@
 //! (debounce and cap) and the Lead's inbox at its step boundaries. The tools end to end are in
 //! orca-tools-agent's `background_agents.rs`.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,28 +22,22 @@ struct Host {
     idle: AtomicBool,
     news: Mutex<Option<String>>,
     woken: Mutex<Vec<String>>,
-    capped: AtomicUsize,
 }
 
-fn waker(max: u32) -> (Arc<LeadWaker>, Arc<Host>) {
+fn waker() -> (Arc<LeadWaker>, Arc<Host>) {
     let host = Arc::new(Host {
         idle: AtomicBool::new(true),
         news: Mutex::new(Some("Agent B's question".into())),
         woken: Mutex::new(Vec::new()),
-        capped: AtomicUsize::new(0),
     });
-    let (a, b, c, d) = (host.clone(), host.clone(), host.clone(), host.clone());
+    let (a, b, c) = (host.clone(), host.clone(), host.clone());
     let w = LeadWaker::new(
         Duration::from_secs(3),
-        max,
         None,
         WakerHooks {
             is_idle: Box::new(move || a.idle.load(Ordering::SeqCst)),
             news: Box::new(move || b.news.lock().unwrap().clone()),
             wake: Box::new(move |reason| c.woken.lock().unwrap().push(reason)),
-            capped: Box::new(move |_| {
-                d.capped.fetch_add(1, Ordering::SeqCst);
-            }),
         },
     );
     (w, host)
@@ -55,7 +49,7 @@ fn woken(h: &Host) -> usize {
 
 #[tokio::test(start_paused = true)]
 async fn arrivals_close_together_wake_the_lead_once_after_the_debounce() {
-    let (w, host) = waker(6);
+    let (w, host) = waker();
     w.poke();
     tokio::time::sleep(Duration::from_secs(1)).await;
     w.poke();
@@ -74,7 +68,7 @@ async fn arrivals_close_together_wake_the_lead_once_after_the_debounce() {
 
 #[tokio::test(start_paused = true)]
 async fn the_lead_is_never_woken_mid_turn_and_the_turns_end_checks_again() {
-    let (w, host) = waker(6);
+    let (w, host) = waker();
     host.idle.store(false, Ordering::SeqCst);
     w.poke();
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -91,18 +85,15 @@ async fn the_lead_is_never_woken_mid_turn_and_the_turns_end_checks_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wake_turns_are_capped_until_the_user_writes_again() {
-    let (w, host) = waker(2);
-    for _ in 0..4 {
+async fn wake_turns_are_never_capped() {
+    let (w, host) = waker();
+    for _ in 0..20 {
         w.poke();
         tokio::time::sleep(Duration::from_secs(4)).await;
     }
-    assert_eq!(woken(&host), 2, "at most two wake turns");
-    assert_eq!(host.capped.load(Ordering::SeqCst), 1, "told once");
+    assert_eq!(woken(&host), 20, "every batch of news wakes the Lead");
     w.user_turn();
-    w.poke();
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    assert_eq!(woken(&host), 3, "the user's message starts the count again");
+    assert_eq!(w.wakes(), 0, "the user's message starts the count again");
 }
 
 // ── the Lead's inbox in its turn ─────────────────────────────────────────────

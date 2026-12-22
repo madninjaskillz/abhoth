@@ -83,8 +83,9 @@ decide, and start no new work.
 - **Debounce**: arrivals within 3 s make one wake ("Agents B, C and D").
 - **Never mid-turn**: while a turn runs (the user's or a wake), news waits; the end of the turn
   checks again.
-- **Cap**: at most 6 wake turns in a row without a user message; then a notice says the Lead
-  reads the rest of the news with the user's next message. A user message resets the count.
+- **No cap**: every question or report wakes the Lead, however many wake turns it has taken
+  since the user's last message (removed in 0.17.24; it was 6). A sub-lead's idle waits are
+  bounded only by its step budget (it was 12).
 - Notes and progress never wake it; questions and reports do. A stop by the user or by the Lead
   wakes no one.
 - Web UI only (`native.rs`, the `wake` prompt source). The terminal REPL has no wake: its Lead

@@ -7,7 +7,7 @@
 //! - A question pauses the agent until its caller answers (`answer_agent`, or the user in the
 //!   agent's tab), the question times out, or the agent is stopped.
 //! - A caller that is idle is woken: the Lead (waiting for the user) by the host through a
-//!   [`LeadWaker`] (debounced and capped), a sub-lead by waiting on its own agents before it
+//!   [`LeadWaker`] (debounced, never capped), a sub-lead by waiting on its own agents before it
 //!   reports ([`AgentOrchestrator::idle_wait`]).
 //! - A session made again (a mode switch) keeps the wiring: the earlier orchestrator forwards
 //!   the Lead's inbox to the new one, which finds the earlier agents by letter
@@ -57,10 +57,6 @@ pub const WAKE_PREFIX: &str = "[Lead woken by ";
 
 /// Arrivals this close together wake the caller once.
 pub const WAKE_DEBOUNCE: Duration = Duration::from_secs(3);
-/// Wake turns the Lead may take between two of the user's messages.
-pub const MAX_LEAD_WAKES: u32 = 6;
-/// Times a sub-lead waits for its agents and goes on, in one run.
-pub const MAX_SUB_LEAD_WAKES: u32 = 12;
 /// ask_lead's timeout when none is given, and the most it may ask for.
 pub const DEFAULT_ASK_TIMEOUT: Duration = Duration::from_secs(900);
 pub const MAX_ASK_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -1285,21 +1281,12 @@ impl AgentOrchestrator {
 
     /// A sub-lead about to report while its background agents still run (or with news from
     /// them unread): wait until one asks or finishes (batched over [`WAKE_DEBOUNCE`]), then
-    /// go on. False: nothing to wait for (or the wake cap is reached): report now.
-    pub(super) async fn idle_wait(&self, context: &Arc<AgentContext>, wakes: &mut u32) -> bool {
+    /// go on. False: nothing to wait for: report now. (No cap: its step budget bounds it.)
+    pub(super) async fn idle_wait(&self, context: &Arc<AgentContext>) -> bool {
         let unread = !self.peek_inbox(&context.id).is_empty();
         if self.running_children(context).is_empty() && !unread {
             return false;
         }
-        if *wakes >= MAX_SUB_LEAD_WAKES {
-            context.transcript.add(
-                AgentTranscriptKind::Status,
-                &format!("stopped waiting for its agents after {MAX_SUB_LEAD_WAKES} wakes"),
-                false,
-            );
-            return false;
-        }
-        *wakes += 1;
         context.state().current_activity = Some("waiting for its agents".into());
         context
             .transcript
@@ -1346,24 +1333,20 @@ pub struct WakerHooks {
     pub news: Box<dyn Fn() -> Option<String> + Send + Sync>,
     /// Start a wake turn for this reason.
     pub wake: Box<dyn Fn(String) + Send + Sync>,
-    /// The cap was reached (once per user turn): the news waits for the user's next message.
-    pub capped: Box<dyn Fn(u32) + Send + Sync>,
 }
 
 #[derive(Default)]
 struct WakerState {
     scheduled: bool,
     wakes: u32,
-    capped_told: bool,
 }
 
 /// Wakes the Lead when its background agents ask or finish while it waits for the user:
 /// arrivals within `debounce` make one wake; never during a turn (the turn's end checks
-/// again); at most `max_wakes` wake turns between two of the user's messages, so agents can't
-/// keep the Lead busy for ever.
+/// again). Not capped: every question or report wakes it (each wake needs real news, so the
+/// agents' own questions and reports bound them).
 pub struct LeadWaker {
     debounce: Duration,
-    max_wakes: u32,
     handle: Option<tokio::runtime::Handle>,
     state: Mutex<WakerState>,
     hooks: WakerHooks,
@@ -1372,13 +1355,11 @@ pub struct LeadWaker {
 impl LeadWaker {
     pub fn new(
         debounce: Duration,
-        max_wakes: u32,
         handle: Option<tokio::runtime::Handle>,
         hooks: WakerHooks,
     ) -> Arc<Self> {
         Arc::new(Self {
             debounce,
-            max_wakes,
             handle,
             state: Mutex::new(WakerState::default()),
             hooks,
@@ -1423,19 +1404,7 @@ impl LeadWaker {
         let Some(reason) = (self.hooks.news)() else {
             return;
         };
-        {
-            let mut s = self.lock();
-            if s.wakes >= self.max_wakes {
-                if s.capped_told {
-                    return;
-                }
-                s.capped_told = true;
-                drop(s);
-                (self.hooks.capped)(self.max_wakes);
-                return;
-            }
-            s.wakes += 1;
-        }
+        self.lock().wakes += 1;
         (self.hooks.wake)(reason);
     }
 
@@ -1443,7 +1412,6 @@ impl LeadWaker {
     pub fn user_turn(&self) {
         let mut s = self.lock();
         s.wakes = 0;
-        s.capped_told = false;
     }
 
     /// A turn ended: news that came in during it (after its last step) wakes the Lead now.

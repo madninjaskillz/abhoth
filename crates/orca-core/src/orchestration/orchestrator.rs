@@ -2113,7 +2113,6 @@ impl AgentOrchestrator {
         let peer_guard_on =
             self.config().agent.peer_mode && self.config().agent.peer_repetition_guard;
 
-        let mut idle_wakes = 0;
         let mut iteration: i32 = 0;
         while iteration < budget.max() {
             {
@@ -2348,7 +2347,7 @@ impl AgentOrchestrator {
                 }
                 // A sub-lead with background agents still running (or news from them not
                 // read yet) waits for them before it reports: idle, at its own level.
-                if iteration < budget.max() - 1 && self.idle_wait(context, &mut idle_wakes).await {
+                if iteration < budget.max() - 1 && self.idle_wait(context).await {
                     iteration += 1;
                     continue;
                 }

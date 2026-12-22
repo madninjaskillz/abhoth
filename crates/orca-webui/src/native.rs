@@ -1490,7 +1490,7 @@ fn native_turn_end(r: &Result<TurnEnd, AgentError>) -> (&'static str, Option<&'s
 }
 
 /// The idle Lead is woken when its background agents ask a question or finish: a short turn
-/// of its own (source "wake"), debounced and capped ([`LeadWaker`]).
+/// of its own (source "wake"), debounced, never capped ([`LeadWaker`]).
 fn wire_lead_waker(shared: &Arc<Shared>) {
     let Some(agents) = shared.agents.clone() else {
         return;
@@ -1498,10 +1498,8 @@ fn wire_lead_waker(shared: &Arc<Shared>) {
     let idle = Arc::downgrade(shared);
     let news = Arc::downgrade(shared);
     let wake = Arc::downgrade(shared);
-    let capped = Arc::downgrade(shared);
     let waker = LeadWaker::new(
         background::WAKE_DEBOUNCE,
-        background::MAX_LEAD_WAKES,
         None,
         WakerHooks {
             is_idle: Box::new(move || {
@@ -1523,14 +1521,6 @@ fn wire_lead_waker(shared: &Arc<Shared>) {
                 }
                 s.queue.ready.notify_one();
                 s.publish_busy();
-            }),
-            capped: Box::new(move |max: u32| {
-                if let Some(s) = capped.upgrade() {
-                    s.bus.publish(
-                        types::NOTICE,
-                        json!({"level": "info", "text": format!("Background agents have news for the Lead. It was woken {max} times since your last message, so it reads the rest with your next one.")}),
-                    );
-                }
             }),
         },
     );
