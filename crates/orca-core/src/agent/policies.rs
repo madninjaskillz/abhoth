@@ -253,7 +253,7 @@ pub fn check_lead_mode(config: &OrcaConfig, tool_name: &str) -> Option<ToolBlock
     if is_blocking_spawn_for_team_lead(config, tool_name) {
         return Some(ToolBlock {
             message: format!(
-                "{tool_name} is not available to the Lead in Team mode: it would wait for the agent and leave the user waiting. Start agents in the background with start_agent (set `to` to an agent's letter for a follow-up to one that has finished); if you really need a report before you can go on, call wait_for_agents after starting it."
+                "{tool_name} is not available to the Lead in Team mode: it would wait for the agent and leave the user waiting. Start agents in the background with start_agent (set `to` to an agent's letter for a follow-up to one that has finished); its report reaches you by itself, so go on with other work or end your turn (no need for wait_for_agents)."
             ),
             is_error: true,
             risk_level: None,

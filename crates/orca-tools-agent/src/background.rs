@@ -61,8 +61,8 @@ pub const START_AGENT_DESCRIPTION: &str = concat!(
     "Arguments: task, agent_type, label, model; `to` with a finished agent's letter sends it a follow-up. ",
     "The agent gets its own tab and progress bar. Its progress, notes, questions and final report reach you as an [Agent inbox] block at your next step; ",
     "after you end your turn, a question or a final report wakes you for a short turn. ",
-    "Then use answer_agent for its questions, message_agent to steer it, check_agents for the state of all of them, wait_for_agents when you have nothing else to do, stop_agent to stop one. ",
-    "For a quick lookup whose answer you need before you can go on, start it and then call wait_for_agents with its letter. ",
+    "Then use answer_agent for its questions, message_agent to steer it, check_agents for the state of all of them, stop_agent to stop one. ",
+    "You do not need wait_for_agents after this: go on with other work or end your turn, and its news reaches you by itself. ",
     "Each task must be self-contained: the agent can't see your conversation."
 );
 
@@ -83,8 +83,8 @@ pub const CHECK_AGENTS_DESCRIPTION: &str = concat!(
 
 pub const WAIT_FOR_AGENTS_DESCRIPTION: &str = concat!(
     "Wait until your background agents finish (all of them, or the letters given), one of them asks you a question, or the timeout passes ",
-    "(default 300 s, at most 1800). Returns their state and their news. Use it only when you have nothing else to do: ",
-    "if you end your turn instead, you are woken when they ask or finish."
+    "(default 300 s, at most 1800). Returns their state and their news. It blocks your turn, so the Lead should not use it: ",
+    "end your turn instead and you are woken when they ask or finish. Only a sub-lead that cannot go on without its agents' reports needs it."
 );
 
 pub const STOP_AGENT_DESCRIPTION: &str =
