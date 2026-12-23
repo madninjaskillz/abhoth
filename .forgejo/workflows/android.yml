@@ -213,14 +213,35 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
           GH_REPO: madninjaskillz/abhoth
+          FJ_TOKEN: ${{ github.token }}
+          FJ_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
         run: |
           set -euo pipefail
           [ -n "$GH_TOKEN" ] || { echo "::error::secret GH_RELEASE_TOKEN is not set: cannot attach the APK"; exit 1; }
           version="${RELEASE#abhoth-v}"
+          # The newest ci.yml run for this tag: its status ("" when the API can't say, and then
+          # we just keep waiting). CI's package job makes the release; if that run has failed
+          # there will be none, so stop now rather than hold the runner for 45 minutes.
+          ci_status() {
+            curl -fsS -m 20 -H "Authorization: token $FJ_TOKEN" \
+              "$FJ_API/actions/runs?ref=refs/tags/$RELEASE&limit=20" 2>/dev/null \
+              | python3 -c 'import json,sys
+          runs=[r for r in json.load(sys.stdin).get("workflow_runs",[]) if r.get("workflow_id")=="ci.yml"]
+          print(max(runs,key=lambda r:r["id"])["status"] if runs else "")' 2>/dev/null || true
+          }
+          found=
           for i in $(seq 1 90); do
-            gh release view "$RELEASE" >/dev/null 2>&1 && break
-            echo "waiting for the release ($i)"; sleep 30
+            if err=$(gh release view "$RELEASE" 2>&1 >/dev/null); then found=1; break; fi
+            [ "$i" = 1 ] && echo "gh release view: ${err:-no output}"
+            st=$(ci_status)
+            case "$st" in
+              failure|cancelled|skipped)
+                echo "::error::CI for $RELEASE ended '$st', so its package job made no release: nothing to attach the APK to"
+                exit 1 ;;
+            esac
+            echo "waiting for the release ($i; CI: ${st:-unknown})"; sleep 30
           done
+          [ -n "$found" ] || { echo "::error::release $RELEASE did not appear in 45 minutes (last gh error: $err)"; exit 1; }
           gh release upload "$RELEASE" --clobber \
             "$RUNNER_TEMP/apk/abhoth-$version-android-arm64.apk"
           gh release view "$RELEASE" --json assets --jq '.assets[].name' | grep android
