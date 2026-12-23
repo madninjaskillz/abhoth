@@ -181,7 +181,7 @@ async fn answers_like_an_openai_model() {
         .await
         .unwrap();
     assert_eq!(models["data"][0]["id"], "claude-haiku");
-    assert_eq!(models["data"][0]["max_output_tokens"], 32000);
+    assert_eq!(models["data"][0]["max_output_tokens"], 128000);
     let lb = http()
         .get(format!("{}/claude/v1/models", rig.r.url))
         .send()
