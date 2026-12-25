@@ -707,6 +707,162 @@ async fn attachments_upload_and_raw_files_with_ranges() {
     assert_eq!(outside.status(), StatusCode::FORBIDDEN);
 }
 
+fn desktop_hooks() -> orca_webui::server::DesktopHooks {
+    orca_webui::server::DesktopHooks {
+        pick_folder: Arc::new(|_| Box::pin(async { None })),
+        machine: None,
+        updates: None,
+    }
+}
+
+/// The file viewer's raw files and archive listings: a server serves the project (its folder
+/// and worktrees) only; the desktop app serves its admin any absolute path on this machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_files_outside_the_project_only_in_the_desktop_app() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("repo");
+    std::fs::create_dir(&dir).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "in the project").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=Test",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let wt = work.path().join("wt");
+    git(
+        &dir,
+        &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("w.txt"), "in the worktree").unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let png = b"\x89PNG\r\n\x1a\n0123456789";
+    let pic = elsewhere.path().join("os10_dash.png");
+    std::fs::write(&pic, png).unwrap();
+    std::fs::create_dir(elsewhere.path().join("folder")).unwrap();
+    let q = |p: &Path| percent(&p.to_string_lossy());
+
+    for desktop in [false, true] {
+        let host = Host::start_with(FakeSession::new(&dir), |o| {
+            if desktop {
+                o.desktop = Some(desktop_hooks());
+            }
+        })
+        .await;
+        let pid = host.primary();
+        let raw =
+            |query: String| host.api(Method::GET, &format!("/api/projects/{pid}/raw?{query}"));
+
+        // The project's own files, relative or absolute, and its worktrees': both modes.
+        let r = raw("path=a.txt".into()).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "desktop={desktop}");
+        assert_eq!(r.text().await.unwrap(), "in the project");
+        let r = raw(format!("path={}", q(&dir.join("a.txt"))))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "desktop={desktop}");
+        let r = raw(format!("path={}", q(&wt.join("w.txt"))))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "desktop={desktop}");
+        assert_eq!(r.text().await.unwrap(), "in the worktree");
+
+        // A path anywhere else on the machine.
+        let r = raw(format!("path={}", q(&pic))).send().await.unwrap();
+        let archive = host
+            .api(
+                Method::GET,
+                &format!("/api/projects/{pid}/archive?path={}", q(&pic)),
+            )
+            .send()
+            .await
+            .unwrap();
+        if !desktop {
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            let e: Value = r.json().await.unwrap();
+            assert_eq!(e["error"], "That path is outside the project.");
+            assert_eq!(archive.status(), StatusCode::FORBIDDEN);
+            let r = raw("path=../x".into()).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN);
+            continue;
+        }
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["content-type"], "image/png");
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert!(
+            r.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("inline")
+        );
+        assert_eq!(r.bytes().await.unwrap().as_ref(), png);
+        // Not a zip: the listing is tried (not refused).
+        assert_eq!(archive.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // Ranges and downloads as for a project file.
+        let r = raw(format!("path={}&download=1", q(&pic)))
+            .header("Range", "bytes=0-3")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            r.headers()["content-range"],
+            format!("bytes 0-3/{}", png.len())
+        );
+        assert!(
+            r.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .starts_with("attachment")
+        );
+        assert_eq!(r.bytes().await.unwrap().as_ref(), &png[..4]);
+        // A file URL works too; a folder or a missing file is no file; relative paths stay
+        // inside the project.
+        let url = format!(
+            "file:///{}",
+            pic.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let r = raw(format!("path={}", percent(&url))).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = raw(format!("path={}", q(&elsewhere.path().join("folder"))))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = raw(format!("path={}", q(&elsewhere.path().join("gone.png"))))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = raw("path=../x".into()).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+}
+
+/// `s` percent-encoded for a query string.
+fn percent(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 /// A stand-in for the inference server's profiles API (never a live server).
 async fn fake_profiles_api() -> String {
     use axum::routing::{get, post};

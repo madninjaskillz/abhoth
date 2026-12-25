@@ -9,13 +9,14 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
 
 use crate::audit::Caller;
+use crate::login::Principal;
 use crate::paths;
 use crate::projects::manager::ProjectRuntime;
 use crate::server::AppState;
@@ -208,6 +209,45 @@ pub async fn resolve(rt: &ProjectRuntime, folder: &FsPath, path: &str) -> Option
     None
 }
 
+/// Any absolute path on this machine, for the file viewer: only in the desktop app, whose
+/// listener is loopback-only (D110, `desktop::host_args`), and only for its admins (as with this
+/// machine's GitHub sign-ins, `github_user::machine_credentials_allowed`). The agent's own
+/// tools read files anywhere, so a path it mentions should open there too. `None` elsewhere.
+pub fn resolve_local_any(desktop: bool, admin: bool, path: &str) -> Option<PathBuf> {
+    if !desktop || !admin {
+        return None;
+    }
+    let p = strip_file_url(path.trim());
+    let rooted = FsPath::new(&p).is_absolute() || (cfg!(windows) && p.starts_with("\\\\"));
+    if p.contains('\0') || !rooted {
+        return None;
+    }
+    Some(paths::normalize(&p))
+}
+
+/// The file the viewer may open: a project file, a generated image, or (desktop app, admins)
+/// any absolute path on this machine. `None`: refused.
+async fn resolve_viewable(
+    s: &AppState,
+    rt: &ProjectRuntime,
+    folder: &FsPath,
+    principal: Option<&Principal>,
+    path: &str,
+) -> Option<PathBuf> {
+    if let Some(f) = resolve(rt, folder, path).await {
+        return Some(f);
+    }
+    let image_dir = s.options.image_directory.as_ref().and_then(|f| f());
+    if let Some(f) = resolve_generated_image(image_dir.as_deref(), path) {
+        return Some(f);
+    }
+    resolve_local_any(
+        s.options.desktop.is_some(),
+        principal.is_some_and(|p| p.admin),
+        path,
+    )
+}
+
 /// A generated image (the image tool's output folder): png/jpg/gif/webp that really is one.
 pub fn resolve_generated_image(image_dir: Option<&FsPath>, path: &str) -> Option<PathBuf> {
     let dir = image_dir.filter(|d| d.is_absolute())?;
@@ -262,6 +302,7 @@ async fn raw(
     State(s): State<Arc<AppState>>,
     Path(pid): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    principal: Option<Extension<Principal>>,
     headers: HeaderMap,
 ) -> Response {
     let Some(rt) = s.projects.get(&pid) else {
@@ -271,12 +312,8 @@ async fn raw(
         return err(StatusCode::NOT_FOUND, "No such project or worktree.");
     };
     let path = q.get("path").cloned().unwrap_or_default();
-    let image_dir = s.options.image_directory.as_ref().and_then(|f| f());
-    let full = match resolve(&rt, &folder, &path).await {
-        Some(f) => Some(f),
-        None => resolve_generated_image(image_dir.as_deref(), &path),
-    };
-    let Some(full) = full else {
+    let principal = principal.as_ref().map(|Extension(p)| p);
+    let Some(full) = resolve_viewable(&s, &rt, &folder, principal, &path).await else {
         return err(StatusCode::FORBIDDEN, "That path is outside the project.");
     };
     let Ok(meta) = std::fs::metadata(&full) else {
@@ -421,6 +458,7 @@ async fn archive(
     State(s): State<Arc<AppState>>,
     Path(pid): Path<String>,
     Query(q): Query<HashMap<String, String>>,
+    principal: Option<Extension<Principal>>,
 ) -> Response {
     let Some(rt) = s.projects.get(&pid) else {
         return err(StatusCode::NOT_FOUND, "No such project or worktree.");
@@ -429,7 +467,8 @@ async fn archive(
         return err(StatusCode::NOT_FOUND, "No such project or worktree.");
     };
     let path = q.get("path").cloned().unwrap_or_default();
-    let Some(full) = resolve(&rt, &folder, &path).await else {
+    let principal = principal.as_ref().map(|Extension(p)| p);
+    let Some(full) = resolve_viewable(&s, &rt, &folder, principal, &path).await else {
         return err(StatusCode::FORBIDDEN, "That path is outside the project.");
     };
     if !full.is_file() {
@@ -565,6 +604,25 @@ async fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_local_path_only_for_the_desktop_apps_admins() {
+        let dir = tempfile::tempdir().unwrap();
+        let abs = dir.path().join("x.png");
+        let abs = abs.to_str().unwrap();
+        assert_eq!(
+            resolve_local_any(true, true, abs),
+            Some(paths::normalize(abs))
+        );
+        // A server, or someone who isn't an admin: no.
+        assert_eq!(resolve_local_any(false, true, abs), None);
+        assert_eq!(resolve_local_any(true, false, abs), None);
+        // Relative paths are the project's; no NULs.
+        assert_eq!(resolve_local_any(true, true, "x.png"), None);
+        assert_eq!(resolve_local_any(true, true, "../x.png"), None);
+        assert_eq!(resolve_local_any(true, true, &format!("{abs}\0")), None);
+        assert_eq!(resolve_local_any(true, true, ""), None);
+    }
 
     #[test]
     fn classify_by_magic_and_text() {
