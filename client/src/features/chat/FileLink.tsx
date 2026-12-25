@@ -1,11 +1,12 @@
 import { create } from "zustand";
-import { Download, X } from "lucide-react";
+import { Download } from "lucide-react";
 import { rawUrl } from "@/lib/api";
 import { useProject } from "@/store/session";
 import { useWorkspace } from "@/store/workspace";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { asPath, mediaKind, relativeTo } from "./media";
+import { ZoomImage } from "./ZoomImage";
 
 export { asPath, mediaKind, relativeTo };
 
@@ -59,16 +60,15 @@ export function MediaViewer() {
   return (
     <Dialog open onOpenChange={(o) => !o && close()}>
       <DialogContent className="flex max-h-[92vh] w-[min(1100px,96vw)] max-w-none flex-col gap-2 p-3" data-testid="media-viewer">
-        <div className="flex items-center gap-2 pr-6">
+        <div className="flex items-center gap-2 pr-8">
           <DialogTitle className="truncate font-mono text-sm">{name}</DialogTitle>
           <DialogDescription className="sr-only">{open.path}</DialogDescription>
           <Button size="sm" variant="ghost" className="ml-auto h-7" asChild>
             <a href={url} download={name}><Download /> Download</a>
           </Button>
-          <Button size="icon-sm" variant="ghost" onClick={close} aria-label="Close"><X /></Button>
         </div>
         <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto rounded-md bg-muted/30">
-          {kind === "image" && <img src={url} alt={name} className="max-h-[80vh] max-w-full object-contain" />}
+          {kind === "image" && <div className="h-[80vh] w-full"><ZoomImage key={url} url={url} name={name} /></div>}
           {kind === "pdf" && <iframe src={url} title={name} className="h-[80vh] w-full" />}
           {kind === "audio" && <audio src={url} controls className="w-full" />}
           {kind === "video" && <video src={url} controls className="max-h-[80vh] max-w-full" />}
