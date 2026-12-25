@@ -231,7 +231,7 @@ fn absolute(path: &str) -> Option<PathBuf> {
 }
 
 /// The file the viewer may open: a project file, a generated image, an absolute path this
-/// project's session named in a tool call (exactly that file; the caller may already see the
+/// project's session read or changed (exactly that file; the caller may already see the
 /// project, so its messages), or (desktop app, admins) any absolute path on this machine.
 /// `None`: refused.
 async fn resolve_viewable(

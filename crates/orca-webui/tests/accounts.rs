@@ -687,6 +687,9 @@ async fn raw_files_outside_the_project_only_when_this_users_session_touched_them
     let bus = |folder: &str| site.sessions.lock().unwrap()[folder].bus.clone();
     bus(&ann_folder).publish_tool_call("read_file", &json!({"path": touched}).to_string());
     bus(&bob_folder).publish_tool_call("read_file", &json!({"path": bobs}).to_string());
+    for f in [&ann_folder, &bob_folder] {
+        bus(f).publish_tool_result("read_file", "ok", false, None);
+    }
     let raw = |key: &str, pid: &str, path: &str| {
         let q = percent_encoding::utf8_percent_encode(path, percent_encoding::NON_ALPHANUMERIC);
         keyed(

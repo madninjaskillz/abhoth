@@ -871,6 +871,9 @@ async fn raw_files_the_session_touched_outside_the_project() {
         "read_file",
         &json!({"path": before.to_string_lossy()}).to_string(),
     );
+    session
+        .bus
+        .publish_tool_result("read_file", "ok", false, None);
     let host = Host::start(session.clone()).await;
     let pid = host.primary();
     let status = |p: &Path| {
@@ -888,6 +891,17 @@ async fn raw_files_the_session_touched_outside_the_project() {
         "edit_file",
         &json!({"file_path": during.to_string_lossy()}).to_string(),
     );
+    session
+        .bus
+        .publish_tool_result("edit_file", "ok", false, None);
+    // A refused read opens nothing.
+    session.bus.publish_tool_call(
+        "read_file",
+        &json!({"path": sibling.to_string_lossy()}).to_string(),
+    );
+    session
+        .bus
+        .publish_tool_result("read_file", "refused", true, None);
     assert_eq!(status(&during).await, StatusCode::OK);
     assert_eq!(status(&before).await, StatusCode::OK);
     assert_eq!(status(&sibling).await, StatusCode::FORBIDDEN);
