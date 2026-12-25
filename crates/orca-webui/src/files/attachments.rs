@@ -217,6 +217,11 @@ pub fn resolve_local_any(desktop: bool, admin: bool, path: &str) -> Option<PathB
     if !desktop || !admin {
         return None;
     }
+    absolute(path)
+}
+
+/// An absolute path (or file URL), normalized; `None` for a relative one.
+fn absolute(path: &str) -> Option<PathBuf> {
     let p = strip_file_url(path.trim());
     let rooted = FsPath::new(&p).is_absolute() || (cfg!(windows) && p.starts_with("\\\\"));
     if p.contains('\0') || !rooted {
@@ -225,8 +230,10 @@ pub fn resolve_local_any(desktop: bool, admin: bool, path: &str) -> Option<PathB
     Some(paths::normalize(&p))
 }
 
-/// The file the viewer may open: a project file, a generated image, or (desktop app, admins)
-/// any absolute path on this machine. `None`: refused.
+/// The file the viewer may open: a project file, a generated image, an absolute path this
+/// project's session named in a tool call (exactly that file; the caller may already see the
+/// project, so its messages), or (desktop app, admins) any absolute path on this machine.
+/// `None`: refused.
 async fn resolve_viewable(
     s: &AppState,
     rt: &ProjectRuntime,
@@ -241,11 +248,18 @@ async fn resolve_viewable(
     if let Some(f) = resolve_generated_image(image_dir.as_deref(), path) {
         return Some(f);
     }
-    resolve_local_any(
+    if let Some(f) = resolve_local_any(
         s.options.desktop.is_some(),
         principal.is_some_and(|p| p.admin),
         path,
-    )
+    ) {
+        return Some(f);
+    }
+    let full = absolute(path)?;
+    rt.touched
+        .contains(rt.session.as_ref(), &full)
+        .await
+        .then_some(full)
 }
 
 /// A generated image (the image tool's output folder): png/jpg/gif/webp that really is one.

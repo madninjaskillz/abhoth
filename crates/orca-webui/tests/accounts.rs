@@ -659,6 +659,87 @@ async fn api_keys_are_shown_once_stored_hashed_and_revocable() {
     assert!(!serde_json::to_string(&audit).unwrap().contains(&key));
 }
 
+/// The file viewer opens a file outside the project that the project's own session named in a
+/// tool call (exactly that one), never one another user's session named.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_files_outside_the_project_only_when_this_users_session_touched_them() {
+    let site = Site::start(Setup::default()).await;
+    let mut admin = site.admin().await;
+    let ann = user_with_key(&site, &mut admin, "ann").await;
+    let bob = user_with_key(&site, &mut admin, "bob").await;
+    let project = |key: &str, name: &str| {
+        let folder = site.folder(name);
+        let r = keyed(&site, key, Method::POST, "/api/projects").json(&json!({"path": folder}));
+        async move {
+            let v: Value = r.send().await.unwrap().json().await.unwrap();
+            (v["id"].as_str().unwrap().to_string(), folder)
+        }
+    };
+    let (ann_pid, ann_folder) = project(&ann, "ann-project").await;
+    let (bob_pid, bob_folder) = project(&bob, "bob-project").await;
+    let outside = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let p = outside.path().join(name);
+        std::fs::write(&p, format!("{name} bytes")).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let (touched, sibling, bobs) = (file("touched.png"), file("sibling.png"), file("bobs.png"));
+    let bus = |folder: &str| site.sessions.lock().unwrap()[folder].bus.clone();
+    bus(&ann_folder).publish_tool_call("read_file", &json!({"path": touched}).to_string());
+    bus(&bob_folder).publish_tool_call("read_file", &json!({"path": bobs}).to_string());
+    let raw = |key: &str, pid: &str, path: &str| {
+        let q = percent_encoding::utf8_percent_encode(path, percent_encoding::NON_ALPHANUMERIC);
+        keyed(
+            &site,
+            key,
+            Method::GET,
+            &format!("/api/projects/{pid}/raw?path={q}"),
+        )
+    };
+
+    // Ann's session read it: served, as any raw file.
+    let r = raw(&ann, &ann_pid, &touched).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(r.text().await.unwrap(), "touched.png bytes");
+    let r = raw(&ann, &ann_pid, &touched)
+        .header("Range", "bytes=0-6")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(r.text().await.unwrap(), "touched");
+    // The file next to it, and the folder: not touched.
+    let st = status_of(raw(&ann, &ann_pid, &sibling)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let dir = outside.path().to_string_lossy().into_owned();
+    assert_eq!(
+        status_of(raw(&ann, &ann_pid, &dir)).await,
+        StatusCode::FORBIDDEN
+    );
+    // Bob's session read this one: not through Ann's project, and Bob's project isn't Ann's.
+    assert_eq!(
+        status_of(raw(&ann, &ann_pid, &bobs)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status_of(raw(&ann, &bob_pid, &bobs)).await,
+        StatusCode::NOT_FOUND
+    );
+    // Bob opens his own; not Ann's.
+    assert_eq!(status_of(raw(&bob, &bob_pid, &bobs)).await, StatusCode::OK);
+    assert_eq!(
+        status_of(raw(&bob, &bob_pid, &touched)).await,
+        StatusCode::FORBIDDEN
+    );
+    // Her own project's files as before.
+    assert_eq!(
+        status_of(raw(&ann, &ann_pid, "secret.txt")).await,
+        StatusCode::OK
+    );
+}
+
 // ---- admin ----
 
 /// The admin makes a user and an API key for them (signing in as them).

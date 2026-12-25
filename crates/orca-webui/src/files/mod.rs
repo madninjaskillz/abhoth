@@ -4,4 +4,5 @@ pub mod attachments;
 pub mod edit_tracker;
 pub mod preview;
 pub mod service;
+pub mod touched;
 pub mod watcher;

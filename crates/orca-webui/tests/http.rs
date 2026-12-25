@@ -851,16 +851,55 @@ async fn raw_files_outside_the_project_only_in_the_desktop_app() {
     }
 }
 
+/// A server opens a file outside the project that the session named in a tool call: one named
+/// as it runs, and one named before the server followed it (the turn it came back into).
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_files_the_session_touched_outside_the_project() {
+    let work = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let p = elsewhere.path().join(name);
+        std::fs::write(&p, name).unwrap();
+        p
+    };
+    let (before, during, sibling) = (file("before.png"), file("during.png"), file("sibling.png"));
+    let session = FakeSession::new(work.path());
+    // Someone else follows the bus (it only records with a listener).
+    let _other = session.bus.subscribe(|_| {});
+    session.bus.publish_turn_start(0, "web");
+    session.bus.publish_tool_call(
+        "read_file",
+        &json!({"path": before.to_string_lossy()}).to_string(),
+    );
+    let host = Host::start(session.clone()).await;
+    let pid = host.primary();
+    let status = |p: &Path| {
+        let r = host.api(
+            Method::GET,
+            &format!(
+                "/api/projects/{pid}/raw?path={}",
+                percent(&p.to_string_lossy())
+            ),
+        );
+        async move { r.send().await.unwrap().status() }
+    };
+    assert_eq!(status(&during).await, StatusCode::FORBIDDEN);
+    session.bus.publish_tool_call(
+        "edit_file",
+        &json!({"file_path": during.to_string_lossy()}).to_string(),
+    );
+    assert_eq!(status(&during).await, StatusCode::OK);
+    assert_eq!(status(&before).await, StatusCode::OK);
+    assert_eq!(status(&sibling).await, StatusCode::FORBIDDEN);
+    assert_eq!(status(elsewhere.path()).await, StatusCode::FORBIDDEN);
+    // A touched path that is a folder, or gone, is no file.
+    std::fs::remove_file(&before).unwrap();
+    assert_eq!(status(&before).await, StatusCode::NOT_FOUND);
+}
+
 /// `s` percent-encoded for a query string.
 fn percent(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 
 /// A stand-in for the inference server's profiles API (never a live server).

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::files::edit_tracker::{EditMarkers, EditTracker};
+use crate::files::touched::TouchedPaths;
 use crate::files::watcher::FolderWatcher;
 use crate::git::github_app::GitHubAppService;
 use crate::git::tokens::{APP_LINK, GitTokenStore};
@@ -52,6 +53,8 @@ pub struct ProjectRuntime {
     pub read_only: bool,
     pub session: Arc<dyn LiveSession>,
     pub edits: EditTracker,
+    /// The files its session's tool calls named (the file viewer opens those anywhere).
+    pub touched: TouchedPaths,
     watchers: Mutex<HashMap<String, FolderWatcher>>,
     worktrees: tokio::sync::Mutex<Option<(Instant, Vec<WorktreeInfo>)>>,
     listeners: Arc<Listeners>,
@@ -462,6 +465,7 @@ impl ProjectManager {
         }
         let bus = session.bus();
         let edits = EditTracker::new(&bus, &info.path);
+        let touched = TouchedPaths::new(&bus, &info.path);
         let (listeners, id) = (self.listeners.clone(), info.id.clone());
         edits.set_on_changed(move |m| listeners.emit(ProjectEvent::Markers(id.clone(), m)));
         let rt = Arc::new(ProjectRuntime {
@@ -470,6 +474,7 @@ impl ProjectManager {
             read_only,
             session,
             edits,
+            touched,
             watchers: Mutex::new(HashMap::new()),
             worktrees: tokio::sync::Mutex::new(None),
             listeners: self.listeners.clone(),
